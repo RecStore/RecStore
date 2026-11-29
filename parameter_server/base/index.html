@@ -3334,7 +3334,7 @@
 </tr>
 <tr>
 <td>其他引擎</td>
-<td>全量快照：持引擎写锁 dump 所有 key，参数与 optimizer slot 一起落盘</td>
+<td>全量快照，参数与 optimizer slot 一起落盘。<code>DRAM</code> / <code>SSD</code> value store 只在键与 handle 快照期间持写锁，dump 期间被替换的行延迟回收；<code>tiered</code> / 静态布局这类原地改写的 store 仍在整段 dump 期间持写锁</td>
 </tr>
 </tbody>
 </table>
@@ -3358,7 +3358,7 @@
 </tr>
 </tbody>
 </table>
-<p>恢复在 RPC 服务开始监听前完成，失败即启动失败。多机部署时 <code>restore_dir</code> 必须是所有分片都能读到的共享目录。跨分片快照不是同一个逻辑步：每个分片各自持写锁 dump，加载只保证每片内部一致。</p>
+<p>恢复在 RPC 服务开始监听前完成，失败即启动失败。多机部署时 <code>restore_dir</code> 必须是所有分片都能读到的共享目录。跨分片快照不是同一个逻辑步：每个分片各自取快照，加载只保证每片内部一致。</p>
 <h3 id="checkpoint-migrate">迁移旧存档<a class="headerlink" href="#checkpoint-migrate" title="Permanent link">&para;</a></h3>
 <p>带 <code>optimizer_layout</code> 之前的存档加载会被拒绝。<code>checkpoint_migrate</code>（源码 <code>src/ps/checkpoint/</code>）把旧版本目录重写成当前布局，输出到新目录，原件不动：</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>checkpoint_migrate<span class="w"> </span>--input<span class="w"> </span>&lt;存档根目录或版本目录&gt;<span class="w"> </span>--output<span class="w"> </span>&lt;新目录&gt;<span class="w"> </span><span class="se">\</span>
