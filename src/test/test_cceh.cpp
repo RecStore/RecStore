@@ -14,6 +14,19 @@ std::string GetDirectIOTestFilePath() {
 }
 } // namespace
 
+// Workload sizes are bounded by I/O, not by the index: every Put issues about
+// five single-page reads plus one page write and every Get three reads, and all
+// of them are synchronous (CCEH::Put/Get use the non-coroutine IOBackend API).
+// A CI runner sustains roughly 7k of those page I/Os per second, so the suite
+// below costs ~60 s there; the sizes keep dozens of segment splits, the
+// directory expansion from the initial depth 1 and 64-way concurrent inserts,
+// while staying well inside the 600 s ctest budget instead of sitting at its
+// edge like the previous 10k/100k/64x1000 sizes (~290 s).
+constexpr int kSplitKeys                  = 4000;
+constexpr int kDirectoryKeys              = 20000;
+constexpr int kConcurrentThreads          = 64;
+constexpr int kConcurrentInsertsPerThread = 250;
+
 BaseKVConfig config{
     0,
     {{"io_backend_type", "IOURING"},
@@ -65,7 +78,7 @@ TEST_F(CCEHTest, DeleteIsExplicitlyUnsupported) {
 TEST_F(CCEHTest, SplitTest) {
   CCEH cceh(config);
 
-  const int num_to_insert = 10000;
+  const int num_to_insert = kSplitKeys;
   std::vector<Key_t> keys;
   for (int i = 0; i < num_to_insert; ++i) {
     Key_t key = i;
@@ -83,7 +96,7 @@ TEST_F(CCEHTest, SplitTest) {
 TEST_F(CCEHTest, DirectoryExpansionTest) {
   CCEH cceh(config);
 
-  const int num_to_insert = 100000;
+  const int num_to_insert = kDirectoryKeys;
   std::vector<Key_t> keys;
   for (int i = 0; i < num_to_insert; ++i) {
     Key_t key = i * 3;
@@ -103,18 +116,16 @@ TEST_F(CCEHTest, DirectoryExpansionTest) {
 TEST_F(CCEHTest, ConcurrentInsertTest) {
   CCEH cceh(config);
 
-  const int kNumThreads       = 64;
-  const int kInsertsPerThread = 1000;
   std::vector<std::thread> threads;
 
   auto inserter_func = [&](int thread_id) {
-    for (int i = 0; i < kInsertsPerThread; ++i) {
-      Key_t key = thread_id * kInsertsPerThread + i;
+    for (int i = 0; i < kConcurrentInsertsPerThread; ++i) {
+      Key_t key = thread_id * kConcurrentInsertsPerThread + i;
       cceh.Put(key, key * 2, 0);
     }
   };
 
-  for (int i = 0; i < kNumThreads; ++i) {
+  for (int i = 0; i < kConcurrentThreads; ++i) {
     threads.emplace_back(inserter_func, i);
   }
 
@@ -123,7 +134,7 @@ TEST_F(CCEHTest, ConcurrentInsertTest) {
   }
 
   // Verification
-  for (int i = 0; i < kNumThreads * kInsertsPerThread; ++i) {
+  for (int i = 0; i < kConcurrentThreads * kConcurrentInsertsPerThread; ++i) {
     Key_t key = i;
     Value_t ret_val;
     cceh.Get(key, ret_val, 0);
