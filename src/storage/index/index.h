@@ -10,6 +10,11 @@
 
 using boost::coroutines2::coroutine;
 
+// Result of Index::Delete. kNotFound and kUnsupported are distinct so callers
+// can retire a value handle only on kDeleted and tell "the key is gone" apart
+// from "this index cannot delete".
+enum class DeleteStatus { kDeleted, kNotFound, kUnsupported };
+
 class Index {
 public:
   virtual ~Index() { std::cout << "exit Index" << std::endl; }
@@ -63,7 +68,13 @@ public:
   }
   virtual void
   BatchGet(base::ConstArray<Key_t> keys, Value_t* pointers, unsigned tid) = 0;
-  virtual bool Delete(Key_t& key)                                         = 0;
+  // kNotFound and kUnsupported must stay distinct: callers retire a value
+  // handle only on kDeleted, and kUnsupported says the index cannot delete at
+  // all instead of pretending the key was already missing.
+  virtual DeleteStatus Delete(Key_t& key) = 0;
+  // False when Delete() would always report kUnsupported, so callers can skip
+  // a per-key Delete/Get scan and log one clear error instead.
+  virtual bool SupportsDelete() const { return true; }
   virtual double Utilization() { LOG(FATAL) << "not implemented"; }
   virtual size_t Capacity() { LOG(FATAL) << "not implemented"; }
   virtual void BulkLoad(base::ConstArray<uint64_t> keys, const void* value) {

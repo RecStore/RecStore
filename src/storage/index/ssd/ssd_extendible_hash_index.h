@@ -38,7 +38,7 @@ public:
     impl_->BatchPut(keys, pointers, tid);
   }
 
-  bool Delete(Key_t& key) override { return impl_->Delete(key); }
+  DeleteStatus Delete(Key_t& key) override { return impl_->Delete(key); }
 
 private:
   static BaseKVConfig BuildConfig(const BaseKVConfig& config) {
