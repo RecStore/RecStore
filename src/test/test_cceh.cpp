@@ -70,9 +70,55 @@ TEST_F(CCEHTest, SimpleInsertAndGet) {
 TEST_F(CCEHTest, DeleteIsExplicitlyUnsupported) {
   CCEH cceh(config);
   Key_t key = 100;
-  // The SSD index has no page-free path; it must report a miss so callers do
-  // not retire a value handle, and clear() must not abort the process.
-  EXPECT_FALSE(cceh.Delete(key));
+  // The SSD index has no page-free path; it must report "unsupported" rather
+  // than "not found" so callers do not retire a value handle, and clear() must
+  // not abort the process.
+  EXPECT_FALSE(cceh.SupportsDelete());
+  EXPECT_EQ(cceh.Delete(key), DeleteStatus::kUnsupported);
+  EXPECT_EQ(cceh.DeleteUnsupportedCalls(), 1u);
+}
+
+TEST(CCEHDirectoryLimit, ExpansionStopsAtMaxDepth) {
+  // Depth 17 (131072 segments) is the last power-of-two directory that fits in
+  // kMaxDirectoryPages; depth 18 would need 512 pages.
+  EXPECT_TRUE(DirectoryHeader::CanExpand(16));
+  EXPECT_FALSE(DirectoryHeader::CanExpand(17));
+  EXPECT_FALSE(DirectoryHeader::CanExpand(18));
+  // The test-only clamp is per instance and cannot exceed the real cap.
+  EXPECT_FALSE(DirectoryHeader::CanExpand(2, 2));
+}
+
+TEST_F(CCEHTest, OverCapPutThrowsInsteadOfDroppingTheRow) {
+  // Depth 2 makes the cap reachable in about a thousand inserts. The env
+  // override is read once per CCEH instance, so later tests keep the default.
+  setenv("RECSTORE_CCEH_MAX_DEPTH", "2", 1);
+  CCEH cceh(config);
+  unsetenv("RECSTORE_CCEH_MAX_DEPTH");
+
+  constexpr int kAttempts = 4000;
+  int inserted            = 0;
+  bool refused            = false;
+  Key_t refused_key       = 0;
+  for (int i = 0; i < kAttempts; ++i) {
+    const Key_t key = static_cast<Key_t>(5000000 + i);
+    try {
+      cceh.Put(key, 7, 0);
+      ++inserted;
+    } catch (const std::runtime_error&) {
+      refused     = true;
+      refused_key = key;
+      break;
+    }
+  }
+  EXPECT_TRUE(refused);
+  EXPECT_GT(inserted, 0);
+  EXPECT_EQ(cceh.ExpansionLimitHits(), 1u);
+
+  Value_t got = 0;
+  cceh.Get(refused_key, got, 0);
+  EXPECT_EQ(got, NONE); // the refused row is not silently stored
+  cceh.Get(5000000, got, 0);
+  EXPECT_EQ(got, 7); // earlier rows stay readable
 }
 
 TEST_F(CCEHTest, SplitTest) {

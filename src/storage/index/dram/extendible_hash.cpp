@@ -561,7 +561,7 @@ bool ExtendibleHash::InsertOnly(Key_t& key, Value_t value) {
   return false;
 }
 
-bool ExtendibleHash::Delete(Key_t& key) {
+DeleteStatus ExtendibleHash::Delete(Key_t& key) {
   auto key_hash = h(&key, sizeof(key));
   std::shared_lock<std::shared_mutex> lock(ShardFor(key_hash));
   auto x        = DirectoryIndex(key_hash);
@@ -573,7 +573,7 @@ bool ExtendibleHash::Delete(Key_t& key) {
     x       = (key_hash % dir.capacity);
     success = dir._[x]->Delete(key);
   }
-  return success;
+  return success ? DeleteStatus::kDeleted : DeleteStatus::kNotFound;
 }
 
 size_t ExtendibleHash::DirectoryIndex(size_t key_hash) const {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../io_backend/io_backend.h"
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -74,6 +75,16 @@ struct DirectoryHeader {
   static const size_t kMaxDirectoryPages =
       (PAGE_SIZE - sizeof(size_t) * 2) / sizeof(PageID_t);
 
+  // Largest usable power-of-two directory depth. Each expansion doubles the
+  // capacity, so depth 18 would need 512 directory pages and overflow
+  // kMaxDirectoryPages. The real ceiling is therefore depth 17: 131072
+  // segments x 255 slots ~= 33.4M keys. The 510 x 512 = 261120-segment array
+  // limit cannot be reached through doubling.
+  static constexpr size_t kMaxDepth = 17;
+  static bool CanExpand(size_t depth, size_t max_depth = kMaxDepth) {
+    return depth < max_depth;
+  }
+
   size_t depth;
   size_t capacity;
   PageID_t dir_pages[kMaxDirectoryPages];
@@ -106,7 +117,7 @@ public:
   Put(coroutine<void>::push_type& sink, int index, Key_t, Value_t, unsigned tid)
       override;
   Value_t Put(Key_t, Value_t, unsigned tid) override;
-  bool Delete(Key_t&) override;
+  DeleteStatus Delete(Key_t&) override;
   void Get(coroutine<void>::push_type& sink,
            int index,
            Key_t,
@@ -123,6 +134,16 @@ public:
   bool crashed = true;
   std::unique_ptr<IOBackend> io_backend;
 
+  // Visible failure counters instead of only stderr: an over-cap Put throws,
+  // and Delete reports kUnsupported. Both are per index instance.
+  uint64_t ExpansionLimitHits() const {
+    return expansion_limit_hits_.load(std::memory_order_relaxed);
+  }
+  uint64_t DeleteUnsupportedCalls() const {
+    return delete_unsupported_calls_.load(std::memory_order_relaxed);
+  }
+  bool SupportsDelete() const override { return false; }
+
 private:
   void initCCEH(size_t);
   std::shared_mutex& get_segment_lock(PageID_t page_id) const;
@@ -132,6 +153,11 @@ private:
   mutable std::mutex segment_locks_mutex;
   mutable std::unordered_map<PageID_t, std::unique_ptr<std::shared_mutex>>
       segment_locks;
+  std::atomic<uint64_t> expansion_limit_hits_{0};
+  std::atomic<uint64_t> delete_unsupported_calls_{0};
+  // Test-only: RECSTORE_CCEH_MAX_DEPTH clamps the directory depth so tests can
+  // reach the cap without inserting ~33M keys.
+  size_t max_depth_ = DirectoryHeader::kMaxDepth;
 
   Value_t FindAnyway(const Key_t&);
 };
