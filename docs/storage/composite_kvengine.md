@@ -31,7 +31,7 @@ graph TD
 
 **写路径**：`ValueStore::AllocAndWrite` → `Index::Put`（得到旧 handle）→ 退休旧版本。默认沿用 `ValueStore::Retire`；启用顶层 `read_epochs=true` 后，复制读取持有 epoch，后台线程等待读者退出后释放旧槽位。`read_epoch_retire_limit_rows` 限制待回收行数，写入在获取发布锁前等待回收；`DrainBackgroundWork` 排空并传播后台异常。此模式不提供借用行指针、RDMA backing 或静态原地 SGD，调用方须使用复制读取和 COW 更新。HPS 默认启用该模式，也可通过 `HpsRecStoreBackendParams::read_epochs` 关闭。
 
-**读路径**：`Index::Get` / `BatchGet` → `DirectPtr` 或 `Read` / `BatchRead`。`BatchGet` 的返回视图要么是调用线程 `thread_local` 的复制缓冲，要么是槽位上的零拷贝视图，两者都不能跨调用保留；契约见 [basekv.md 的 `BatchGet` 一节](./basekv.md#batchget-输出缓冲的生命周期)。
+**读路径**：`Index::Get` / `BatchGet` → `DirectPtr` 或 `Read` / `BatchRead`。`BatchGet` 的返回视图要么是调用线程 `thread_local` 的复制缓冲，要么是槽位上的零拷贝视图，两者都不能跨调用保留；契约见 [basekv.md](./basekv.md) 的 `BatchGet` 输出缓冲生命周期一节。
 
 `BatchPut` 合并同一批次内的重复 key，以最后一次赋值为准，仍通过批量分配与写入路径发布。`BatchGetFlat` 可通过调用者提供的 `found` 数组区分缺失 key 与全零值；HPS 在行宽、步长和对齐匹配时直接写入平坦输出，其余情况保留逐行复制路径。缺失回调在释放内部读锁后执行，允许回调重新进入后端。
 
