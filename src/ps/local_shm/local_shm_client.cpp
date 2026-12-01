@@ -65,8 +65,9 @@ void ResetFlatGetHandle(LocalShmFlatGetHandle* handle) {
   handle->output_bytes  = 0;
   handle->found         = nullptr;
   handle->expect_found  = false;
-  // The slot was either returned or deliberately leaked; either way this
-  // handle no longer refers to it and must be reusable.
+  // The slot was either returned or moved to the quarantine list, where
+  // ReclaimQuarantinedSlots() hands it back after the server finishes; either
+  // way this handle no longer refers to it and must be reusable.
   handle->quarantined = false;
 }
 
@@ -517,6 +518,7 @@ void LocalShmPSClient::ReleaseGetParameterFlat(LocalShmFlatGetHandle* handle) {
                << " backend=local_shm" << " region_name=" << region_name_
                << " ready_queue_id=" << ready_queue_id_ << " slot_id="
                << handle->slot_id << " request_id=" << handle->request_id;
+    QuarantineSlot(handle->slot_id, handle->request_id);
     ResetFlatGetHandle(handle);
     return;
   }
@@ -638,7 +640,7 @@ int LocalShmPSClient::PutParameterFlat(
           std::chrono::steady_clock::now() - wait_start)
           .count();
   FinalizeActiveRequestProfile(header, g_active_request_profile.request_start);
-  ReleaseSlotAfterWait(static_cast<uint32_t>(slot), waited);
+  ReleaseSlotAfterWait(static_cast<uint32_t>(slot), request_id, waited);
   return ok ? 0 : -1;
 }
 
@@ -771,7 +773,7 @@ int LocalShmPSClient::UpdateParameterFlat(
           std::chrono::steady_clock::now() - wait_start)
           .count();
   FinalizeActiveRequestProfile(header, g_active_request_profile.request_start);
-  ReleaseSlotAfterWait(static_cast<uint32_t>(slot), waited);
+  ReleaseSlotAfterWait(static_cast<uint32_t>(slot), request_id, waited);
   return ok ? 0 : -1;
 }
 
@@ -817,7 +819,7 @@ int64_t LocalShmPSClient::ExchangeSparseGradientCommit(
   int64_t committed = -1;
   if (ok)
     std::memcpy(&committed, payload, sizeof(committed));
-  ReleaseSlotAfterWait(slot, waited);
+  ReleaseSlotAfterWait(slot, request_id, waited);
   if (!ok)
     throw std::runtime_error("SHM sparse gradient commit failed");
   return committed;
@@ -898,7 +900,7 @@ int LocalShmPSClient::InitEmbeddingTable(const std::string& table_name,
           .count();
   FinalizeActiveRequestProfile(header, g_active_request_profile.request_start);
   const int tag = ok ? static_cast<int>(header->user_tag) : -1;
-  ReleaseSlotAfterWait(static_cast<uint32_t>(slot), waited);
+  ReleaseSlotAfterWait(static_cast<uint32_t>(slot), request_id, waited);
   if (ok) {
     table_embedding_dims_[table_name] = config.embedding_dim;
   }
@@ -973,6 +975,9 @@ int LocalShmPSClient::AcquireSlot() {
   if (!region_.IsOpen()) {
     return -1;
   }
+  // A slot that timed out but has since been completed by the server can go
+  // back to the free queue; without this it is lost for the process lifetime.
+  ReclaimQuarantinedSlots();
   const uint32_t free_queue_id = CurrentReadyQueueId();
   auto* queue_header           = region_.free_queue_header(free_queue_id);
   auto* queue_cells            = region_.free_queue_cells(free_queue_id);
@@ -1004,11 +1009,64 @@ int LocalShmPSClient::AcquireSlot() {
     const auto remaining =
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
     FutexWaitUntilValueChange(&queue_header->enqueue_pos, observed, remaining);
+    // The wake may be a quarantined slot that just finished; hand it back
+    // before the next dequeue attempt.
+    ReclaimQuarantinedSlots();
   }
   return -1;
 }
 
-void LocalShmPSClient::ReleaseSlotAfterWait(uint32_t slot_id, bool waited) {
+void LocalShmPSClient::QuarantineSlot(uint32_t slot_id, uint64_t request_id) {
+  {
+    std::lock_guard<std::mutex> lock(quarantine_mu_);
+    quarantined_list_.push_back(QuarantinedSlot{slot_id, request_id});
+  }
+  quarantined_slots_.fetch_add(1, std::memory_order_relaxed);
+}
+
+size_t LocalShmPSClient::ReclaimQuarantinedSlots() {
+  if (!region_.IsOpen() ||
+      quarantined_slots_.load(std::memory_order_relaxed) == 0) {
+    return 0;
+  }
+  std::vector<QuarantinedSlot> reclaimable;
+  {
+    std::lock_guard<std::mutex> lock(quarantine_mu_);
+    auto it = quarantined_list_.begin();
+    while (it != quarantined_list_.end()) {
+      auto* header         = region_.slot_header(it->slot_id);
+      const uint32_t state = header->state.load(std::memory_order_acquire);
+      const bool finished =
+          state == static_cast<uint32_t>(LocalSlotState::kDone) ||
+          state == static_cast<uint32_t>(LocalSlotState::kError);
+      // The request id check pins the state to *this* request: a newer request
+      // that already took the slot must not be mistaken for a completion.
+      if (finished && header->request_id == it->request_id) {
+        reclaimable.push_back(*it);
+        it = quarantined_list_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (const auto& slot : reclaimable) {
+    ReleaseSlot(slot.slot_id);
+  }
+  if (!reclaimable.empty()) {
+    quarantined_slots_.fetch_sub(reclaimable.size(), std::memory_order_relaxed);
+    reclaimed_quarantined_slots_.fetch_add(
+        reclaimable.size(), std::memory_order_relaxed);
+    LOG(WARNING) << "LocalShmPSClient reclaimed quarantined_slots"
+                 << " pid=" << static_cast<int>(::getpid())
+                 << " backend=local_shm" << " region_name=" << region_name_
+                 << " count=" << reclaimable.size() << " still_quarantined="
+                 << quarantined_slots_.load(std::memory_order_relaxed);
+  }
+  return reclaimable.size();
+}
+
+void LocalShmPSClient::ReleaseSlotAfterWait(
+    uint32_t slot_id, uint64_t request_id, bool waited) {
   if (waited) {
     ReleaseSlot(slot_id);
     return;
@@ -1017,6 +1075,7 @@ void LocalShmPSClient::ReleaseSlotAfterWait(uint32_t slot_id, bool waited) {
              << " pid=" << static_cast<int>(::getpid()) << " backend=local_shm"
              << " region_name=" << region_name_ << " ready_queue_id="
              << ready_queue_id_ << " slot_id=" << slot_id << " reason=timeout";
+  QuarantineSlot(slot_id, request_id);
 }
 
 void LocalShmPSClient::ReleaseSlot(uint32_t slot_id) {
