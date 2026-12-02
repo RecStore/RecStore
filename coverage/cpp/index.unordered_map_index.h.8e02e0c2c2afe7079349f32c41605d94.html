@@ -15,7 +15,8 @@
         <div class="d-flex flex-justify-center">
           <h1>
             <a href="index.html" style="cursor: default; text-decoration: none">
-              GCC Code Coverage Report</a>
+              GCC Code Coverage Report
+            </a>
           </h1>
         </div>
         <hr class="block-separator"/>
@@ -29,7 +30,7 @@
             <path d="M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z"></path>
           </svg>
         </div>
-        <span>src/</span>
+        <span>src/storage/index/dram/</span>
       </div>
       <div class="d-flex flex-wrap" style="margin-bottom: 2px;">
         <div class="mr-2" style="min-width: 70px;">Coverage:</div>
@@ -108,14 +109,14 @@
   </div>
   <div class="Box-row Box-row--focus-gray py-2 d-flex">
     <div role="gridcell" class="color-fg-muted flex-auto min-width-0 col-md-2"><a href="#L13">DramUnorderedMapIndex::Get(unsigned long, unsigned long&amp;, unsigned int) (src/storage/index/dram/unordered_map_index.h:13)</a>    </div>
-    <div role="gridcell" class="color-fg-muted flex-auto min-width-0 d-flex flex-justify-end flex-wrap flex-items-baseline" data-sort="143762">called 143762 times</div>
+    <div role="gridcell" class="color-fg-muted flex-auto min-width-0 d-flex flex-justify-end flex-wrap flex-items-baseline" data-sort="144582">called 144582 times</div>
     <div role="gridcell" class="color-fg-muted d-flex flex-justify-end flex-wrap col-2">100.0%</div>
     <div role="gridcell" class="color-fg-muted d-flex flex-justify-end flex-wrap col-2">66.7%</div>
     <div role="gridcell" class="color-fg-muted d-flex flex-justify-end flex-wrap col-2">85.0%</div>
   </div>
   <div class="Box-row Box-row--focus-gray py-2 d-flex">
     <div role="gridcell" class="color-fg-muted flex-auto min-width-0 col-md-2"><a href="#L20">DramUnorderedMapIndex::Put(unsigned long, unsigned long, unsigned int) (src/storage/index/dram/unordered_map_index.h:20)</a>    </div>
-    <div role="gridcell" class="color-fg-muted flex-auto min-width-0 d-flex flex-justify-end flex-wrap flex-items-baseline" data-sort="146396">called 146396 times</div>
+    <div role="gridcell" class="color-fg-muted flex-auto min-width-0 d-flex flex-justify-end flex-wrap flex-items-baseline" data-sort="146836">called 146836 times</div>
     <div role="gridcell" class="color-fg-muted d-flex flex-justify-end flex-wrap col-2">100.0%</div>
     <div role="gridcell" class="color-fg-muted d-flex flex-justify-end flex-wrap col-2">62.5%</div>
     <div role="gridcell" class="color-fg-muted d-flex flex-justify-end flex-wrap col-2">87.0%</div>
@@ -127,7 +128,7 @@
         <main>
 <div class="Box m-3">
   <div class="Box-header d-flex flex-space-between sticky">
-    storage/index/dram/unordered_map_index.h
+    unordered_map_index.h
     <div class="toggle-buttons">
       <button type="button" class="button_toggle_coveredLine show_coveredLine" value="coveredLine" title="Toggle covered lines">18 covered</button>
       <button type="button" class="button_toggle_uncoveredLine show_uncoveredLine" value="uncoveredLine" title="Toggle uncovered lines">1 uncovered</button>
@@ -135,7 +136,7 @@
     </div>
     <div class="nav">
       <a class="nav prev" href="index.pet_hash_index.h.93113cc8da391275622ea86a8f72adce.html"></a>
-      <a class="nav index" href="index.dram.d82cdade5b3664ec00912cb147f33338.html"></a>
+      <a class="nav index" href="index.html"></a>
       <a class="nav next" href="index.index.h.672a6f51c4e3172e64875fa041a7fa55.html"></a>
     </div>
   </div>
@@ -235,7 +236,7 @@
         <td class="text-right src linenos"><a class="normal" id="L13" href="#L13">13</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">143762</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">144582</td>
         <td class="src coveredLine show_coveredLine"><span class="w">  </span><span class="kt">void</span><span class="w"> </span><span class="n">Get</span><span class="p">(</span><span class="n">Key_t</span><span class="w"> </span><span class="n">key</span><span class="p">,</span><span class="w"> </span><span class="n">Value_t</span><span class="o">&amp;</span><span class="w"> </span><span class="n">pointer</span><span class="p">,</span><span class="w"> </span><span class="kt">unsigned</span><span class="w"> </span><span class="n">tid</span><span class="p">)</span><span class="w"> </span><span class="n">override</span><span class="w"> </span><span class="p">{</span></td>
       </tr>
       <tr>
@@ -251,12 +252,12 @@
           <details class="normal details-overlay">
             <summary>1/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 1 taken 143762 times.</div>
+              <div class="color-taken-branch">&check; Branch 1 taken 144582 times.</div>
               <div class="color-fg-danger">&cross; Branch 2 not taken.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">143762</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">144582</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">    </span><span class="n">std</span><span class="o">::</span><span class="n">shared_lock</span><span class="o">&lt;</span><span class="n">std</span><span class="o">::</span><span class="n">shared_mutex</span><span class="o">&gt;</span><span class="w"> </span><span class="n">lock</span><span class="p">(</span><span class="n">mu_</span><span class="p">);</span></td>
       </tr>
       <tr>
@@ -265,12 +266,12 @@
           <details class="normal details-overlay">
             <summary>1/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 1 taken 143762 times.</div>
+              <div class="color-taken-branch">&check; Branch 1 taken 144582 times.</div>
               <div class="color-fg-danger">&cross; Branch 2 not taken.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">143762</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">144582</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">    </span><span class="k">auto</span><span class="w"> </span><span class="n">it</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">map_</span><span class="p">.</span><span class="n">find</span><span class="p">(</span><span class="n">key</span><span class="p">);</span></td>
       </tr>
       <tr>
@@ -279,19 +280,19 @@
           <details class="normal details-overlay">
             <summary>2/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 2 taken 3622 times.</div>
-              <div class="color-taken-branch">&check; Branch 3 taken 140140 times.</div>
+              <div class="color-taken-branch">&check; Branch 2 taken 3704 times.</div>
+              <div class="color-taken-branch">&check; Branch 3 taken 140878 times.</div>
             </div>
           </details>
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">143762</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">144582</td>
         <td class="src coveredLine show_coveredLine"><span class="w">    </span><span class="n">pointer</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="n">it</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">map_</span><span class="p">.</span><span class="n">end</span><span class="p">())</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="n">NONE</span><span class="w"> </span><span class="o">:</span><span class="w"> </span><span class="n">it</span><span class="o">-&gt;</span><span class="n">second</span><span class="p">;</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L18" href="#L18">18</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">143762</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">144582</td>
         <td class="src coveredLine show_coveredLine"><span class="w">  </span><span class="p">}</span></td>
       </tr>
       <tr>
@@ -305,7 +306,7 @@
         <td class="text-right src linenos"><a class="normal" id="L20" href="#L20">20</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">146396</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">146836</td>
         <td class="src coveredLine show_coveredLine"><span class="w">  </span><span class="n">Value_t</span><span class="w"> </span><span class="n">Put</span><span class="p">(</span><span class="n">Key_t</span><span class="w"> </span><span class="n">key</span><span class="p">,</span><span class="w"> </span><span class="n">Value_t</span><span class="w"> </span><span class="n">pointer</span><span class="p">,</span><span class="w"> </span><span class="kt">unsigned</span><span class="w"> </span><span class="n">tid</span><span class="p">)</span><span class="w"> </span><span class="n">override</span><span class="w"> </span><span class="p">{</span></td>
       </tr>
       <tr>
@@ -321,12 +322,12 @@
           <details class="normal details-overlay">
             <summary>1/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 1 taken 146396 times.</div>
+              <div class="color-taken-branch">&check; Branch 1 taken 146836 times.</div>
               <div class="color-fg-danger">&cross; Branch 2 not taken.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">146396</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">146836</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">    </span><span class="n">std</span><span class="o">::</span><span class="n">unique_lock</span><span class="o">&lt;</span><span class="n">std</span><span class="o">::</span><span class="n">shared_mutex</span><span class="o">&gt;</span><span class="w"> </span><span class="n">lock</span><span class="p">(</span><span class="n">mu_</span><span class="p">);</span></td>
       </tr>
       <tr>
@@ -335,12 +336,12 @@
           <details class="normal details-overlay">
             <summary>1/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 1 taken 146396 times.</div>
+              <div class="color-taken-branch">&check; Branch 1 taken 146836 times.</div>
               <div class="color-fg-danger">&cross; Branch 2 not taken.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">146396</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">146836</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">    </span><span class="k">auto</span><span class="w"> </span><span class="n">it</span><span class="w">            </span><span class="o">=</span><span class="w"> </span><span class="n">map_</span><span class="p">.</span><span class="n">find</span><span class="p">(</span><span class="n">key</span><span class="p">);</span></td>
       </tr>
       <tr>
@@ -349,12 +350,12 @@
           <details class="normal details-overlay">
             <summary>2/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 2 taken 81530 times.</div>
-              <div class="color-taken-branch">&check; Branch 3 taken 64866 times.</div>
+              <div class="color-taken-branch">&check; Branch 2 taken 81536 times.</div>
+              <div class="color-taken-branch">&check; Branch 3 taken 65300 times.</div>
             </div>
           </details>
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">146396</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">146836</td>
         <td class="src coveredLine show_coveredLine"><span class="w">    </span><span class="n">Value_t</span><span class="w"> </span><span class="n">old_handle</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="n">it</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">map_</span><span class="p">.</span><span class="n">end</span><span class="p">())</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="n">kValueHandleNone</span><span class="w"> </span><span class="o">:</span><span class="w"> </span><span class="n">it</span><span class="o">-&gt;</span><span class="n">second</span><span class="p">;</span></td>
       </tr>
       <tr>
@@ -363,26 +364,26 @@
           <details class="normal details-overlay">
             <summary>1/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 1 taken 146396 times.</div>
+              <div class="color-taken-branch">&check; Branch 1 taken 146836 times.</div>
               <div class="color-fg-danger">&cross; Branch 2 not taken.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">146396</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">146836</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">    </span><span class="n">map_</span><span class="p">[</span><span class="n">key</span><span class="p">]</span><span class="w">          </span><span class="o">=</span><span class="w"> </span><span class="n">pointer</span><span class="p">;</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L26" href="#L26">26</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">146396</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">146836</td>
         <td class="src coveredLine show_coveredLine"><span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">old_handle</span><span class="p">;</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L27" href="#L27">27</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">146396</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">146836</td>
         <td class="src coveredLine show_coveredLine"><span class="w">  </span><span class="p">}</span></td>
       </tr>
       <tr>
@@ -643,8 +644,8 @@
         </main>
         <hr class="block-separator"/>
         <footer class="text-center">
-          Created using <a href="http://gcovr.com/en/8.8">GCOVR (Version 8.8)</a>
-          at 2026-11-30 10:37:07+00:00
+          Created using <a href="http://gcovr.com/en/8.9">GCOVR (Version 8.9)</a>
+          at 2026-12-02 11:37:25+00:00
         </footer>
       </div>
     </div>

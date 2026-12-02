@@ -15,7 +15,8 @@
         <div class="d-flex flex-justify-center">
           <h1>
             <a href="index.html" style="cursor: default; text-decoration: none">
-              GCC Code Coverage Report</a>
+              GCC Code Coverage Report
+            </a>
           </h1>
         </div>
         <hr class="block-separator"/>
@@ -29,7 +30,7 @@
             <path d="M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z"></path>
           </svg>
         </div>
-        <span>src/</span>
+        <span>src/ps/rdma/</span>
       </div>
       <div class="d-flex flex-wrap" style="margin-bottom: 2px;">
         <div class="mr-2" style="min-width: 70px;">Coverage:</div>
@@ -206,7 +207,7 @@
   </div>
   <div class="Box-row Box-row--focus-gray py-2 d-flex">
     <div role="gridcell" class="color-fg-muted flex-auto min-width-0 col-md-2"><a href="#L374">petps::StatusWordDone(petps::StatusWord const&amp;, unsigned long) (src/ps/rdma/rdma_protocol.h:374)</a>    </div>
-    <div role="gridcell" class="color-fg-muted flex-auto min-width-0 d-flex flex-justify-end flex-wrap flex-items-baseline" data-sort="7892">called 7892 times</div>
+    <div role="gridcell" class="color-fg-muted flex-auto min-width-0 d-flex flex-justify-end flex-wrap flex-items-baseline" data-sort="4798">called 4798 times</div>
     <div role="gridcell" class="color-fg-muted d-flex flex-justify-end flex-wrap col-2">100.0%</div>
     <div role="gridcell" class="color-fg-muted d-flex flex-justify-end flex-wrap col-2">-%</div>
     <div role="gridcell" class="color-fg-muted d-flex flex-justify-end flex-wrap col-2">100.0%</div>
@@ -246,7 +247,7 @@
         <main>
 <div class="Box m-3">
   <div class="Box-header d-flex flex-space-between sticky">
-    ps/rdma/rdma_protocol.h
+    rdma_protocol.h
     <div class="toggle-buttons">
       <button type="button" class="button_toggle_coveredLine show_coveredLine" value="coveredLine" title="Toggle covered lines">86 covered</button>
       <button type="button" class="button_toggle_uncoveredLine show_uncoveredLine" value="uncoveredLine" title="Toggle uncovered lines">61 uncovered</button>
@@ -254,7 +255,7 @@
     </div>
     <div class="nav">
       <a class="nav prev" href="index.rdma_distributed_executor.cc.f95a204b0bb865d03794831e9de15cab.html"></a>
-      <a class="nav index" href="index.rdma.e75d66aa365386efec5afc8449edce65.html"></a>
+      <a class="nav index" href="index.html"></a>
       <a class="nav next" href="index.rdma_ps_client_adapter.cc.50ac430e984ee5052d69de861a6164b7.html"></a>
     </div>
   </div>
@@ -3225,7 +3226,7 @@
         <td class="text-right src linenos"><a class="normal" id="L374" href="#L374">374</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">7892</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">4798</td>
         <td class="src coveredLine show_coveredLine"><span class="kr">inline</span><span class="w"> </span><span class="kt">bool</span><span class="w"> </span><span class="nf">StatusWordDone</span><span class="p">(</span><span class="k">const</span><span class="w"> </span><span class="n">StatusWord</span><span class="o">&amp;</span><span class="w"> </span><span class="n">status</span><span class="p">,</span><span class="w"> </span><span class="n">std</span><span class="o">::</span><span class="kt">uint64_t</span><span class="w"> </span><span class="n">seq</span><span class="p">)</span><span class="w"> </span><span class="p">{</span></td>
       </tr>
       <tr>
@@ -3235,11 +3236,11 @@
             <summary>2/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
               <div class="color-taken-branch">&check; Branch 1 taken 8 times.</div>
-              <div class="color-taken-branch">&check; Branch 2 taken 7884 times.</div>
+              <div class="color-taken-branch">&check; Branch 2 taken 4790 times.</div>
             </div>
           </details>
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">15792</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">9604</td>
         <td class="src coveredLine show_coveredLine"><span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="n">status</span><span class="p">.</span><span class="n">state</span><span class="p">.</span><span class="n">load</span><span class="p">(</span><span class="n">std</span><span class="o">::</span><span class="n">memory_order_acquire</span><span class="p">)</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">kRcSlotDone</span><span class="w"> </span><span class="o">&amp;&amp;</span></td>
       </tr>
       <tr>
@@ -3253,7 +3254,7 @@
             </div>
           </details>
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">7908</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">4814</td>
         <td class="src coveredLine show_coveredLine"><span class="w">         </span><span class="n">status</span><span class="p">.</span><span class="n">seq</span><span class="p">.</span><span class="n">load</span><span class="p">(</span><span class="n">std</span><span class="o">::</span><span class="n">memory_order_acquire</span><span class="p">)</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">seq</span><span class="p">;</span></td>
       </tr>
       <tr>
@@ -3360,12 +3361,12 @@
           <details class="normal details-overlay">
             <summary>1/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 1 taken 7880 times.</div>
+              <div class="color-taken-branch">&check; Branch 1 taken 4786 times.</div>
               <div class="color-fg-danger">&cross; Branch 2 not taken.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">7880</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">4786</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">  </span><span class="k">while</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">StatusWordDone</span><span class="p">(</span><span class="n">status</span><span class="p">,</span><span class="w"> </span><span class="n">seq</span><span class="p">))</span><span class="w"> </span><span class="p">{</span></td>
       </tr>
       <tr>
@@ -3375,11 +3376,11 @@
             <summary>1/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
               <div class="color-fg-danger">&cross; Branch 0 not taken.</div>
-              <div class="color-taken-branch">&check; Branch 1 taken 7880 times.</div>
+              <div class="color-taken-branch">&check; Branch 1 taken 4786 times.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">7880</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">4786</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">spins</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="n">spin_iterations</span><span class="p">)</span><span class="w"> </span><span class="p">{</span></td>
       </tr>
       <tr>
@@ -3400,14 +3401,14 @@
         <td class="text-right src linenos"><a class="normal" id="L395" href="#L395">395</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">7880</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">4786</td>
         <td class="src coveredLine show_coveredLine"><span class="w">      </span><span class="n">spins</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">0</span><span class="p">;</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L396" href="#L396">396</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">7880</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">4786</td>
         <td class="src coveredLine show_coveredLine"><span class="w">      </span><span class="n">std</span><span class="o">::</span><span class="n">this_thread</span><span class="o">::</span><span class="n">yield</span><span class="p">();</span></td>
       </tr>
       <tr>
@@ -3423,12 +3424,12 @@
           <details class="normal details-overlay">
             <summary>1/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 0 taken 7880 times.</div>
+              <div class="color-taken-branch">&check; Branch 0 taken 4786 times.</div>
               <div class="color-fg-danger">&cross; Branch 1 not taken.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">15760</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">9572</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">timeout_ms</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">0</span><span class="w"> </span><span class="o">&amp;&amp;</span></td>
       </tr>
       <tr>
@@ -3437,12 +3438,12 @@
           <details class="normal details-overlay">
             <summary>1/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 1 taken 7880 times.</div>
+              <div class="color-taken-branch">&check; Branch 1 taken 4786 times.</div>
               <div class="color-fg-danger">&cross; Branch 2 not taken.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">7880</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">4786</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">        </span><span class="n">std</span><span class="o">::</span><span class="n">chrono</span><span class="o">::</span><span class="n">duration_cast</span><span class="o">&lt;</span><span class="n">std</span><span class="o">::</span><span class="n">chrono</span><span class="o">::</span><span class="n">milliseconds</span><span class="o">&gt;</span><span class="p">(</span></td>
       </tr>
       <tr>
@@ -3451,14 +3452,14 @@
           <details class="normal details-overlay">
             <summary>3/4</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 2 taken 7880 times.</div>
+              <div class="color-taken-branch">&check; Branch 2 taken 4786 times.</div>
               <div class="color-fg-danger">&cross; Branch 3 not taken.</div>
               <div class="color-taken-branch">&check; Branch 4 taken 2 times.</div>
-              <div class="color-taken-branch">&check; Branch 5 taken 7878 times.</div>
+              <div class="color-taken-branch">&check; Branch 5 taken 4784 times.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">15760</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">9572</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">            </span><span class="n">std</span><span class="o">::</span><span class="n">chrono</span><span class="o">::</span><span class="n">steady_clock</span><span class="o">::</span><span class="n">now</span><span class="p">()</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="n">start</span><span class="p">)</span></td>
       </tr>
       <tr>
@@ -3468,11 +3469,11 @@
             <summary>2/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
               <div class="color-taken-branch">&check; Branch 1 taken 2 times.</div>
-              <div class="color-taken-branch">&check; Branch 2 taken 7878 times.</div>
+              <div class="color-taken-branch">&check; Branch 2 taken 4784 times.</div>
             </div>
           </details>
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">7880</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">4786</td>
         <td class="src coveredLine show_coveredLine"><span class="w">                </span><span class="p">.</span><span class="n">count</span><span class="p">()</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="n">timeout_ms</span><span class="p">)</span><span class="w"> </span><span class="p">{</span></td>
       </tr>
       <tr>
@@ -3807,8 +3808,8 @@
         </main>
         <hr class="block-separator"/>
         <footer class="text-center">
-          Created using <a href="http://gcovr.com/en/8.8">GCOVR (Version 8.8)</a>
-          at 2026-11-30 10:37:07+00:00
+          Created using <a href="http://gcovr.com/en/8.9">GCOVR (Version 8.9)</a>
+          at 2026-12-02 11:37:25+00:00
         </footer>
       </div>
     </div>

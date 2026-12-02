@@ -15,7 +15,8 @@
         <div class="d-flex flex-justify-center">
           <h1>
             <a href="index.html" style="cursor: default; text-decoration: none">
-              GCC Code Coverage Report</a>
+              GCC Code Coverage Report
+            </a>
           </h1>
         </div>
         <hr class="block-separator"/>
@@ -29,7 +30,7 @@
             <path d="M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z"></path>
           </svg>
         </div>
-        <span>src/</span>
+        <span>src/optimizer/</span>
       </div>
       <div class="d-flex flex-wrap" style="margin-bottom: 2px;">
         <div class="mr-2" style="min-width: 70px;">Coverage:</div>
@@ -157,7 +158,7 @@
   </div>
   <div class="Box-row Box-row--focus-gray py-2 d-flex">
     <div role="gridcell" class="color-fg-muted flex-auto min-width-0 col-md-2"><a href="#L105">CreateOptimizer(nlohmann::json_abi_v3_11_2::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_11_2::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt; const&amp;) (src/optimizer/optimizer.cpp:105)</a>    </div>
-    <div role="gridcell" class="color-fg-muted flex-auto min-width-0 d-flex flex-justify-end flex-wrap flex-items-baseline" data-sort="46">called 46 times</div>
+    <div role="gridcell" class="color-fg-muted flex-auto min-width-0 d-flex flex-justify-end flex-wrap flex-items-baseline" data-sort="48">called 48 times</div>
     <div role="gridcell" class="color-fg-muted d-flex flex-justify-end flex-wrap col-2">82.8%</div>
     <div role="gridcell" class="color-fg-muted d-flex flex-justify-end flex-wrap col-2">48.6%</div>
     <div role="gridcell" class="color-fg-muted d-flex flex-justify-end flex-wrap col-2">64.0%</div>
@@ -211,7 +212,7 @@
         <main>
 <div class="Box m-3">
   <div class="Box-header d-flex flex-space-between sticky">
-    optimizer/optimizer.cpp
+    optimizer.cpp
     <div class="toggle-buttons">
       <button type="button" class="button_toggle_coveredLine show_coveredLine" value="coveredLine" title="Toggle covered lines">121 covered</button>
       <button type="button" class="button_toggle_uncoveredLine show_uncoveredLine" value="uncoveredLine" title="Toggle uncovered lines">273 uncovered</button>
@@ -219,7 +220,7 @@
     </div>
     <div class="nav">
       <a class="nav prev" href="index.shm_file.h.fdbd3d656637e06735c734ae41167e50.html"></a>
-      <a class="nav index" href="index.optimizer.5621ead4f8fecfdcbdb2a8dacaf031ea.html"></a>
+      <a class="nav index" href="index.html"></a>
       <a class="nav next" href="index.optimizer.h.6c1f2b26499cb1648e8a4a4cd3aa778c.html"></a>
     </div>
   </div>
@@ -1147,7 +1148,7 @@
         <td class="text-right src linenos"><a class="normal" id="L105" href="#L105">105</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">46</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">48</td>
         <td class="src coveredLine show_coveredLine"><span class="n">std</span><span class="o">::</span><span class="n">unique_ptr</span><span class="o">&lt;</span><span class="n">Optimizer</span><span class="o">&gt;</span><span class="w"> </span><span class="n">CreateOptimizer</span><span class="p">(</span><span class="k">const</span><span class="w"> </span><span class="n">json</span><span class="o">&amp;</span><span class="w"> </span><span class="n">config</span><span class="p">)</span><span class="w"> </span><span class="p">{</span></td>
       </tr>
       <tr>
@@ -1157,11 +1158,11 @@
             <summary>1/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
               <div class="color-fg-danger">&cross; Branch 1 not taken.</div>
-              <div class="color-taken-branch">&check; Branch 2 taken 46 times.</div>
+              <div class="color-taken-branch">&check; Branch 2 taken 48 times.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">46</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">48</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">config</span><span class="p">.</span><span class="n">is_object</span><span class="p">())</span><span class="w"> </span><span class="p">{</span></td>
       </tr>
       <tr>
@@ -1191,12 +1192,12 @@
           <details class="normal details-overlay">
             <summary>1/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 1 taken 46 times.</div>
+              <div class="color-taken-branch">&check; Branch 1 taken 48 times.</div>
               <div class="color-fg-danger">&cross; Branch 2 not taken.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">46</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">48</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">  </span><span class="k">const</span><span class="w"> </span><span class="n">std</span><span class="o">::</span><span class="n">string</span><span class="w"> </span><span class="n">type</span><span class="w">    </span><span class="o">=</span><span class="w"> </span><span class="n">config</span><span class="p">.</span><span class="n">value</span><span class="p">(</span><span class="s">"type"</span><span class="p">,</span><span class="w"> </span><span class="s">"SGD"</span><span class="p">);</span></td>
       </tr>
       <tr>
@@ -1205,12 +1206,12 @@
           <details class="normal details-overlay">
             <summary>1/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 1 taken 46 times.</div>
+              <div class="color-taken-branch">&check; Branch 1 taken 48 times.</div>
               <div class="color-fg-danger">&cross; Branch 2 not taken.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">46</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">48</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">  </span><span class="k">const</span><span class="w"> </span><span class="kt">float</span><span class="w"> </span><span class="n">learning_rate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">config</span><span class="p">.</span><span class="n">value</span><span class="p">(</span><span class="s">"learning_rate"</span><span class="p">,</span><span class="w"> </span><span class="mf">0.01f</span><span class="p">);</span></td>
       </tr>
       <tr>
@@ -1219,16 +1220,16 @@
           <details class="normal details-overlay">
             <summary>3/6</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 1 taken 46 times.</div>
+              <div class="color-taken-branch">&check; Branch 1 taken 48 times.</div>
               <div class="color-fg-danger">&cross; Branch 2 not taken.</div>
               <div class="color-fg-danger">&cross; Branch 3 not taken.</div>
-              <div class="color-taken-branch">&check; Branch 4 taken 46 times.</div>
+              <div class="color-taken-branch">&check; Branch 4 taken 48 times.</div>
               <div class="color-fg-danger">&cross; Branch 5 not taken.</div>
-              <div class="color-taken-branch">&check; Branch 6 taken 46 times.</div>
+              <div class="color-taken-branch">&check; Branch 6 taken 48 times.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">46</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">48</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">std</span><span class="o">::</span><span class="n">isfinite</span><span class="p">(</span><span class="n">learning_rate</span><span class="p">)</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="n">learning_rate</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mf">0.0f</span><span class="p">)</span><span class="w"> </span><span class="p">{</span></td>
       </tr>
       <tr>
@@ -1258,12 +1259,12 @@
           <details class="normal details-overlay">
             <summary>2/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 1 taken 40 times.</div>
+              <div class="color-taken-branch">&check; Branch 1 taken 42 times.</div>
               <div class="color-taken-branch">&check; Branch 2 taken 6 times.</div>
             </div>
           </details>
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">46</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">48</td>
         <td class="src coveredLine show_coveredLine"><span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">type</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="s">"SGD"</span><span class="p">)</span></td>
       </tr>
       <tr>
@@ -1272,12 +1273,12 @@
           <details class="normal details-overlay">
             <summary>1/2</summary>
             <div class="text-left position-absolute color-bg-subtle p-3 mt-2" style="z-index: 1;">
-              <div class="color-taken-branch">&check; Branch 1 taken 40 times.</div>
+              <div class="color-taken-branch">&check; Branch 1 taken 42 times.</div>
               <div class="color-fg-danger">&cross; Branch 2 not taken.</div>
             </div>
           </details>
         </td>
-        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">40</td>
+        <td class="linecount partialCoveredLine show_partialCoveredLine pr-2 pl-2 color-fg-muted text-right">42</td>
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">std</span><span class="o">::</span><span class="n">make_unique</span><span class="o">&lt;</span><span class="n">SGD</span><span class="o">&gt;</span><span class="p">(</span><span class="n">learning_rate</span><span class="p">);</span></td>
       </tr>
       <tr>
@@ -1584,7 +1585,7 @@
         <td class="text-right src linenos"><a class="normal" id="L139" href="#L139">139</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
-        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">46</td>
+        <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">48</td>
         <td class="src coveredLine show_coveredLine"><span class="p">}</span></td>
       </tr>
       <tr>
@@ -8155,8 +8156,8 @@
         </main>
         <hr class="block-separator"/>
         <footer class="text-center">
-          Created using <a href="http://gcovr.com/en/8.8">GCOVR (Version 8.8)</a>
-          at 2026-11-30 10:37:07+00:00
+          Created using <a href="http://gcovr.com/en/8.9">GCOVR (Version 8.9)</a>
+          at 2026-12-02 11:37:25+00:00
         </footer>
       </div>
     </div>
