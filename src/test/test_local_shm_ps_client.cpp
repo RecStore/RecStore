@@ -576,12 +576,55 @@ TEST_F(LocalShmPSClientTest, TimedOutGetQuarantinesItsSlot) {
   EXPECT_EQ(client.WaitGetParameterFlat(&first), -1);
   EXPECT_TRUE(first.quarantined);
   client.ReleaseGetParameterFlat(&first);
+  EXPECT_EQ(client.QuarantinedSlotCount(), 1u);
+  // The request never reached the server (still kReady), so the slot must stay
+  // quarantined instead of being recycled into the free queue.
+  EXPECT_EQ(client.ReclaimQuarantinedSlots(), 0u);
+  EXPECT_EQ(client.QuarantinedSlotCount(), 1u);
 
   LocalShmFlatGetHandle second;
   ASSERT_EQ(client.SubmitGetParameterFlat(key_array, 1, 4, &second), 0);
   EXPECT_NE(second.slot_id, first_slot);
   EXPECT_EQ(client.WaitGetParameterFlat(&second), -1);
   client.ReleaseGetParameterFlat(&second);
+}
+
+TEST_F(LocalShmPSClientTest, CompletedQuarantinedSlotReturnsToFreeQueue) {
+  auto config = MakeLocalShmConfig(
+      MakeUniqueRegionName("recstore_local_shm_ps_client_reclaim"));
+  config["local_shm"]["client_timeout_ms"] = 20;
+  LocalShmParameterServer server;
+  server.Init(config);
+  LocalShmPSClient client(config["local_shm"]);
+
+  std::vector<uint64_t> keys = {1};
+  base::ConstArray<uint64_t> key_array(keys);
+
+  LocalShmFlatGetHandle handle;
+  ASSERT_EQ(client.SubmitGetParameterFlat(key_array, 1, 4, &handle), 0);
+  const uint32_t slot_id    = handle.slot_id;
+  const uint64_t request_id = handle.request_id;
+  ASSERT_EQ(client.WaitGetParameterFlat(&handle), -1);
+  client.ReleaseGetParameterFlat(&handle);
+  ASSERT_EQ(client.QuarantinedSlotCount(), 1u);
+
+  // Simulate the server finishing the abandoned request after the client gave
+  // up: this is the state transition FinishWithStatus() performs. A real server
+  // also consumes the ready-queue entry before this point, which is why
+  // reclaiming on kDone/kError cannot double-process a request.
+  auto* header = client.region_.slot_header(slot_id);
+  ASSERT_EQ(header->request_id, request_id);
+  header->status_code = static_cast<uint32_t>(LocalStatusCode::kOk);
+  header->state.store(
+      static_cast<uint32_t>(LocalSlotState::kDone), std::memory_order_release);
+
+  EXPECT_EQ(client.ReclaimQuarantinedSlots(), 1u);
+  EXPECT_EQ(client.QuarantinedSlotCount(), 0u);
+  EXPECT_EQ(client.ReclaimedQuarantinedSlotCount(), 1u);
+  EXPECT_EQ(header->state.load(std::memory_order_acquire),
+            static_cast<uint32_t>(LocalSlotState::kFree));
+  // A second sweep is a no-op.
+  EXPECT_EQ(client.ReclaimQuarantinedSlots(), 0u);
 }
 
 TEST_F(LocalShmPSClientTest,
