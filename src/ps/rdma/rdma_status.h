@@ -25,6 +25,10 @@ enum class RpcStatus : std::int32_t {
   kValueSizeMismatch = -4,
   kServerDraining    = -5,
   kInternalError     = -6,
+  // The server lost a completion on this lane (the client's status word never
+  // arrived) and now reports the lane as broken instead of acknowledging. The
+  // client retires the lane and its rebuild path takes over.
+  kLaneUnhealthy = -7,
 };
 
 inline const char* RpcStatusToString(RpcStatus status) {
@@ -45,6 +49,8 @@ inline const char* RpcStatusToString(RpcStatus status) {
     return "server_draining";
   case RpcStatus::kInternalError:
     return "internal_error";
+  case RpcStatus::kLaneUnhealthy:
+    return "lane_unhealthy";
   }
   return "unknown";
 }

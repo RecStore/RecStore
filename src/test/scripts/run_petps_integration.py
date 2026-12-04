@@ -151,6 +151,14 @@ def main():
         help="test-only: server interval between lane-generation checks",
     )
     parser.add_argument(
+        "--rdma-rc-server-fail-completion-count",
+        type=int,
+        help=(
+            "test-only: fail this many server response completions so the "
+            "lane-unhealthy path is driven deterministically"
+        ),
+    )
+    parser.add_argument(
         "--rdma-op-retry-max-attempts",
         type=int,
         help="retries for idempotent synchronous GET/PUT",
@@ -267,6 +275,9 @@ def main():
             ),
             rdma_lane_rebuild_enabled=args.rdma_lane_rebuild or None,
             rdma_lane_rebuild_poll_ms=args.rdma_lane_rebuild_poll_ms,
+            rdma_rc_server_fail_completion_count=(
+                args.rdma_rc_server_fail_completion_count
+            ),
             rdma_op_retry_max_attempts=args.rdma_op_retry_max_attempts,
             rdma_rc_fake_get_mode=args.rdma_fake_get_mode,
             rdma_rc_server_fence_stats_interval_ms=(
@@ -290,6 +301,13 @@ def main():
                 client_argv.append(
                     "--rdma_rc_server_get_worker_hold_us="
                     f"{args.rdma_rc_server_get_worker_hold_us}"
+                )
+            if args.rdma_rc_server_fail_completion_count:
+                # Test-only: the integration test gates on the same flag, so
+                # pass it through without making it a production option.
+                client_argv.append(
+                    "--rdma_rc_server_fail_completion_count="
+                    f"{args.rdma_rc_server_fail_completion_count}"
                 )
             completed = runner.run_client(
                 client_argv,

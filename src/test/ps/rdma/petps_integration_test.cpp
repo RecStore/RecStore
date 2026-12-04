@@ -40,6 +40,7 @@ DECLARE_int32(rdma_rc_server_ready_delay_ms);
 DECLARE_int32(rdma_lane_rebuild_max_attempts);
 DECLARE_int32(rdma_lane_rebuild_cooldown_ms);
 DECLARE_int32(rdma_lane_rebuild_wait_ms);
+DECLARE_int32(rdma_rc_server_fail_completion_count);
 DECLARE_int32(rdma_rc_slots_per_qp);
 DECLARE_int32(rdma_wait_timeout_ms);
 DECLARE_string(rdma_get_response_mode);
@@ -179,6 +180,19 @@ struct PetPSClientTestAccess {
     std::lock_guard<std::mutex> guard(client.mu_);
     client.MarkLaneDirty(
         qp_index, "test_forced", nullptr, 0, /*rebuildable=*/true);
+  }
+
+  // True while the lane is retired or its rebuild is still in flight.
+  static bool LaneRecovering(PetPSClient& client, int qp_index) {
+    std::lock_guard<std::mutex> guard(client.mu_);
+    const auto& lane = client.qps_.at(static_cast<std::size_t>(qp_index));
+    return lane.dirty.load(std::memory_order_relaxed) ||
+           lane.rebuilding.load(std::memory_order_relaxed);
+  }
+
+  static int LaneRebuildAttempts(PetPSClient& client, int qp_index) {
+    std::lock_guard<std::mutex> guard(client.mu_);
+    return client.qps_.at(static_cast<std::size_t>(qp_index)).rebuild_attempts;
   }
 };
 
@@ -1469,6 +1483,79 @@ TEST(PetPSIntegrationTest, LaneRebuildResumesServiceSingleShard) {
   // A second round proves the generations keep advancing in lockstep.
   ASSERT_EQ(petps::PetPSClientTestAccess::RebuildAllLanes(client), lanes);
   expect_get_ok();
+}
+
+// #395 Part 2: a lost completion must not leave the client blocked until its
+// wait timeout. The server marks the lane unhealthy and reports kLaneUnhealthy
+// on the same slot, so the existing client rebuild path runs right away. The
+// injected failure comes from --rdma_rc_server_fail_completion_count.
+TEST(PetPSIntegrationTest, CompletionFailureRebuildsLaneSingleShard) {
+  if (!FLAGS_rdma_lane_rebuild_enabled) {
+    GTEST_SKIP() << "requires --rdma_lane_rebuild_enabled on server and client";
+  }
+  if (FLAGS_rdma_rc_server_fail_completion_count <= 0) {
+    GTEST_SKIP() << "requires --rdma_rc_server_fail_completion_count";
+  }
+  const int embedding_dim = FLAGS_value_size / sizeof(float);
+  auto& client            = SingleShardClient();
+  const std::vector<std::uint64_t> keys{7800001, 7800002, 7800003};
+
+  // The first RPC consumes the injected failure on lane 0. It must surface as
+  // a lane failure well inside the wait budget, not as a silent timeout.
+  bool first_failed = false;
+  const auto start  = std::chrono::steady_clock::now();
+  try {
+    auto values = MakeValues(keys, embedding_dim);
+    client.PutParameter(keys, values);
+  } catch (const petps::ShardUnreachableError&) {
+    first_failed = true;
+  }
+  const auto waited_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - start)
+          .count();
+  ASSERT_TRUE(first_failed) << "the server did not report the unhealthy lane";
+  EXPECT_LT(waited_ms, 5000)
+      << "the client waited for its timeout instead of the server verdict";
+  EXPECT_TRUE(petps::PetPSClientTestAccess::LaneRecovering(client, 0))
+      << "lane 0 was not retired after the lost completion";
+
+  // Each acquire schedules the async rebuild while the other lanes serve.
+  bool served = false;
+  for (int attempt = 0; attempt < 8 && !served; ++attempt) {
+    try {
+      auto values = MakeValues(keys, embedding_dim);
+      served      = client.PutParameter(keys, values) == 0;
+    } catch (const std::exception&) {
+      served = false;
+    }
+    if (!served) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
+  ASSERT_TRUE(served) << "service did not resume within eight retries";
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (petps::PetPSClientTestAccess::LaneRecovering(client, 0) &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_FALSE(petps::PetPSClientTestAccess::LaneRecovering(client, 0))
+      << "lane 0 did not finish its rebuild";
+  EXPECT_GE(petps::PetPSClientTestAccess::LaneRebuildAttempts(client, 0), 1);
+
+  void* recv_buffer =
+      client.GetReceiveBuffer(client.ResponseBufferBytes(keys.size()));
+  const int rpc_id = client.GetParameter(
+      base::ConstArray<std::uint64_t>(keys),
+      static_cast<float*>(recv_buffer),
+      false);
+  client.WaitRPCFinish(rpc_id);
+  ExpectFlatSlots(static_cast<float*>(recv_buffer),
+                  MakeValues(keys, embedding_dim),
+                  embedding_dim);
+  client.RevokeRPCResource(rpc_id);
 }
 
 // A rebuild must not hold the client mutex across the bilateral handshake:
