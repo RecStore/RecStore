@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -7,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "base/array.h"
 #include "base/factory.h"
@@ -120,13 +122,25 @@ public:
   GetPrefetchResult(uint64_t prefetch_id, base::RecTensor& values) override;
 
 private:
+  struct QuarantinedSlot {
+    uint32_t slot_id;
+    uint64_t request_id;
+  };
+
   int AcquireSlot();
   void ReleaseSlot(uint32_t slot_id);
   // Returns the slot only when the server actually finished this request.
   // After a timeout the server may still be reading the request payload or
   // writing the response, so recycling the slot would corrupt the next
   // request; the slot is quarantined instead.
-  void ReleaseSlotAfterWait(uint32_t slot_id, bool waited);
+  void ReleaseSlotAfterWait(uint32_t slot_id, uint64_t request_id, bool waited);
+  // Records a timed-out slot so ReclaimQuarantinedSlots() can hand it back
+  // once the server has finished it.
+  void QuarantineSlot(uint32_t slot_id, uint64_t request_id);
+  // Returns quarantined slots whose request reached kDone/kError to the free
+  // queue. Safe because the server is finished with the payload; a still
+  // running request (kWriting/kReady/kRunning) stays quarantined.
+  size_t ReclaimQuarantinedSlots();
   bool WaitForSlot(uint32_t slot_id, uint64_t request_id);
   uint64_t NextRequestId();
   uint32_t ResolveReadyQueueId(const json& config) const;
@@ -134,6 +148,16 @@ private:
   void FinalizeActiveRequestProfile(
       const LocalShmSlotHeader* header,
       const std::chrono::steady_clock::time_point& request_start) const;
+
+public:
+  // Slots waiting for the server to finish before they can return to the free
+  // queue, and the total that have been handed back so far.
+  uint64_t QuarantinedSlotCount() const {
+    return quarantined_slots_.load(std::memory_order_relaxed);
+  }
+  uint64_t ReclaimedQuarantinedSlotCount() const {
+    return reclaimed_quarantined_slots_.load(std::memory_order_relaxed);
+  }
 
 private:
   LocalShmRegion region_;
@@ -145,6 +169,10 @@ private:
   std::unordered_map<std::string, int64_t> table_embedding_dims_;
   std::mutex prefetch_mu_;
   std::unordered_map<uint64_t, std::future<base::RecTensor>> prefetch_map_;
+  std::mutex quarantine_mu_;
+  std::vector<QuarantinedSlot> quarantined_list_;
+  std::atomic<uint64_t> quarantined_slots_{0};
+  std::atomic<uint64_t> reclaimed_quarantined_slots_{0};
 };
 
 // Per-thread profile of the last completed local_shm request. Exposed so
