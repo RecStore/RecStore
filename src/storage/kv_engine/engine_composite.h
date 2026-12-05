@@ -45,6 +45,13 @@ inline bool MissingBatchInsertEnabled() {
   return enabled;
 }
 
+// Prototype: insert zero rows for GET misses while the trainer is in its
+// dense window. Default off until the ordering and lifecycle are validated.
+inline bool AsyncMissingInsertEnabled() {
+  const char* value = std::getenv("RECSTORE_ASYNC_MISSING_INSERT");
+  return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
 class KVEngineComposite : public BaseKV {
   struct OnlineSnapshot {
     uint64_t key;
@@ -54,6 +61,10 @@ class KVEngineComposite : public BaseKV {
   struct OnlineJob {
     uint64_t generation;
     std::vector<OnlineSnapshot> hot;
+  };
+  struct MissingInsertJob {
+    std::vector<uint64_t> keys;
+    int64_t dim = 0;
   };
 
 public:
@@ -134,6 +145,7 @@ public:
   }
 
   ~KVEngineComposite() override {
+    StopMissingWorker();
     if (background_thread_.joinable()) {
       {
         std::lock_guard<std::mutex> lock(background_mu_);
@@ -395,6 +407,15 @@ public:
               std::chrono::steady_clock::now() - index_lookup_start)
               .count());
     }
+    thread_local std::vector<uint64_t> async_missing_keys;
+    async_missing_keys.clear();
+    if (AsyncMissingInsertEnabled()) {
+      async_missing_keys.reserve(handles.size());
+      for (size_t row = 0; row < handles.size(); ++row) {
+        if (handles[row] == kValueHandleNone)
+          async_missing_keys.push_back(keys[static_cast<int>(row)]);
+      }
+    }
 
     std::uint64_t missing_zero_fill_ns = 0;
     std::uint64_t missing_rows         = 0;
@@ -416,6 +437,7 @@ public:
                 .count());
         stats->missing_rows = missing_rows;
       }
+      EnqueueMissingRows(async_missing_keys, embedding_dim);
       return true;
     }
     std::vector<uint64_t> batch_handles;
@@ -503,7 +525,150 @@ public:
       online_lock.unlock();
       MaybeAdmit(cold_keys, tid, keys.Size(), std::move(snapshots), generation);
     }
+    EnqueueMissingRows(async_missing_keys, embedding_dim);
     return true;
+  }
+
+  void EnqueueMissingRows(const std::vector<uint64_t>& keys, int64_t dim) {
+    if (keys.empty() || !AsyncMissingInsertEnabled())
+      return;
+    std::lock_guard<std::mutex> lock(missing_mu_);
+    if (missing_disabled_ || missing_stop_)
+      return;
+    // Bound the backlog: a caller that only reads and never reaches the update
+    // barrier must not grow the queue without limit. Dropped keys are still
+    // inserted by the synchronous miss path in ApplySgdUpdateFlat.
+    if (missing_queued_keys_ + keys.size() > kMissingQueueKeyLimit)
+      return;
+    if (!missing_thread_.joinable()) {
+      try {
+        missing_thread_ = std::thread([this] { MissingInsertLoop(); });
+      } catch (...) {
+        LOG(ERROR) << "failed to start async missing-row worker";
+        missing_disabled_ = true;
+        return;
+      }
+    }
+    missing_queued_keys_ += keys.size();
+    missing_queue_.push_back(MissingInsertJob{keys, dim});
+    missing_cv_.notify_one();
+  }
+
+  void WaitForMissingInserts() {
+    if (!AsyncMissingInsertEnabled())
+      return;
+    std::unique_lock<std::mutex> lock(missing_mu_);
+    missing_cv_.wait(lock, [this] {
+      return missing_queue_.empty() && !missing_active_;
+    });
+    if (missing_error_) {
+      // Best effort only: the update path below still inserts missing rows
+      // itself, so a worker failure must not fail training.
+      LOG(ERROR) << "async missing-row pre-insert failed; disabled";
+      missing_error_ = nullptr;
+    }
+  }
+
+  void MissingInsertLoop() {
+    for (;;) {
+      MissingInsertJob job;
+      {
+        std::unique_lock<std::mutex> lock(missing_mu_);
+        missing_cv_.wait(lock, [this] {
+          return missing_stop_ || !missing_queue_.empty();
+        });
+        if (missing_stop_ && missing_queue_.empty())
+          return;
+        job = std::move(missing_queue_.front());
+        missing_queue_.pop_front();
+        missing_queued_keys_ -= job.keys.size();
+        missing_active_ = true;
+      }
+      try {
+        InsertMissingRowsLocked(job.keys, job.dim);
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(missing_mu_);
+        if (!missing_error_)
+          missing_error_ = std::current_exception();
+        missing_disabled_ = true;
+        missing_queue_.clear();
+        missing_queued_keys_ = 0;
+      }
+      {
+        std::lock_guard<std::mutex> lock(missing_mu_);
+        missing_active_ = false;
+        missing_cv_.notify_all();
+      }
+    }
+  }
+
+  void InsertMissingRowsLocked(const std::vector<uint64_t>& keys, int64_t dim) {
+    if (keys.empty() || dim <= 0)
+      return;
+    const size_t row_bytes = static_cast<size_t>(dim) * sizeof(float);
+    ValidateOnlineRowSize(row_bytes);
+    auto online_lock = LockOnlineWrite();
+    std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
+
+    std::vector<uint64_t> unique;
+    unique.reserve(keys.size());
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(keys.size());
+    for (uint64_t key : keys) {
+      if (seen.insert(key).second)
+        unique.push_back(key);
+    }
+
+    std::vector<Value_t> handles(unique.size(), kValueHandleNone);
+    index_->BatchGet(base::ConstArray<uint64_t>(unique), handles.data(), 0);
+    std::vector<uint64_t> missing;
+    missing.reserve(unique.size());
+    for (size_t i = 0; i < unique.size(); ++i) {
+      if (handles[i] == kValueHandleNone)
+        missing.push_back(unique[i]);
+    }
+    if (missing.empty())
+      return;
+
+    // Only a real publication invalidates staged online-admission snapshots;
+    // a job whose keys were all inserted meanwhile must not bump the
+    // generation and drop concurrent admission work.
+    BumpOnlineGeneration();
+    std::vector<float> zeros(missing.size() * static_cast<size_t>(dim), 0.0f);
+    std::vector<ValueStore::WriteSpec> specs;
+    specs.reserve(missing.size());
+    for (size_t i = 0; i < missing.size(); ++i) {
+      specs.push_back({zeros.data() + i * static_cast<size_t>(dim), row_bytes});
+    }
+    auto new_handles = value_store_->BatchAllocAndWrite(missing, specs);
+    if (new_handles.size() != missing.size())
+      throw std::runtime_error("async missing-row allocation size mismatch");
+    for (Value_t handle : new_handles) {
+      if (handle == kValueHandleNone)
+        throw std::runtime_error("async missing-row allocation failed");
+    }
+    try {
+      index_->BatchInsertKnownAbsent(
+          base::ConstArray<uint64_t>(missing), new_handles.data(), 0);
+    } catch (...) {
+      for (Value_t handle : new_handles)
+        value_store_->Free(handle);
+      throw;
+    }
+    // These rows are published by the worker, not by a training tid, so they
+    // get their own checkpoint slot instead of racing a real tid's vector.
+    async_tracked_keys_.insert(
+        async_tracked_keys_.end(), missing.begin(), missing.end());
+  }
+
+  void StopMissingWorker() {
+    {
+      std::lock_guard<std::mutex> lock(missing_mu_);
+      missing_stop_ = true;
+    }
+    missing_cv_.notify_all();
+    if (missing_thread_.joinable())
+      missing_thread_.join();
   }
 
   bool BatchGetFlatRange(
@@ -652,6 +817,7 @@ public:
         embedding_dim <= 0) {
       return false;
     }
+    WaitForMissingInserts();
     using clock = std::chrono::steady_clock;
     WaitForRetirementBudget();
     auto read_epoch  = LockReadEpoch();
@@ -2402,7 +2568,7 @@ private:
   }
 
   std::vector<uint64_t> CollectCheckpointKeys() const {
-    size_t count = 0;
+    size_t count = async_tracked_keys_.size();
     for (const auto& keys : checkpoint_keys_by_thread_) {
       count += keys.size();
     }
@@ -2411,12 +2577,16 @@ private:
     for (const auto& thread_keys : checkpoint_keys_by_thread_) {
       keys.insert(keys.end(), thread_keys.begin(), thread_keys.end());
     }
+    keys.insert(
+        keys.end(), async_tracked_keys_.begin(), async_tracked_keys_.end());
     std::sort(keys.begin(), keys.end());
     keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
     return keys;
   }
 
   bool HasCheckpointRecords() const {
+    if (!async_tracked_keys_.empty())
+      return true;
     return std::any_of(checkpoint_keys_by_thread_.begin(),
                        checkpoint_keys_by_thread_.end(),
                        [](const auto& keys) { return !keys.empty(); });
@@ -2470,6 +2640,13 @@ private:
                 }),
             tracked_keys.end());
       }
+      async_tracked_keys_.erase(
+          std::remove_if(async_tracked_keys_.begin(),
+                         async_tracked_keys_.end(),
+                         [&](uint64_t key) {
+                           return deleted_keys.find(key) != deleted_keys.end();
+                         }),
+          async_tracked_keys_.end());
     }
     return static_cast<uint64_t>(deleted_keys.size());
   }
@@ -2560,6 +2737,16 @@ private:
   bool reclaim_requested_ = false;
   bool background_active_ = false, background_stop_ = false;
   std::exception_ptr background_error_;
+  mutable std::mutex missing_mu_;
+  std::condition_variable missing_cv_;
+  std::deque<MissingInsertJob> missing_queue_;
+  std::thread missing_thread_;
+  bool missing_stop_          = false;
+  bool missing_active_        = false;
+  bool missing_disabled_      = false;
+  size_t missing_queued_keys_ = 0;
+  std::exception_ptr missing_error_;
+  static constexpr size_t kMissingQueueKeyLimit = 1u << 20;
   std::vector<uint64_t> online_residents_;
   size_t online_cursor_        = 0;
   size_t online_ghost_limit_   = 0;
@@ -2584,6 +2771,9 @@ private:
   std::atomic<bool> checkpoint_retention_active_{false};
   std::vector<uint64_t> checkpoint_deferred_retire_;
   std::vector<std::vector<uint64_t>> checkpoint_keys_by_thread_;
+  // Rows published by the async missing-row worker; guarded by checkpoint_mu_
+  // like checkpoint_keys_by_thread_ (shared for writers, exclusive to collect).
+  std::vector<uint64_t> async_tracked_keys_;
 };
 
 FACTORY_REGISTER(
