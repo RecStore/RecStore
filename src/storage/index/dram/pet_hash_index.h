@@ -75,6 +75,12 @@ public:
     impl_->BatchSet(keys, pointers, old_pointers);
   }
 
+  void BatchInsertKnownAbsent(
+      base::ConstArray<Key_t> keys, Value_t* pointers, unsigned tid) override {
+    (void)tid;
+    impl_->BatchSetNew(keys, pointers);
+  }
+
   DeleteStatus Delete(Key_t& key) override {
     return impl_->Delete(key) ? DeleteStatus::kDeleted
                               : DeleteStatus::kNotFound;

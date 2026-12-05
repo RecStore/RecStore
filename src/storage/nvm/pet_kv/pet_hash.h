@@ -539,6 +539,17 @@ public:
     }
   }
 
+  // Caller guarantees every key is absent (deduplicated batch, serialized
+  // writer). Skips the per-key existing-row probe.
+  void BatchSetNew(base::ConstArray<KeyT> keys, const ValueT* values) {
+    for (int i = 0; i < keys.Size(); ++i) {
+      if (i + 1 < keys.Size()) {
+        HintPrefetch(keys[i + 1]);
+      }
+      Insert(keys[i], values[i], nullptr, false, nullptr, true);
+    }
+  }
+
   ValueT* Set(const KeyT& key,
               const ValueT& value,
               CheckFuncT check_func = nullptr,
@@ -615,7 +626,8 @@ public:
                  const ValueT& value,
                  CheckFuncT check_func = nullptr,
                  bool force_insert     = false,
-                 ValueT* old_value_out = nullptr) {
+                 ValueT* old_value_out = nullptr,
+                 bool known_absent     = false) {
   RETRY:
     static_assert(sizeof(ValueT) <= sizeof(uint64_t),
                   "PetHash::Insert CAS update expects a 64-bit-or-smaller "
@@ -660,8 +672,8 @@ public:
           }
       }
 
-      // re-search chunk
-      {
+      // re-search chunk, unless the caller already proved the key absent
+      if (!known_absent) {
         auto it = chunk->MatchTag(sign);
         while (it.HasNext()) {
           auto id  = it.Next();
