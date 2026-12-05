@@ -82,6 +82,12 @@ public:
     return 0;
   }
 
+  // Fills exactly keys.Size() entries in input order; by contract a miss is an
+  // empty ConstArray (KVEnginePetKV still CHECK-fails on a miss). The callee
+  // owns the element storage: it may alias a per-thread scratch buffer (which
+  // the next BatchGet on that thread reuses) or a value-store slot (which a
+  // concurrent Put/UPDATE or an eviction can overwrite). No view outlives the
+  // call; copy the rows first if they must be kept.
   virtual void BatchGet(base::ConstArray<uint64_t> keys,
                         std::vector<base::ConstArray<float>>* values,
                         unsigned tid) = 0;

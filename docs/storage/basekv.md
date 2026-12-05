@@ -27,10 +27,21 @@ class BaseKV {
 | 方法 | 约定 |
 |------|------|
 | `Get` | 未命中时清空 `value` |
-| `BatchGet` | 未命中项为空的 `ConstArray<float>`；DRAM 可能返回底层内存视图，**不得跨调用长期持有** |
+| `BatchGet` | 恰好 `keys.Size()` 项、顺序与输入一致；未命中为空 `ConstArray<float>`（size 0）。返回视图由引擎持有、寿命不超过本次调用，见下节 |
 | `Put` / `BatchPut` | `KVEngineComposite` 支持变长 value；FasterKV / HPS 等常为固定 `value_size` |
 | `BulkLoad` | 需配置固定 value 字节数（Composite 用 `value.default_value_size_hint`） |
 | `tid` | 保留给调用方；Composite 主要依赖组件内部同步，勿假设 `tid` 全局唯一 |
+
+### `BatchGet` 输出缓冲的生命周期
+
+`values` 这个外层 vector 由调用方持有，引擎负责 resize/clear 并按输入顺序写满。元素指向的内存**不属于调用方**，可能来自两处：
+
+- **调用线程的 `thread_local` 复制缓冲。** `KVEngineComposite` 在 `read_epochs=true` 或 tiered/online 路径下把行拷进 `buffers`；同一线程下一次 `BatchGet` 会先 `clear()` 再 `resize()` 这批缓冲，之前拿到的 `ConstArray<float>` 立刻悬垂（不是别名，是释放后重用）。
+- **value store 槽位或共享内存。** 无 online store、无 read epoch 时走 `DirectPtr` 零拷贝，`KVEnginePetKV` 也直接返回共享内存视图；并发的 `Put`/`UPDATE`、淘汰或 `clear()` 覆盖该槽位后同样失效。
+
+因此契约只有一条：**返回的视图只在本次调用内有效**。需要跨调用保留就先拷贝成自己的 `std::vector<float>` 或张量，不要缓存 `ConstArray<float>` 里的指针。外层 `values` 可以跨调用复用（内容每次被覆盖）；缓冲按线程归属而不是按 `tid`。视图是只读的，调用方不得通过它写入。
+
+已知偏差：`KVEnginePetKV` 的 `BatchGet` 对未命中走 `CHECK_NE(read_data.size, 0)`，会 abort 而不是按契约返回空项（`src/storage/nvm/pet_kv/pet_kv.h`）。
 
 ## 配置与创建
 
