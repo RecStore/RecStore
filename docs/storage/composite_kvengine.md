@@ -93,6 +93,15 @@ SSD 索引创建 `IOBackend` 前的配置映射：
 
 实践上 SSD 索引常与 `SSD_VALUE_STORE` 联调（见 `test_kvengine` 笛卡尔用例对 SSD 组合的 skip 规则）；DRAM 索引与三种 value store 均可组合。
 
+### CCEH 的两个硬限制
+
+`SsdExtendibleHashIndex`（CCEH）目前没有页回收路径，于是两件事与 DRAM 索引不同：
+
+- **删除永远不可用。** `Index::Delete` 返回 `DeleteStatus::kUnsupported`（不是 `kNotFound`），`KVEngineComposite` 据此跳过逐 key 扫描、记一条 `event=delete_unsupported` 日志并让 row 留在原地；`BatchDelete` 返回 0，`clear()` 不会清空表，value slot 也不会回收。`Index::SupportsDelete()` 是给调用方的前置查询。
+- **目录有容量上限。** 目录每翻倍一次才扩容：`kMaxDirectoryPages = 510` 允许 510 个目录页，depth 17 用 256 页，再翻倍到 depth 18 需要 512 页，超限。所以最后一个可用深度是 17：131072 个 segment × 255 slot ≈ **33.4M keys**（`510 × 512 = 261120` 的数组名义上限靠翻倍到不了）。超过上限的 `Put` 会抛 `std::runtime_error` 并把 `CCEH::ExpansionLimitHits()` 加一；`KVEngineComposite` 捕获后释放为这次写分配的 value slot 再抛出，调用方看到失败，不会出现"写成功但行丢了"。
+
+测试可以用 `RECSTORE_CCEH_MAX_DEPTH`（只在 CCEH 构造时读取一次，上限仍是 17）把目录压到浅层，在几千次插入内触到上限。
+
 ---
 
 ## ValueStore（`value.type`）
