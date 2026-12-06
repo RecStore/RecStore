@@ -46,6 +46,9 @@ public:
     (void)tid;
     ++batch_put_calls;
     batch_sizes.push_back(keys.Size());
+    if (throw_on_batch_put) {
+      throw std::invalid_argument("BaseKV::BatchPut keys/values size mismatch");
+    }
     ASSERT_NE(values, nullptr);
     ASSERT_EQ(static_cast<int>(values->size()), keys.Size());
     for (int i = 0; i < keys.Size(); ++i) {
@@ -86,6 +89,7 @@ public:
   int batch_put_calls = 0;
   std::vector<int> batch_sizes;
   bool load_checkpoint_result = true;
+  bool throw_on_batch_put     = false;
   std::unordered_map<uint64_t, std::string> store_;
 
 private:
@@ -254,6 +258,31 @@ TEST(PSBatchPutTest, BRPCServicePutParameterWritesBatchOnce) {
   const float* row = reinterpret_cast<const float*>(value.data());
   EXPECT_FLOAT_EQ(row[0], 5.0f);
   EXPECT_FLOAT_EQ(row[1], 6.0f);
+}
+
+TEST(PSBatchPutTest, BRPCServicePutParameterFailsWhenEngineThrows) {
+  auto engine            = std::make_unique<RecordingKV>();
+  RecordingKV* kv        = engine.get();
+  kv->throw_on_batch_put = true;
+  CachePS cache_ps(json::object(), std::move(engine));
+  BRPCParameterServiceImpl service(&cache_ps);
+
+  const std::string payload = CompressRows({{51, {7.0f, 8.0f}}});
+  recstoreps_brpc::PutParameterRequest request;
+  request.set_parameter_value(payload);
+  recstoreps_brpc::PutParameterResponse response;
+  brpc::Controller controller;
+
+  service.PutParameter(&controller, &request, &response, nullptr);
+
+  // A rejected batch must surface as an RPC error, not as success with a
+  // dropped write, and it must not mark the checkpoint dirty.
+  EXPECT_TRUE(controller.Failed());
+  EXPECT_EQ(kv->batch_put_calls, 1);
+  EXPECT_TRUE(kv->store_.empty());
+  const std::string metadata =
+      R"({"identity":{"model":"t"},"checkpoint_id":"ckpt-1"})";
+  EXPECT_NO_THROW(cache_ps.LoadCheckpoint("/tmp/unused", metadata));
 }
 
 TEST(PSBatchPutTest, BRPCServicePutParameterRejectsInvalidPayload) {
