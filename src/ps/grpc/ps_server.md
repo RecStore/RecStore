@@ -300,6 +300,7 @@ gRPC / bRPC 的 `ParameterServiceImpl` / `BRPCParameterServiceImpl` 不直接碰
     "num_shards": 2,
     "hash_method": "city_hash",
     "max_keys_per_request": 16384,
+    "max_payload_bytes_per_request": 1048576,
     "servers": [
       {"host": "127.0.0.1", "port": 15000, "shard": 0},
       {"host": "127.0.0.1", "port": 15001, "shard": 1}
@@ -311,13 +312,16 @@ gRPC / bRPC 的 `ParameterServiceImpl` / `BRPCParameterServiceImpl` 不直接碰
 | 字段 | 类型 | 默认值 | 含义 |
 |------|------|--------|------|
 | `servers` | 数组 | （必填） | 每项含 `host`、`port`、`shard`；`shard` 为逻辑分片号，用于与 `GetShardId` 结果对应。 |
-| `num_shards` | 整数 | （必填） | 参与取模的分片数；与 `servers` 条数不一致时仅打 **WARNING**。 |
+| `num_shards` | 整数 | （必填） | 参与取模的分片数，必须 `> 0`。`servers` 的 `shard` 必须恰好覆盖 `0 .. num_shards-1` 且不重复；缺失、重复或越界在构造时抛 `std::invalid_argument`。 |
 | `hash_method` | 字符串 | `"city_hash"` | `"city_hash"` → `GetHash(key) % num_shards_`（`base/hash.h`）；`"simple_mod"` → `key % num_shards_`。 |
 | `max_keys_per_request` | 整数 | `16384` | 发往单个 shard 的每个 RPC 最多携带的 key 数；超出时按序切块，块内顺序保留，多个分片之间并行。显式配置的小值仍会生效（用于测试/限制单请求大小）。 |
+| `max_payload_bytes_per_request` | 整数 | `1048576` | 单个 RPC 的近似字节预算，`EffectiveChunkKeys` 取 `max_keys_per_request` 与 `预算 / 行字节数` 的较小值；小于 `65536` 时告警并钳到 64 KiB。跨主机高 RTT 部署可调大，本机可调小。 |
 
 路由约定：`shard_id = f(key) % num_shards`，其中 `f` 由 `hash_method` 决定。Get / Put / Update 先 `PartitionKeys` 得到每个分片的 key 及原始下标，再对非空分片并发调用底层单机客户端，最后按原始下标写回**与输入 keys 相同顺序**的输出。只有一个分片有数据时直接在调用线程执行；`num_shards == 1` 时跳过分区与搬运，直接按块读写调用方缓冲区。
 
-单个 RPC 的 key 数取 `max_keys_per_request` 与字节预算（约 1 MiB / 行字节数）的较小值，避免大 embedding 维触达 bRPC 默认 64 MiB 的请求体上限。
+单个 RPC 的 key 数取 `max_keys_per_request` 与字节预算的较小值，避免大 embedding 维触达 bRPC 默认 64 MiB 的请求体上限。
+
+`max_keys_per_request` 的新默认值 `16384` 只在配置省略该字段时生效：仓库自带 `recstore_config.json` 显式写了 `500`，`model_zoo/criteo_kaggle/recstore_config.json` 写了 `65536`。`SparseGradientCommit` 的跨分片并行、shard 内 chunk 顺序与 1 MiB 自动切包不依赖 `max_keys_per_request`，沿用 shipped 配置也能获得这部分收益。`GRPCParameterClient::GetParameter` 使用每次调用的 `CompletionQueue` 保证并发安全，极小批量高频调用会多一次创建/销毁开销；若 profiling 证明显著可再池化。
 
 ---
 

@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -42,7 +43,10 @@ namespace recstore {
 // 256 KiB slices while cutting round trips 4x; larger fresh allocations cost
 // more in page faults and copies on a local network. The budget also keeps a
 // single request far below both transports' limits for large embedding dims.
-inline constexpr int64_t kShardRpcPayloadBudgetBytes = 1 * 1024 * 1024;
+// Deployments can override it with
+// distributed_client.max_payload_bytes_per_request.
+inline constexpr int64_t kDefaultShardRpcPayloadBudgetBytes = 1 * 1024 * 1024;
+inline constexpr int64_t kMinShardRpcPayloadBudgetBytes     = 64 * 1024;
 
 // ClientT is the single-shard client type (GRPCParameterClient /
 // BRPCParameterClient). It must expose GetParameter/PutParameter/
@@ -84,9 +88,21 @@ public:
     num_shards_           = client_config["num_shards"].get<int>();
     max_keys_per_request_ = client_config.value("max_keys_per_request", 16384);
     hash_method_          = client_config.value("hash_method", "city_hash");
+    if (num_shards_ <= 0) {
+      throw std::invalid_argument("distributed_client.num_shards must be > 0");
+    }
     if (max_keys_per_request_ <= 0) {
       LOG(FATAL) << "Invalid max_keys_per_request: " << max_keys_per_request_
                  << ", must be > 0";
+    }
+
+    shard_payload_budget_bytes_ = client_config.value(
+        "max_payload_bytes_per_request", kDefaultShardRpcPayloadBudgetBytes);
+    if (shard_payload_budget_bytes_ < kMinShardRpcPayloadBudgetBytes) {
+      LOG(WARNING) << "max_payload_bytes_per_request ("
+                   << shard_payload_budget_bytes_ << ") is below the minimum "
+                   << kMinShardRpcPayloadBudgetBytes << "; clamping";
+      shard_payload_budget_bytes_ = kMinShardRpcPayloadBudgetBytes;
     }
 
     auto servers = client_config["servers"];
@@ -105,6 +121,17 @@ public:
       cfg.port  = server["port"].get<int>();
       cfg.shard = server["shard"].get<int>();
 
+      if (cfg.shard < 0 || cfg.shard >= num_shards_) {
+        throw std::invalid_argument(
+            "Server config " + std::to_string(i) + " has shard " +
+            std::to_string(cfg.shard) +
+            ", outside [0, num_shards=" + std::to_string(num_shards_) + ")");
+      }
+      if (shard_to_client_index_.count(cfg.shard) != 0) {
+        throw std::invalid_argument(
+            "Duplicate server entry for shard " + std::to_string(cfg.shard));
+      }
+
       server_configs_.push_back(cfg);
       shard_to_client_index_[cfg.shard] = i;
     }
@@ -112,6 +139,21 @@ public:
     if (server_configs_.size() != static_cast<size_t>(num_shards_)) {
       LOG(WARNING) << "Number of servers (" << server_configs_.size()
                    << ") doesn't match num_shards (" << num_shards_ << ")";
+    }
+
+    // Every logical shard must route to exactly one client. Without this
+    // check a missing shard would only surface later as an exception from
+    // shard_to_client_index_.at() in the middle of a training step.
+    for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
+      const auto it = shard_to_client_index_.find(shard_id);
+      if (it == shard_to_client_index_.end() || it->second < 0 ||
+          static_cast<size_t>(it->second) >= server_configs_.size()) {
+        throw std::invalid_argument(
+            "distributed_client servers do not cover shard " +
+            std::to_string(shard_id) +
+            " (num_shards=" + std::to_string(num_shards_) +
+            ", servers=" + std::to_string(server_configs_.size()) + ")");
+      }
     }
 
     InitializeClients();
@@ -238,12 +280,10 @@ public:
     // Single-shard fast path: every key is already in shard order, so skip
     // partitioning, per-shard staging buffers and thread creation entirely.
     if (num_shards_ == 1) {
-      const auto it = shard_to_client_index_.find(0);
-      if (it == shard_to_client_index_.end()) {
-        LOG(ERROR) << "No client found for shard 0";
+      ClientT* client = FindShardClient(0);
+      if (client == nullptr) {
         return -1;
       }
-      ClientT* client         = clients_[it->second].get();
       float* dst              = values.data_as<float>();
       const size_t total_keys = static_cast<size_t>(keys.Size());
       for (size_t start = 0; start < total_keys; start += chunk_keys) {
@@ -275,7 +315,11 @@ public:
 
     std::vector<char> shard_ok(static_cast<size_t>(num_shards_), 1);
     RunShards(active_shards, [&](int shard_id) {
-      ClientT* client = clients_[shard_to_client_index_.at(shard_id)].get();
+      ClientT* client = FindShardClient(shard_id);
+      if (client == nullptr) {
+        shard_ok[shard_id] = 0;
+        return;
+      }
       const auto& shard_keys_vec = partitioned_keys[shard_id];
       float* shard_dst = partitioned_results[shard_id].data_as<float>();
       for (size_t start = 0; start < shard_keys_vec.size();
@@ -349,12 +393,10 @@ public:
     const size_t chunk_keys = EffectiveChunkKeys(D);
 
     if (num_shards_ == 1) {
-      const auto it = shard_to_client_index_.find(0);
-      if (it == shard_to_client_index_.end()) {
-        LOG(ERROR) << "No client found for shard 0";
+      ClientT* client = FindShardClient(0);
+      if (client == nullptr) {
         return false;
       }
-      ClientT* client         = clients_[it->second].get();
       const size_t total_keys = static_cast<size_t>(keys.Size());
       for (size_t start = 0; start < total_keys; start += chunk_keys) {
         const int64_t rows =
@@ -386,7 +428,11 @@ public:
     }
 
     RunShards(active_shards, [&](int shard_id) {
-      ClientT* client = clients_[shard_to_client_index_.at(shard_id)].get();
+      ClientT* client = FindShardClient(shard_id);
+      if (client == nullptr) {
+        shard_ok[shard_id] = 0;
+        return;
+      }
       const auto& shard_keys_vec = partitioned_keys[shard_id];
       for (size_t start = 0; start < shard_keys_vec.size();
            start += chunk_keys) {
@@ -442,12 +488,10 @@ public:
     const size_t chunk_keys = EffectiveChunkKeys(D);
 
     if (num_shards_ == 1) {
-      const auto it = shard_to_client_index_.find(0);
-      if (it == shard_to_client_index_.end()) {
-        LOG(ERROR) << "No client found for shard 0";
+      ClientT* client = FindShardClient(0);
+      if (client == nullptr) {
         return -1;
       }
-      ClientT* client = clients_[it->second].get();
       // data() exposes the mutable view even on a const tensor; the shard
       // client only reads these rows.
       float* src              = static_cast<float*>(values.data());
@@ -484,7 +528,11 @@ public:
 
     std::vector<char> shard_ok(static_cast<size_t>(num_shards_), 1);
     RunShards(active_shards, [&](int shard_id) {
-      ClientT* client = clients_[shard_to_client_index_.at(shard_id)].get();
+      ClientT* client = FindShardClient(shard_id);
+      if (client == nullptr) {
+        shard_ok[shard_id] = 0;
+        return;
+      }
       const auto& shard_keys_vec = partitioned_keys[shard_id];
       float* shard_src = partitioned_values[shard_id].data_as<float>();
       for (size_t start = 0; start < shard_keys_vec.size();
@@ -540,12 +588,10 @@ public:
     const size_t chunk_keys = EffectiveChunkKeys(D);
 
     if (num_shards_ == 1) {
-      const auto it = shard_to_client_index_.find(0);
-      if (it == shard_to_client_index_.end()) {
-        LOG(ERROR) << "No client found for shard 0";
+      ClientT* client = FindShardClient(0);
+      if (client == nullptr) {
         return -1;
       }
-      ClientT* client = clients_[it->second].get();
       // data() exposes the mutable view even on a const tensor; the shard
       // client only reads these rows.
       float* src              = static_cast<float*>(grads.data());
@@ -583,7 +629,11 @@ public:
 
     std::vector<char> shard_ok(static_cast<size_t>(num_shards_), 1);
     RunShards(active_shards, [&](int shard_id) {
-      ClientT* client = clients_[shard_to_client_index_.at(shard_id)].get();
+      ClientT* client = FindShardClient(shard_id);
+      if (client == nullptr) {
+        shard_ok[shard_id] = 0;
+        return;
+      }
       const auto& shard_keys_vec = partitioned_keys[shard_id];
       float* shard_src           = partitioned_grads[shard_id].data_as<float>();
       for (size_t start = 0; start < shard_keys_vec.size();
@@ -620,14 +670,13 @@ public:
     std::vector<std::vector<size_t>> indices(clients_.size());
     const size_t total_keys = static_cast<size_t>(keys.Size());
     for (size_t i = 0; i < total_keys; ++i) {
-      const int shard_id   = GetShardId(keys[i]);
-      const auto client_it = shard_to_client_index_.find(shard_id);
-      if (client_it == shard_to_client_index_.end()) {
-        LOG(ERROR) << "No client found for shard " << shard_id;
+      const int shard_id     = GetShardId(keys[i]);
+      const int client_index = FindShardClientIndex(shard_id);
+      if (client_index < 0) {
         return -1;
       }
-      shard_keys[client_it->second].push_back(keys[i]);
-      indices[client_it->second].push_back(i);
+      shard_keys[static_cast<size_t>(client_index)].push_back(keys[i]);
+      indices[static_cast<size_t>(client_index)].push_back(i);
     }
 
     // Every shard receives an end marker, including shards with no rows, so
@@ -731,16 +780,15 @@ public:
         continue;
       }
 
-      auto it = shard_to_client_index_.find(shard_id);
-      if (it == shard_to_client_index_.end()) {
-        LOG(ERROR) << "No client found for shard " << shard_id;
+      const int client_index = FindShardClientIndex(shard_id);
+      if (client_index < 0) {
         cleanup_state(*state);
         return 0;
       }
 
       DistPrefetchShardState shard_state;
       shard_state.shard_id         = shard_id;
-      shard_state.client_index     = it->second;
+      shard_state.client_index     = client_index;
       shard_state.original_indices = std::move(shard_indices[shard_id]);
 
       const auto& skeys       = shard_keys[shard_id];
@@ -932,12 +980,11 @@ private:
     files.reserve(server_configs_.size());
     futures.reserve(server_configs_.size());
     for (const auto& server : server_configs_) {
-      const auto it = shard_to_client_index_.find(server.shard);
-      if (it == shard_to_client_index_.end()) {
-        LOG(ERROR) << "No client found for shard " << server.shard;
+      const int client_index = FindShardClientIndex(server.shard);
+      if (client_index < 0) {
         return false;
       }
-      ClientT* client        = clients_[it->second].get();
+      ClientT* client = clients_[static_cast<size_t>(client_index)].get();
       const std::string file = ShardCheckpointPath(path, server.shard);
       shards.push_back(server.shard);
       files.push_back(file);
@@ -981,6 +1028,30 @@ private:
     }
   }
 
+  // Returns the client vector index for a logical shard, or -1 after logging.
+  // The constructor rejects incomplete maps, but every hot path still checks
+  // this instead of using unordered_map::at() so a missing shard can never
+  // surface as an uncaught std::out_of_range.
+  int FindShardClientIndex(int shard_id) const {
+    const auto it = shard_to_client_index_.find(shard_id);
+    if (it == shard_to_client_index_.end()) {
+      LOG(ERROR) << "No client found for shard " << shard_id;
+      return -1;
+    }
+    if (it->second < 0 || static_cast<size_t>(it->second) >= clients_.size()) {
+      LOG(ERROR) << "Client index " << it->second << " for shard " << shard_id
+                 << " is out of range (" << clients_.size() << " clients)";
+      return -1;
+    }
+    return it->second;
+  }
+
+  ClientT* FindShardClient(int shard_id) const {
+    const int client_index = FindShardClientIndex(shard_id);
+    return client_index < 0 ? nullptr
+                            : clients_[static_cast<size_t>(client_index)].get();
+  }
+
   int GetShardId(uint64_t key) const {
     if (hash_method_ == "city_hash") {
       return GetHash(key) % num_shards_;
@@ -1005,7 +1076,7 @@ private:
     const int64_t row_bytes =
         static_cast<int64_t>(16) + dim * static_cast<int64_t>(sizeof(float));
     const int64_t by_bytes =
-        std::max<int64_t>(1, kShardRpcPayloadBudgetBytes / row_bytes);
+        std::max<int64_t>(1, shard_payload_budget_bytes_ / row_bytes);
     return static_cast<size_t>(
         std::min<int64_t>(max_keys_per_request_, by_bytes));
   }
@@ -1074,6 +1145,7 @@ private:
   // Config
   int num_shards_;
   int max_keys_per_request_;
+  int64_t shard_payload_budget_bytes_;
   std::string hash_method_;
 
   std::vector<ServerConfig> server_configs_;

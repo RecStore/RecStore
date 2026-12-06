@@ -135,8 +135,14 @@
         "max_keys_per_request": {
           "type": "integer",
           "minimum": 1,
-          "default": 500,
-          "description": "Max keys per single shard request."
+          "default": 16384,
+          "description": "Max keys per single shard request. Only used when omitted in the config."
+        },
+        "max_payload_bytes_per_request": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1048576,
+          "description": "Approximate byte budget per shard RPC; the effective chunk is the smaller of this and max_keys_per_request. Values below 65536 are clamped to 65536."
         },
         "servers": {
           "type": "array",

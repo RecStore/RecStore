@@ -158,6 +158,49 @@ TEST(PSClientFactoryTest, CreatesDistributedBrpcClientWhenConfigured) {
             nullptr);
 }
 
+TEST(PSClientFactoryTest, RejectsDistributedShardMapWithMissingShard) {
+  json config = {
+      {"distributed_client",
+       {{"num_shards", 2},
+        {"hash_method", "city_hash"},
+        {"servers",
+         json::array(
+             {{{"host", "127.0.0.1"}, {"port", 25000}, {"shard", 1}}})}}}};
+
+  EXPECT_THROW(DistributedBRPCParameterClient client(config),
+               std::invalid_argument);
+  EXPECT_THROW(DistributedGRPCParameterClient client(config),
+               std::invalid_argument);
+}
+
+TEST(PSClientFactoryTest, RejectsDistributedShardMapWithDuplicateShard) {
+  json config = {
+      {"distributed_client",
+       {{"num_shards", 2},
+        {"hash_method", "city_hash"},
+        {"servers",
+         json::array(
+             {{{"host", "127.0.0.1"}, {"port", 25000}, {"shard", 0}},
+              {{"host", "127.0.0.1"}, {"port", 25001}, {"shard", 0}}})}}}};
+
+  EXPECT_THROW(DistributedBRPCParameterClient client(config),
+               std::invalid_argument);
+}
+
+TEST(PSClientFactoryTest, RejectsDistributedShardOutsideShardRange) {
+  json config = {
+      {"distributed_client",
+       {{"num_shards", 2},
+        {"hash_method", "city_hash"},
+        {"servers",
+         json::array(
+             {{{"host", "127.0.0.1"}, {"port", 25000}, {"shard", 0}},
+              {{"host", "127.0.0.1"}, {"port", 25001}, {"shard", 2}}})}}}};
+
+  EXPECT_THROW(DistributedBRPCParameterClient client(config),
+               std::invalid_argument);
+}
+
 TEST(PSClientFactoryTest, CreatesDistributedBrpcClientForSingleServer) {
   json config = {
       {"cache_ps", {{"ps_type", "BRPC"}}},

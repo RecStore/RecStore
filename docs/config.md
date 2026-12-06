@@ -89,12 +89,13 @@ RecStore 配置采用 JSON 格式，位于根目录。当前仓库默认包含�
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `num_shards` | integer | 是 | 分片总数，应与 `cache_ps.num_shards` 一致 |
+| `num_shards` | integer | 是 | 分片总数，应与 `cache_ps.num_shards` 一致；必须 `> 0` |
 | `hash_method` | string | 是 | 哈希方法：`"city_hash"` 或 `"simple_mod"` |
-| `max_keys_per_request` | integer | 否（默认 500） | 单次请求最大键数量 |
-| `servers` | array | 是 | 服务器节点配置，结构同 `cache_ps.servers` |
+| `max_keys_per_request` | integer | 否（默认 16384） | 单个分片每个 RPC 最多携带的 key 数 |
+| `max_payload_bytes_per_request` | integer | 否（默认 1048576，最小 65536） | 单个 RPC 的近似字节预算；与 key 上限取较小者决定切块 |
+| `servers` | array | 是 | 服务器节点配置，结构同 `cache_ps.servers`；`shard` 必须恰好覆盖 `0 .. num_shards-1` 且不重复 |
 
-作用位置：分片数与哈希方法在 `src/ps/brpc/dist_brpc_ps_client.cpp` 与 `src/ps/grpc/dist_grpc_ps_client.cpp` 的 `GetShardId`、`PartitionKeys` 中决定路由；`max_keys_per_request` 限制单分片请求大小；`servers` 列表在 `InitializeClients` 中生成各分片客户端。
+作用位置：分片数与哈希方法在 `src/ps/base/dist_sharded_client.h` 的 `GetShardId`、`PartitionKeys` 中决定路由；`max_keys_per_request` 与 `max_payload_bytes_per_request` 共同限制单分片请求大小；`servers` 列表在 `InitializeClients` 中生成各分片客户端，缺失、重复或越界的 shard 在构造时抛 `std::invalid_argument`。注意 `max_keys_per_request` 的默认值只在配置省略时生效：仓库自带 `recstore_config.json` 显式配置 `500`，`model_zoo/criteo_kaggle/recstore_config.json` 配置 `65536`。
 
 ## 3. client 配置
 
