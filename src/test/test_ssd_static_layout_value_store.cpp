@@ -4905,6 +4905,36 @@ size_t ReferencePageReads(const ssd_layout::Artifact& artifact,
   return reads;
 }
 
+class CountingSsdValueStore : public SsdValueStore {
+public:
+  using SsdValueStore::SsdValueStore;
+  void Write(uint64_t handle, const void* data, size_t size) override {
+    ++writes;
+    SsdValueStore::Write(handle, data, size);
+  }
+  void BatchWrite(const std::vector<uint64_t>& handles,
+                  const std::vector<WriteSpec>& specs) override {
+    ++batch_writes;
+    SsdValueStore::BatchWrite(handles, specs);
+  }
+  std::atomic<uint64_t> writes{0}, batch_writes{0};
+};
+
+class CountingStaticValueStore : public SsdStaticLayoutValueStore {
+public:
+  using SsdStaticLayoutValueStore::SsdStaticLayoutValueStore;
+  void Write(uint64_t handle, const void* data, size_t size) override {
+    ++writes;
+    SsdStaticLayoutValueStore::Write(handle, data, size);
+  }
+  void BatchWrite(const std::vector<uint64_t>& handles,
+                  const std::vector<WriteSpec>& specs) override {
+    ++batch_writes;
+    SsdStaticLayoutValueStore::BatchWrite(handles, specs);
+  }
+  std::atomic<uint64_t> writes{0}, batch_writes{0};
+};
+
 } // namespace
 
 TEST_F(StaticLayoutValueTest, BatchReadMatchesGreedyPageSelection) {
@@ -5066,6 +5096,226 @@ TEST_F(StaticLayoutValueTest, ConcurrentBatchReadWriteDoesNotTear) {
     ASSERT_EQ(row.data.size(), 512U);
     EXPECT_TRUE(std::all_of(row.data.begin(), row.data.end(), [&](char c) {
       return c == row.data[0];
+    }));
+  }
+}
+
+TEST_F(StaticLayoutValueTest, TieredClockBatchWriteMixedTiersAndGrowth) {
+  auto config = ClockConfig(root_, "clock-mixed-batch", 1);
+  DramValueStore dram(config);
+  SsdValueStore ssd(config);
+  // Derive the slab capacity so the budget admits exactly two residents while
+  // the remaining keys spill to SSD, independent of the allocator's rounding.
+  auto probe_config = config;
+  probe_config.json_config_["value"]["path"] =
+      (root_ / "clock-mixed-batch-probe2").string();
+  DramValueStore probe(probe_config);
+  const uint64_t probe_handle = probe.Alloc(kCachedValueSize);
+  const size_t slot_capacity  = probe.SlotCapacity(probe_handle);
+  TieredClockValueStore store(&dram, &ssd, slot_capacity * 2, 1, 2);
+
+  std::vector<uint64_t> handles;
+  std::vector<std::string> seeds;
+  seeds.reserve(6);
+  for (uint64_t key = 0; key < 6; ++key) {
+    seeds.emplace_back(kCachedValueSize, static_cast<char>('a' + key));
+    handles.push_back(
+        store.AllocAndWrite(key, seeds.back().data(), seeds.back().size()));
+  }
+  const auto resident = store.ExtraResultFields();
+  EXPECT_GT(TieredField(resident, "tiered_dram_live_allocs"), 0);
+  EXPECT_GT(TieredField(resident, "tiered_ssd_live_allocs"), 0)
+      << "slot_capacity=" << slot_capacity << " limit=" << slot_capacity * 2
+      << " handles=" << handles.size();
+
+  std::vector<std::string> updates;
+  updates.reserve(handles.size());
+  std::vector<ValueStore::WriteSpec> specs;
+  specs.reserve(handles.size() + 2);
+  for (size_t i = 0; i < handles.size(); ++i) {
+    updates.emplace_back(kCachedValueSize, static_cast<char>('A' + i));
+    specs.push_back({updates.back().data(), updates.back().size()});
+  }
+  // Append a duplicate handle and a none handle; only the last write counts.
+  std::vector<uint64_t> batch = handles;
+  batch.push_back(handles[0]);
+  batch.push_back(kValueHandleNone);
+  const std::string duplicate(kCachedValueSize, 'Z');
+  const std::string ignored(kCachedValueSize, '?');
+  specs.push_back({duplicate.data(), duplicate.size()});
+  specs.push_back({ignored.data(), ignored.size()});
+  store.BatchWrite(batch, specs);
+
+  std::vector<ValueStore::ReadResult> results;
+  store.BatchRead(handles, results);
+  for (size_t i = 0; i < handles.size(); ++i) {
+    const std::string expected = i == 0 ? duplicate : updates[i];
+    EXPECT_EQ(std::string(results[i].data.begin(), results[i].data.end()),
+              expected);
+  }
+
+  const std::string grown(1500, 'G');
+  store.BatchWrite({handles[1]}, {{grown.data(), grown.size()}});
+  std::string actual;
+  store.ReadValue(handles[1], actual);
+  EXPECT_EQ(actual, grown);
+  EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_live_allocs"), 6);
+  EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_clock_failures"), 0);
+}
+
+TEST_F(StaticLayoutValueTest, TieredClockBatchAllocUsesOneSsdBatchWrite) {
+  // Plain SSD backing: every keyed allocation must land in one batch write.
+  {
+    auto config = ClockConfig(root_, "clock-plain-batch", 1);
+    DramValueStore dram(config);
+    CountingSsdValueStore ssd(config);
+    TieredClockValueStore store(&dram, &ssd, 0, 1, 2);
+    const std::string first(512, 'a'), second(512, 'b'), last(512, 'c');
+    const std::vector<uint64_t> keys{0, 1, 0, 2};
+    const std::vector<ValueStore::WriteSpec> specs{
+        {first.data(), first.size()},
+        {second.data(), second.size()},
+        {last.data(), last.size()},
+        {first.data(), first.size()}};
+    const auto handles = store.BatchAllocAndWrite(keys, specs);
+    ASSERT_EQ(handles.size(), keys.size());
+    EXPECT_EQ(handles[0], handles[2]);
+    EXPECT_NE(handles[0], handles[1]);
+    EXPECT_EQ(ssd.writes.load(), 0U);
+    EXPECT_EQ(ssd.batch_writes.load(), 1U);
+    std::vector<ValueStore::ReadResult> results;
+    store.BatchRead({handles[0], handles[1], handles[3]}, results);
+    EXPECT_EQ(std::string(results[0].data.begin(), results[0].data.end()),
+              last);
+    EXPECT_EQ(std::string(results[1].data.begin(), results[1].data.end()),
+              second);
+    EXPECT_EQ(std::string(results[2].data.begin(), results[2].data.end()),
+              first);
+  }
+
+  // Fixed static layout: the same batching must work through the pinned map.
+  {
+    auto config = Config(Save(Bandana()), "bandana");
+    config.json_config_["value"]["dram_allocator"] = {
+        {"type", "PERSIST_LOOP_SLAB"},
+        {"capacity_bytes", 1 << 20},
+        {"path", (root_ / "static-batch-dram").string()}};
+    DramValueStore dram(config);
+    CountingStaticValueStore ssd(config);
+    TieredClockValueStore store(&dram, &ssd, 0, 1, 2);
+    const std::string first = "aaaa", second = "bbbb", last = "cccc";
+    const std::vector<uint64_t> keys{0, 1, 0, 2};
+    const std::vector<ValueStore::WriteSpec> specs{
+        {first.data(), first.size()},
+        {second.data(), second.size()},
+        {last.data(), last.size()},
+        {first.data(), first.size()}};
+    const auto handles = store.BatchAllocAndWrite(keys, specs);
+    ASSERT_EQ(handles.size(), keys.size());
+    EXPECT_EQ(handles[0], handles[2]);
+    EXPECT_EQ(ssd.writes.load(), 0U);
+    EXPECT_EQ(ssd.batch_writes.load(), 1U);
+    std::vector<ValueStore::ReadResult> results;
+    store.BatchRead(handles, results);
+    EXPECT_EQ(std::string(results[0].data.begin(), results[0].data.end()),
+              last);
+    EXPECT_EQ(std::string(results[1].data.begin(), results[1].data.end()),
+              second);
+    EXPECT_EQ(std::string(results[2].data.begin(), results[2].data.end()),
+              last);
+    EXPECT_EQ(std::string(results[3].data.begin(), results[3].data.end()),
+              first);
+  }
+}
+
+TEST_F(StaticLayoutValueTest, TieredClockConcurrentBatchApisNoDeadlock) {
+  auto config = ClockConfig(root_, "clock-concurrent-batch", 4, 512, true);
+  config.json_config_["value"]["tiering"]["cache_shards"]         = 4;
+  config.json_config_["value"]["tiering"]["promote_min_misses"]   = 1;
+  config.json_config_["value"]["tiering"]["clock_async_exchange"] = true;
+  HybridValueStore store(config);
+
+  constexpr uint64_t kKeys = 24;
+  std::vector<uint64_t> handles(kKeys);
+  for (uint64_t key = 0; key < kKeys; ++key) {
+    const std::string value(512, static_cast<char>('a' + key));
+    handles[key] = store.AllocAndWrite(key, value.data(), value.size());
+  }
+  std::vector<uint64_t> batch_keys(12);
+  for (uint64_t i = 0; i < batch_keys.size(); ++i)
+    batch_keys[i] = 100 + i;
+
+  std::atomic<bool> start{false}, failed{false};
+  std::vector<std::thread> threads;
+  threads.emplace_back([&] {
+    while (!start.load())
+      std::this_thread::yield();
+    for (int round = 0; round < 400; ++round) {
+      const std::string value(512, static_cast<char>('A' + round % 26));
+      std::vector<uint64_t> batch;
+      std::vector<ValueStore::WriteSpec> specs;
+      for (size_t i = 0; i < handles.size(); i += 2) {
+        batch.push_back(handles[i]);
+        specs.push_back({value.data(), value.size()});
+      }
+      store.BatchWrite(batch, specs);
+    }
+  });
+  threads.emplace_back([&] {
+    while (!start.load())
+      std::this_thread::yield();
+    for (int round = 0; round < 200; ++round) {
+      const std::string value(512, static_cast<char>('a' + round % 26));
+      std::vector<ValueStore::WriteSpec> specs(
+          batch_keys.size(), {value.data(), value.size()});
+      store.BatchAllocAndWrite(batch_keys, specs);
+    }
+  });
+  for (unsigned tid = 0; tid < 2; ++tid) {
+    threads.emplace_back([&] {
+      while (!start.load())
+        std::this_thread::yield();
+      for (int round = 0; round < 600; ++round) {
+        std::vector<uint64_t> query;
+        for (size_t i = 0; i < handles.size(); ++i)
+          if ((i + round) % 3 == 0)
+            query.push_back(handles[i]);
+        std::vector<ValueStore::ReadResult> results;
+        store.BatchRead(query, results);
+        for (const auto& result : results) {
+          if (result.data.size() != 512 ||
+              !std::all_of(result.data.begin(), result.data.end(), [&](char c) {
+                return c == result.data[0];
+              }))
+            failed.store(true);
+        }
+        std::vector<char> flat(handles.size() * 512);
+        uint64_t missing = 0;
+        if (!store.ReadFlatFixedRows(
+                handles.data(), handles.size(), flat.data(), 512, &missing) ||
+            missing != 0)
+          failed.store(true);
+        for (size_t i = 0; i < handles.size(); ++i) {
+          const char* row = flat.data() + i * 512;
+          if (!std::all_of(row, row + 512, [&](char c) { return c == row[0]; }))
+            failed.store(true);
+        }
+      }
+    });
+  }
+  start.store(true);
+  for (auto& thread : threads)
+    thread.join();
+  EXPECT_FALSE(failed.load());
+  EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_clock_failures"), 0);
+  EXPECT_GT(TieredField(store.ExtraResultFields(), "tiered_clock_demotions"),
+            0);
+  for (uint64_t key = 0; key < kKeys; ++key) {
+    std::string actual;
+    store.ReadValue(handles[key], actual);
+    ASSERT_EQ(actual.size(), 512U);
+    EXPECT_TRUE(std::all_of(actual.begin(), actual.end(), [&](char c) {
+      return c == actual[0];
     }));
   }
 }
