@@ -954,6 +954,10 @@ void GRPCParameterClient::Command(recstore::PSCommand command) {
   }
 }
 
+size_t GRPCParameterClient::SparseGradientCommitPayloadLimit() const {
+  return recstore::kSparseGradientCommitPayloadLimit;
+}
+
 int64_t GRPCParameterClient::ExchangeSparseGradientCommit(
     const std::string& table, const std::string& payload) {
   recstoreps::SparseGradientCommitRequest request;

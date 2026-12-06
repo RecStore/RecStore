@@ -97,11 +97,9 @@ public:
   int64_t ExchangeSparseGradientCommit(const std::string& table,
                                        const std::string& payload) override;
 
-  // The gRPC channel and server both disable the message size limit; 16 MiB
-  // keeps commits to one or two RPCs instead of dozens of 256 KiB slices.
-  size_t SparseGradientCommitPayloadLimit() const override {
-    return recstore::kSparseGradientCommitPayloadLimit;
-  }
+  // The gRPC channel and server both disable the message size limit; 16 MiB is
+  // the accepted slot and the chunker targets 1 MiB bodies by default.
+  size_t SparseGradientCommitPayloadLimit() const override;
 
   int GetParameter(const base::ConstArray<uint64_t>& keys,
                    base::RecTensor& values) override;

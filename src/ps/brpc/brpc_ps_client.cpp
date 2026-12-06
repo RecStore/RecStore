@@ -902,6 +902,10 @@ int BRPCParameterClient::InitEmbeddingTable(
   return response.success() ? response.tag() : -1;
 }
 
+size_t BRPCParameterClient::SparseGradientCommitPayloadLimit() const {
+  return recstore::kSparseGradientCommitPayloadLimit;
+}
+
 int64_t BRPCParameterClient::ExchangeSparseGradientCommit(
     const std::string& table, const std::string& payload) {
   recstoreps_brpc::SparseGradientCommitRequest request;
