@@ -1,6 +1,7 @@
 #include "ps/brpc/dist_brpc_ps_client.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -9,6 +10,7 @@
 #include <future>
 #include <iostream>
 #include <random>
+#include <thread>
 #include <vector>
 
 #include "base/array.h"
@@ -281,6 +283,332 @@ void TestCheckpointRoundTrip() {
   std::cout << "Checkpoint round trip passed." << std::endl;
 }
 
+namespace {
+
+constexpr int64_t kLargeDim      = 128;
+constexpr size_t kLargeBatchKeys = 20000;
+
+std::vector<uint64_t> SequentialKeys(size_t n, uint64_t base) {
+  std::vector<uint64_t> keys(n);
+  for (size_t i = 0; i < n; ++i) {
+    keys[i] = base + static_cast<uint64_t>(i);
+  }
+  return keys;
+}
+
+// UpdateParameter rejects keys whose top 8 bits do not match the table tag.
+void TagKeys(std::vector<uint64_t>* keys, uint64_t table_id) {
+  const uint64_t tag = table_id << 56;
+  for (auto& key : *keys) {
+    key |= tag;
+  }
+}
+
+std::vector<float> DeterministicRows(size_t rows, int64_t dim, float scale) {
+  std::vector<float> values(rows * static_cast<size_t>(dim));
+  for (size_t row = 0; row < rows; ++row) {
+    for (int64_t col = 0; col < dim; ++col) {
+      values[row * static_cast<size_t>(dim) + static_cast<size_t>(col)] =
+          scale *
+          (static_cast<float>(row % 251) + 0.125f * static_cast<float>(col));
+    }
+  }
+  return values;
+}
+
+SparseGradientCommitHeader
+MakeCommitHeader(int64_t session, int64_t step, int64_t dim, int64_t kind = 0) {
+  SparseGradientCommitHeader h;
+  h.session       = static_cast<uint64_t>(session);
+  h.step          = step;
+  h.rank          = 0;
+  h.world         = 1;
+  h.dim           = static_cast<uint32_t>(dim);
+  h.learning_rate = 0.01f;
+  h.divisor       = 1;
+  h.kind          = static_cast<uint32_t>(kind);
+  return h;
+}
+
+json TwoShardConfig(int port0, int port1, int num_shards = 2) {
+  json servers       = json::array();
+  const int ports[2] = {port0, port1};
+  for (int shard = 0; shard < num_shards; ++shard) {
+    servers.push_back(
+        {{"host", "127.0.0.1"}, {"port", ports[shard]}, {"shard", shard}});
+  }
+  return {{"distributed_client",
+           {{"servers", servers},
+            {"num_shards", num_shards},
+            {"hash_method", "city_hash"}}}};
+}
+
+} // namespace
+
+// Exercises Get / GetFlatWithFound / Put / Update with 20,000 keys x 128 dims.
+// `small_chunks` forces the explicit max_keys_per_request path so the chunking
+// loop is covered even though the default now sends one RPC per shard.
+void TestLargeMultiShardBatch(bool small_chunks) {
+  std::cout << "=== Testing 20K-key multi-shard batch ("
+            << (small_chunks ? "max_keys_per_request=257" : "default chunking")
+            << ") ===" << std::endl;
+
+  json config = TwoShardConfig(kDistBrpcPort0, kDistBrpcPort1);
+  if (small_chunks) {
+    config["distributed_client"]["max_keys_per_request"] = 257;
+  }
+  DistributedBRPCParameterClient client(config);
+
+  std::vector<uint64_t> keys =
+      SequentialKeys(kLargeBatchKeys, small_chunks ? 8000000 : 7000000);
+  const uint64_t table_id = small_chunks ? 3 : 2;
+  TagKeys(&keys, table_id);
+  base::ConstArray<uint64_t> keys_array(keys);
+  const size_t rows = keys.size();
+  const int64_t dim = kLargeDim;
+  const auto values = DeterministicRows(rows, dim, 1.0f);
+  const std::string table =
+      small_chunks ? "dist_large_batch_small" : "dist_large_batch_default";
+
+  EmbeddingTableConfig table_config;
+  table_config.num_embeddings = 1ULL << 21;
+  table_config.embedding_dim  = static_cast<uint64_t>(dim);
+  table_config.table_id       = table_id;
+
+  client.ClearPS();
+  CHECK(client.InitEmbeddingTable(table, table_config) >= 0);
+
+  auto full_values = OwnedEmbedding(rows, dim, values);
+  CHECK(client.PutParameter(keys_array, full_values) == 0);
+
+  auto got = OwnedEmbedding(rows, dim, std::vector<float>(rows * dim, -1.0f));
+  CHECK(client.GetParameter(keys_array, got) == 0);
+  CHECK(TensorEq(got, values));
+
+  std::vector<float> flat(rows * static_cast<size_t>(dim), -1.0f);
+  std::vector<uint8_t> found(rows, 0);
+  CHECK(client.GetParameterFlatWithFound(
+      keys_array, flat.data(), found.data(), rows, dim));
+  CHECK(std::all_of(found.begin(), found.end(), [](uint8_t v) {
+    return v == 1;
+  }));
+  CHECK(flat == values);
+
+  const auto grads = DeterministicRows(rows, dim, 0.5f);
+  auto grad_tensor = OwnedEmbedding(rows, dim, grads);
+  CHECK(client.UpdateParameter(table, keys_array, grad_tensor, 0.01f) == 0);
+  CHECK(client.GetParameter(keys_array, got) == 0);
+  std::vector<float> expected(values.size());
+  for (size_t i = 0; i < values.size(); ++i) {
+    expected[i] = values[i] - 0.01f * grads[i];
+  }
+  CHECK(TensorEq(got, expected));
+
+  client.ClearPS();
+  CHECK(client.GetParameter(keys_array, got) == 0);
+  CHECK(TensorEq(got, std::vector<float>(rows * dim, 0.0f)));
+  std::cout << "Large multi-shard batch passed." << std::endl;
+}
+
+// num_shards == 1 takes the fast path: no partitioning, no scatter and no
+// worker threads, so it must still match the sharded result exactly.
+void TestSingleShardFastPath() {
+  std::cout << "=== Testing single-shard fast path ===" << std::endl;
+
+  json config = TwoShardConfig(kDistBrpcPort0, kDistBrpcPort1, 1);
+  DistributedBRPCParameterClient client(config);
+  CHECK(client.shard_count() == 1);
+
+  std::vector<uint64_t> keys = SequentialKeys(kLargeBatchKeys, 9000000);
+  const uint64_t table_id    = 4;
+  TagKeys(&keys, table_id);
+  base::ConstArray<uint64_t> keys_array(keys);
+  const size_t rows = keys.size();
+  const int64_t dim = 64;
+  const auto values = DeterministicRows(rows, dim, 2.0f);
+
+  EmbeddingTableConfig table_config;
+  table_config.num_embeddings = 1ULL << 21;
+  table_config.embedding_dim  = static_cast<uint64_t>(dim);
+  table_config.table_id       = table_id;
+
+  client.ClearPS();
+  CHECK(client.InitEmbeddingTable("dist_single", table_config) >= 0);
+
+  auto full_values = OwnedEmbedding(rows, dim, values);
+  CHECK(client.PutParameter(keys_array, full_values) == 0);
+
+  auto got = OwnedEmbedding(rows, dim, std::vector<float>(rows * dim, -1.0f));
+  CHECK(client.GetParameter(keys_array, got) == 0);
+  CHECK(TensorEq(got, values));
+
+  std::vector<float> flat(rows * static_cast<size_t>(dim), -1.0f);
+  std::vector<uint8_t> found(rows, 0);
+  CHECK(client.GetParameterFlatWithFound(
+      keys_array, flat.data(), found.data(), rows, dim));
+  CHECK(flat == values);
+
+  const auto grads = DeterministicRows(rows, dim, 0.25f);
+  auto grad_tensor = OwnedEmbedding(rows, dim, grads);
+  CHECK(client.UpdateParameter("dist_single", keys_array, grad_tensor, 0.01f) ==
+        0);
+  CHECK(client.GetParameter(keys_array, got) == 0);
+  std::vector<float> expected(values.size());
+  for (size_t i = 0; i < values.size(); ++i) {
+    expected[i] = values[i] - 0.01f * grads[i];
+  }
+  CHECK(TensorEq(got, expected));
+  client.ClearPS();
+  std::cout << "Single-shard fast path passed." << std::endl;
+}
+
+// Concurrent callers share one DistributedShardedClient instance. The client
+// used to keep partition buffers as members, so this raced and corrupted keys.
+void TestConcurrentGetParameter() {
+  std::cout << "=== Testing concurrent GetParameter on one client ==="
+            << std::endl;
+
+  json config = TwoShardConfig(kDistBrpcPort0, kDistBrpcPort1);
+  DistributedBRPCParameterClient client(config);
+
+  const std::vector<uint64_t> keys = SequentialKeys(kLargeBatchKeys, 10000000);
+  base::ConstArray<uint64_t> keys_array(keys);
+  const size_t rows = keys.size();
+  const int64_t dim = kLargeDim;
+  const auto values = DeterministicRows(rows, dim, 0.75f);
+
+  client.ClearPS();
+  auto full_values = OwnedEmbedding(rows, dim, values);
+  CHECK(client.PutParameter(keys_array, full_values) == 0);
+
+  constexpr int kThreads = 6;
+  std::vector<std::thread> threads;
+  std::vector<char> ok(kThreads, 0);
+  threads.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      auto got =
+          OwnedEmbedding(rows, dim, std::vector<float>(rows * dim, -1.0f));
+      if (client.GetParameter(keys_array, got) != 0 || !TensorEq(got, values)) {
+        return;
+      }
+      std::vector<float> flat(rows * static_cast<size_t>(dim), -1.0f);
+      std::vector<uint8_t> found(rows, 0);
+      if (!client.GetParameterFlatWithFound(
+              keys_array, flat.data(), found.data(), rows, dim) ||
+          flat != values) {
+        return;
+      }
+      ok[t] = 1;
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  for (int t = 0; t < kThreads; ++t) {
+    CHECK(ok[t] == 1);
+  }
+  client.ClearPS();
+  std::cout << "Concurrent GetParameter passed." << std::endl;
+}
+
+// A 20,000 x 128 step is ~10 MiB of gradients per side: far above the old
+// 256 KiB payload slot, so it must complete without tripping the transport
+// limit, keep per-shard chunks ordered, and still deliver an end marker to the
+// shard that owns no rows in a step.
+void TestMultiShardSparseGradientCommit() {
+  std::cout << "=== Testing multi-shard SparseGradientCommit ===" << std::endl;
+
+  json config = TwoShardConfig(kDistBrpcPort0, kDistBrpcPort1);
+  DistributedBRPCParameterClient client(config);
+  CHECK(client.SparseGradientCommitPayloadLimit() >= 16u * 1024u * 1024u);
+
+  const int64_t dim       = kLargeDim;
+  const std::string table = "dist_sparse_commit";
+  EmbeddingTableConfig table_config;
+  table_config.num_embeddings = 1ULL << 21;
+  table_config.embedding_dim  = static_cast<uint64_t>(dim);
+  table_config.table_id       = 5;
+
+  std::vector<uint64_t> keys = SequentialKeys(kLargeBatchKeys, 11000000);
+  TagKeys(&keys, table_config.table_id);
+  base::ConstArray<uint64_t> keys_array(keys);
+  const size_t rows     = keys.size();
+  const auto grads      = DeterministicRows(rows, dim, 0.5f);
+  const int64_t session = 42424242;
+
+  client.ClearPS();
+  CHECK(client.InitEmbeddingTable(table, table_config) >= 0);
+
+  auto grad_tensor = OwnedEmbedding(rows, dim, grads);
+  auto h           = MakeCommitHeader(session, 0, dim);
+  CHECK(client.SparseGradientCommit(table, h, keys_array, grad_tensor) == 0);
+
+  auto got = OwnedEmbedding(rows, dim, std::vector<float>(rows * dim, -1.0f));
+  CHECK(client.GetParameter(keys_array, got) == 0);
+  std::vector<float> expected(rows * static_cast<size_t>(dim));
+  for (size_t i = 0; i < expected.size(); ++i) {
+    expected[i] = -0.01f * grads[i];
+  }
+  CHECK(TensorEq(got, expected));
+
+  // Steps that touch only shard 0 and only shard 1: the other shard receives
+  // an empty packet and must still advance the committed step.
+  for (int only_shard = 0; only_shard < 2; ++only_shard) {
+    std::vector<uint64_t> subset_keys;
+    std::vector<size_t> subset_rows;
+    for (size_t i = 0; i < rows; ++i) {
+      if (static_cast<int>(GetHash(keys[i]) % 2) == only_shard) {
+        subset_keys.push_back(keys[i]);
+        subset_rows.push_back(i);
+      }
+    }
+    CHECK(!subset_keys.empty());
+
+    std::vector<float> subset_grads(
+        subset_rows.size() * static_cast<size_t>(dim));
+    for (size_t i = 0; i < subset_rows.size(); ++i) {
+      std::memcpy(subset_grads.data() + i * static_cast<size_t>(dim),
+                  grads.data() + subset_rows[i] * static_cast<size_t>(dim),
+                  static_cast<size_t>(dim) * sizeof(float));
+    }
+    base::ConstArray<uint64_t> subset_keys_array(subset_keys);
+    auto subset_tensor = OwnedEmbedding(subset_rows.size(), dim, subset_grads);
+    auto step_header   = MakeCommitHeader(session, only_shard + 1, dim);
+    CHECK(client.SparseGradientCommit(
+              table, step_header, subset_keys_array, subset_tensor) ==
+          only_shard + 1);
+
+    auto subset_got = OwnedEmbedding(
+        subset_rows.size(),
+        dim,
+        std::vector<float>(subset_grads.size(), -1.0f));
+    CHECK(client.GetParameter(subset_keys_array, subset_got) == 0);
+    std::vector<float> subset_expected(subset_grads.size());
+    for (size_t i = 0; i < subset_rows.size(); ++i) {
+      for (int64_t col = 0; col < dim; ++col) {
+        const size_t at =
+            i * static_cast<size_t>(dim) + static_cast<size_t>(col);
+        subset_expected[at] =
+            expected[subset_rows[i] * static_cast<size_t>(dim) +
+                     static_cast<size_t>(col)] -
+            0.01f * subset_grads[at];
+      }
+    }
+    CHECK(TensorEq(subset_got, subset_expected));
+  }
+
+  // Close the session so a later run against a reused server starts clean.
+  base::ConstArray<uint64_t> empty_keys;
+  base::RecTensor empty_grads({0, dim}, base::DataType::FLOAT32);
+  auto close_header = MakeCommitHeader(session, 2, dim, 2);
+  CHECK(client.SparseGradientCommit(
+            table, close_header, empty_keys, empty_grads) == 2);
+
+  client.ClearPS();
+  std::cout << "Multi-shard SparseGradientCommit passed." << std::endl;
+}
+
 int main(int argc, char** argv) {
   folly::Init(&argc, &argv);
   xmh::Reporter::StartReportThread(2000);
@@ -296,5 +624,10 @@ int main(int argc, char** argv) {
   TestDirectClient();
   TestLargeBatch();
   TestCheckpointRoundTrip();
+  TestLargeMultiShardBatch(false);
+  TestLargeMultiShardBatch(true);
+  TestSingleShardFastPath();
+  TestConcurrentGetParameter();
+  TestMultiShardSparseGradientCommit();
   return 0;
 }

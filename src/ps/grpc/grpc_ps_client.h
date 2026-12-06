@@ -97,6 +97,12 @@ public:
   int64_t ExchangeSparseGradientCommit(const std::string& table,
                                        const std::string& payload) override;
 
+  // The gRPC channel and server both disable the message size limit; 16 MiB
+  // keeps commits to one or two RPCs instead of dozens of 256 KiB slices.
+  size_t SparseGradientCommitPayloadLimit() const override {
+    return recstore::kSparseGradientCommitPayloadLimit;
+  }
+
   int GetParameter(const base::ConstArray<uint64_t>& keys,
                    base::RecTensor& values) override;
 
@@ -160,18 +166,9 @@ protected:
   int nr_clients_;
   std::vector<float> cache_;
   std::vector<int32_t> offset_;
-  std::vector<int> get_param_key_sizes_;
-  std::vector<Status> get_param_status_;
-  std::vector<GetParameterRequest> get_param_requests_;
-  std::vector<GetParameterResponse> get_param_responses_;
-  std::vector<std::unique_ptr<grpc::ClientContext>> get_param_contexts_;
   std::atomic<int64_t> get_param_retries_{0};
-  std::vector<
-      std::unique_ptr<grpc::ClientAsyncResponseReader<GetParameterResponse>>>
-      get_param_resonse_readers_;
   std::shared_ptr<Channel> channel_;
   std::vector<std::unique_ptr<recstoreps::ParameterService::Stub>> stubs_;
-  std::unique_ptr<grpc::CompletionQueue> cq_;
 
 private:
   // Shared request/response loop for GetParameter and

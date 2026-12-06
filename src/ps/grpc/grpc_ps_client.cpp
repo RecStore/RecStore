@@ -132,8 +132,6 @@ GRPCParameterClient::GRPCParameterClient(json config) {
       fmt::format("{}:{}", host_, port_),
       grpc::InsecureChannelCredentials(),
       args);
-  auto* raw_cq = new grpc::CompletionQueue();
-  cq_.reset(raw_cq);
 
   for (int i = 0; i < nr_clients_; i++) {
     stubs_.push_back(nullptr);
@@ -159,8 +157,6 @@ GRPCParameterClient::GRPCParameterClient(
       fmt::format("{}:{}", host, port),
       grpc::InsecureChannelCredentials(),
       args);
-  auto* raw_cq = new grpc::CompletionQueue();
-  cq_.reset(raw_cq);
 
   for (int i = 0; i < nr_clients_; i++) {
     stubs_.push_back(nullptr);
@@ -223,6 +219,20 @@ int GRPCParameterClient::GetParameterImpl(
   int request_num =
       (keys.Size() + MAX_PARAMETER_BATCH - 1) / MAX_PARAMETER_BATCH;
 
+  // Per-call request/response state and completion queue. The shard client is
+  // shared by concurrent callers, so nothing here may be a member: a single
+  // gRPC CompletionQueue would otherwise hand one caller's completion to
+  // another.
+  grpc::CompletionQueue completion_queue;
+  std::vector<int> param_key_sizes;
+  std::vector<grpc::Status> param_status;
+  std::vector<GetParameterRequest> param_requests;
+  std::vector<GetParameterResponse> param_responses;
+  std::vector<std::unique_ptr<grpc::ClientContext>> param_contexts;
+  std::vector<
+      std::unique_ptr<grpc::ClientAsyncResponseReader<GetParameterResponse>>>
+      param_readers;
+
   // Retry only transport-level failures. A server-side or payload error is
   // final: replaying it would just repeat the same rejection.
 #ifdef ENABLE_PERF_REPORT
@@ -248,17 +258,18 @@ int GRPCParameterClient::GetParameterImpl(
       std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
     }
 
-    get_param_key_sizes_.clear();
-    get_param_status_.clear();
-    get_param_requests_.clear();
-    get_param_responses_.clear();
-    get_param_resonse_readers_.clear();
-    get_param_contexts_.clear();
+    param_key_sizes.clear();
+    param_status.clear();
+    param_requests.clear();
+    param_responses.clear();
+    param_readers.clear();
+    param_contexts.clear();
 
-    get_param_status_.resize(request_num);
-    get_param_requests_.resize(request_num);
-    get_param_responses_.resize(request_num);
-    get_param_contexts_.resize(request_num);
+    param_key_sizes.reserve(request_num);
+    param_status.resize(request_num);
+    param_requests.resize(request_num);
+    param_responses.resize(request_num);
+    param_contexts.resize(request_num);
 
     const auto remaining =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -268,18 +279,18 @@ int GRPCParameterClient::GetParameterImpl(
     for (int start = 0, index = 0; start < keys.Size();
          start += MAX_PARAMETER_BATCH, ++index) {
       int key_size = std::min((int)(keys.Size() - start), MAX_PARAMETER_BATCH);
-      get_param_key_sizes_.emplace_back(key_size);
-      auto& status   = get_param_status_[index];
-      auto& request  = get_param_requests_[index];
-      auto& response = get_param_responses_[index];
+      param_key_sizes.emplace_back(key_size);
+      auto& status   = param_status[index];
+      auto& request  = param_requests[index];
+      auto& response = param_responses[index];
       request.set_keys(reinterpret_cast<const char*>(&keys[start]),
                        sizeof(uint64_t) * key_size);
       // Each attempt needs fresh contexts: a ClientContext belongs to one RPC.
-      get_param_contexts_[index] = std::make_unique<grpc::ClientContext>();
-      SetRpcDeadline(get_param_contexts_[index].get(), deadline_ms);
-      get_param_resonse_readers_.emplace_back(stubs_[0]->AsyncGetParameter(
-          get_param_contexts_[index].get(), request, cq_.get()));
-      auto& rpc = get_param_resonse_readers_.back();
+      param_contexts[index] = std::make_unique<grpc::ClientContext>();
+      SetRpcDeadline(param_contexts[index].get(), deadline_ms);
+      param_readers.emplace_back(stubs_[0]->AsyncGetParameter(
+          param_contexts[index].get(), request, &completion_queue));
+      auto& rpc = param_readers.back();
       rpc->Finish(&response,
                   &status,
                   reinterpret_cast<void*>(static_cast<intptr_t>(index)));
@@ -289,7 +300,7 @@ int GRPCParameterClient::GetParameterImpl(
     for (int completed = 0; completed < request_num; ++completed) {
       void* got_tag = nullptr;
       bool ok       = false;
-      if (!cq_->Next(&got_tag, &ok)) {
+      if (!completion_queue.Next(&got_tag, &ok)) {
         LOG(ERROR) << "GetParameter completion queue shut down after "
                    << completed << "/" << request_num << " responses";
         return -1;
@@ -301,8 +312,8 @@ int GRPCParameterClient::GetParameterImpl(
       }
       if (!ok) {
         LOG(ERROR) << "GetParameter RPC did not complete for request " << index
-                   << ": " << get_param_status_[index].error_code() << " "
-                   << get_param_status_[index].error_message();
+                   << ": " << param_status[index].error_code() << " "
+                   << param_status[index].error_message();
         transport_ok = false;
       }
     }
@@ -319,14 +330,14 @@ int GRPCParameterClient::GetParameterImpl(
     int failed_index = -1;
     bool retryable   = false;
     for (int i = 0; i < request_num; ++i) {
-      if (get_param_status_[i].ok()) {
+      if (param_status[i].ok()) {
         continue;
       }
       failed_index = i;
-      retryable    = IsRetryableGetStatus(get_param_status_[i]);
+      retryable    = IsRetryableGetStatus(param_status[i]);
       LOG(WARNING) << "GetParameter RPC failed for request " << i << ": "
-                   << get_param_status_[i].error_code() << " "
-                   << get_param_status_[i].error_message()
+                   << param_status[i].error_code() << " "
+                   << param_status[i].error_message()
                    << (retryable ? " (retryable)" : " (not retryable)");
       break;
     }
@@ -366,9 +377,9 @@ int GRPCParameterClient::GetParameterImpl(
 #endif
 
   size_t row_offset = 0;
-  for (int i = 0; i < get_param_responses_.size(); ++i) {
-    auto& response             = get_param_responses_[i];
-    int key_size               = get_param_key_sizes_[i];
+  for (int i = 0; i < static_cast<int>(param_responses.size()); ++i) {
+    auto& response             = param_responses[i];
+    int key_size               = param_key_sizes[i];
     const std::string& payload = response.parameter_value();
     // The server emits one compressed item per requested key (missing rows
     // carry dim == 0), so an empty payload for a non-empty request means the
