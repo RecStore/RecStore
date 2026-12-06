@@ -92,6 +92,13 @@ public:
     optimizer_ = CreateOptimizer(config.value("optimizer", json::object()));
   }
 
+  // Test seam: inject the KV engine directly so unit tests can observe the
+  // engine calls made by the parameter paths without a real backend.
+  CachePS(json config, std::unique_ptr<BaseKV> base_kv)
+      : base_kv_(std::move(base_kv)) {
+    optimizer_ = CreateOptimizer(config.value("optimizer", json::object()));
+  }
+
   ~CachePS() {}
 
   std::string ExtraResultFields() const {
@@ -230,8 +237,13 @@ public:
   void PutParameter(coroutine<void>::push_type& sink,
                     const ParameterCompressReader* reader,
                     int tid) {
+    if (reader == nullptr || reader->item_size() <= 0) {
+      return;
+    }
     std::vector<uint64_t> keys_vec;
     std::vector<base::ConstArray<float>> values;
+    keys_vec.reserve(static_cast<std::size_t>(reader->item_size()));
+    values.reserve(static_cast<std::size_t>(reader->item_size()));
     for (int i = 0; i < reader->item_size(); i++) {
       keys_vec.emplace_back(reader->item(i)->key);
       values.emplace_back(
@@ -244,8 +256,13 @@ public:
   }
 
   void PutParameter(const ParameterCompressReader* reader, int tid) {
+    if (reader == nullptr || reader->item_size() <= 0) {
+      return;
+    }
     std::vector<uint64_t> keys_vec;
     std::vector<base::ConstArray<float>> values;
+    keys_vec.reserve(static_cast<std::size_t>(reader->item_size()));
+    values.reserve(static_cast<std::size_t>(reader->item_size()));
     for (int i = 0; i < reader->item_size(); i++) {
       keys_vec.emplace_back(reader->item(i)->key);
       values.emplace_back(

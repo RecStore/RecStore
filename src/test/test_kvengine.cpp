@@ -28,6 +28,85 @@
 #include "storage/nvm/pet_kv/pet_hash.h"
 #include "test_io_uring_helper.h"
 
+namespace {
+
+// Minimal engine that only implements the pure virtual API, so BatchPut
+// exercises the BaseKV default fallback rather than an engine override.
+class FallbackBatchPutKV : public BaseKV {
+public:
+  FallbackBatchPutKV() : BaseKV(BaseKVConfig{}) {}
+
+  void Get(const uint64_t key, std::string& value, unsigned) override {
+    auto it = store_.find(key);
+    value   = it == store_.end() ? std::string() : it->second;
+  }
+
+  void
+  Put(const uint64_t key, const std::string_view& value, unsigned) override {
+    ++put_calls;
+    store_[key] = std::string(value);
+  }
+
+  void BatchGet(base::ConstArray<uint64_t> keys,
+                std::vector<base::ConstArray<float>>* values,
+                unsigned) override {
+    values->clear();
+    values->resize(keys.Size());
+  }
+
+  int put_calls = 0;
+  std::unordered_map<uint64_t, std::string> store_;
+};
+
+} // namespace
+
+TEST(BaseKVDefaultBatchPutTest, FallsBackToPutForEveryKey) {
+  FallbackBatchPutKV kv;
+  std::vector<uint64_t> keys           = {1, 2, 3};
+  std::vector<std::vector<float>> rows = {
+      {1.0f, 2.0f}, {3.0f, 4.0f}, {5.0f, 6.0f}};
+  std::vector<base::ConstArray<float>> slices;
+  for (const auto& row : rows) {
+    slices.emplace_back(row.data(), static_cast<int>(row.size()));
+  }
+
+  kv.BatchPut(base::ConstArray<uint64_t>(keys), &slices, 0);
+
+  EXPECT_EQ(kv.put_calls, 3);
+  ASSERT_EQ(kv.store_.size(), 3u);
+  const std::string& stored = kv.store_.at(3);
+  ASSERT_EQ(stored.size(), 2 * sizeof(float));
+  const float* values = reinterpret_cast<const float*>(stored.data());
+  EXPECT_FLOAT_EQ(values[0], 5.0f);
+  EXPECT_FLOAT_EQ(values[1], 6.0f);
+}
+
+TEST(BaseKVDefaultBatchPutTest, EmptyBatchIsNoOp) {
+  FallbackBatchPutKV kv;
+  std::vector<uint64_t> keys;
+  std::vector<base::ConstArray<float>> slices;
+
+  kv.BatchPut(base::ConstArray<uint64_t>(keys), &slices, 0);
+
+  EXPECT_EQ(kv.put_calls, 0);
+  EXPECT_TRUE(kv.store_.empty());
+}
+
+TEST(BaseKVDefaultBatchPutTest, SizeMismatchIsNoOp) {
+  FallbackBatchPutKV kv;
+  std::vector<uint64_t> keys           = {1, 2};
+  std::vector<std::vector<float>> rows = {{1.0f}};
+  std::vector<base::ConstArray<float>> slices;
+  for (const auto& row : rows) {
+    slices.emplace_back(row.data(), static_cast<int>(row.size()));
+  }
+
+  kv.BatchPut(base::ConstArray<uint64_t>(keys), &slices, 0);
+
+  EXPECT_EQ(kv.put_calls, 0);
+  EXPECT_TRUE(kv.store_.empty());
+}
+
 TEST(LoadDBHelperTest, RejectsValuesLargerThanTheStagingBuffer) {
   // Both PreLoadDB branches stage rows in a fixed 32KB buffer. The guard fires
   // before kv_ is touched, so a null backend is safe here.
@@ -500,6 +579,27 @@ TEST_P(KVEngineCartesianTest, MultiplePutAndGet) {
     EXPECT_EQ(retrieved_value, pair.second) << "Failed for key " << pair.first;
   }
 }
+TEST_P(KVEngineCartesianTest, BatchPutDuplicateKeysKeepLastValue) {
+  constexpr uint64_t kKey              = 4242;
+  const std::vector<uint64_t> keys     = {kKey, kKey};
+  std::vector<std::vector<float>> rows = {
+      std::vector<float>(32, 1.0f), std::vector<float>(32, 2.0f)};
+  std::vector<base::ConstArray<float>> slices;
+  for (const auto& row : rows) {
+    slices.emplace_back(row.data(), static_cast<int>(row.size()));
+  }
+
+  kv_engine_->BatchPut(base::ConstArray<uint64_t>(keys), &slices, 0);
+
+  std::string stored;
+  kv_engine_->Get(kKey, stored, 0);
+  ASSERT_EQ(stored.size(), 32 * sizeof(float));
+  const float* value = reinterpret_cast<const float*>(stored.data());
+  for (int i = 0; i < 32; ++i) {
+    EXPECT_FLOAT_EQ(value[i], 2.0f) << "column " << i;
+  }
+}
+
 TEST_P(KVEngineCartesianTest, BatchGet) {
   const int num_keys = 1000;
   std::vector<uint64_t> keys;

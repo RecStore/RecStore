@@ -63,17 +63,35 @@ public:
   virtual void
   Put(const uint64_t key, const std::string_view& value, unsigned tid) = 0;
 
+  // Default fallback for engines without a native batched write. Callers may
+  // use BatchPut on any BaseKV implementation; KVEngineComposite overrides
+  // this with a single batched index/value-store write.
   virtual void BatchPut(base::ConstArray<uint64_t> keys,
                         std::vector<base::ConstArray<float>>* values,
                         unsigned tid) {
-    LOG(FATAL) << "not implemented";
+    if (values == nullptr || keys.Size() != static_cast<int>(values->size())) {
+      LOG(ERROR) << "BaseKV::BatchPut size mismatch, keys=" << keys.Size()
+                 << " values=" << (values == nullptr ? -1 : values->size());
+      return;
+    }
+    if (keys.Size() == 0) {
+      return;
+    }
+    for (int i = 0; i < keys.Size(); ++i) {
+      const auto& value = (*values)[i];
+      Put(keys[i],
+          std::string_view(reinterpret_cast<const char*>(value.Data()),
+                           static_cast<size_t>(value.Size()) * sizeof(float)),
+          tid);
+    }
   }
 
   virtual void BatchPut(coroutine<void>::push_type& sink,
                         base::ConstArray<uint64_t> keys,
                         std::vector<base::ConstArray<float>>* values,
                         unsigned tid) {
-    LOG(FATAL) << "not implemented";
+    (void)sink;
+    BatchPut(keys, values, tid);
   };
 
   virtual uint64_t BatchDelete(base::ConstArray<uint64_t> keys, unsigned tid) {
