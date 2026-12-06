@@ -30,6 +30,13 @@ public:
     impl_->BatchPut(keys, pointers, tid);
   }
 
+  void BatchPutWithOld(base::ConstArray<Key_t> keys,
+                       Value_t* pointers,
+                       Value_t* old_pointers,
+                       unsigned tid) override {
+    impl_->BatchPutWithOld(keys, pointers, old_pointers, tid);
+  }
+
   bool Delete(Key_t& key) override { return impl_->Delete(key); }
   double Utilization() override { return impl_->Utilization(); }
   size_t Capacity() override { return impl_->Capacity(); }
