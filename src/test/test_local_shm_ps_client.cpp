@@ -5,6 +5,7 @@
 #include <chrono>
 #include <filesystem>
 #include <limits>
+#include <numeric>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -45,9 +46,35 @@ std::string MakeUniqueRegionName(const std::string& prefix) {
 
 class LocalShmPSClientTest : public ::testing::Test {
 protected:
-  json MakeLocalShmConfig(const std::string& region_name,
-                          uint32_t ready_queue_count       = 1,
-                          uint32_t ready_queue_burst_limit = 8) {
+  // Runs the server on a worker thread and stops it before the test object is
+  // torn down, so an ASSERT failure cannot leave a joinable thread behind.
+  class RunningServer {
+  public:
+    explicit RunningServer(LocalShmParameterServer& server)
+        : server_(server), thread_([&server]() { server.Run(); }) {}
+    ~RunningServer() {
+      server_.Stop();
+      if (thread_.joinable()) {
+        thread_.join();
+      }
+    }
+    RunningServer(const RunningServer&)            = delete;
+    RunningServer& operator=(const RunningServer&) = delete;
+
+  private:
+    LocalShmParameterServer& server_;
+    std::thread thread_;
+  };
+
+  json MakeLocalShmConfig(
+      const std::string& region_name,
+      uint32_t ready_queue_count       = 1,
+      uint32_t ready_queue_burst_limit = 8,
+      uint32_t slot_count              = 8,
+      uint32_t slot_buffer_bytes       = 1 << 20,
+      uint64_t capacity                = 1024,
+      uint64_t value_size_bytes        = 16,
+      uint64_t dram_capacity_bytes     = 1024 * 16) {
     static std::atomic<uint64_t> storage_counter{0};
     const std::string storage_path =
         "/dev/shm/recstore_lshm_" + std::to_string(::getpid()) + "_" +
@@ -62,22 +89,22 @@ protected:
          {{"num_threads", 1},
           {"ps_type", "LOCAL_SHM"},
           {"base_kv_config",
-           {{"capacity", 1024},
+           {{"capacity", capacity},
             {"index", {{"type", "DRAM_EXTENDIBLE_HASH"}}},
             {"value",
              {{"type", "DRAM_VALUE_STORE"},
               {"path", storage_path + "/value"},
-              {"default_value_size_hint", 16},
+              {"default_value_size_hint", value_size_bytes},
               {"dram_allocator",
                {{"type", "PERSIST_LOOP_SLAB"},
-                {"capacity_bytes", 1024 * 16}}}}}}}}},
+                {"capacity_bytes", dram_capacity_bytes}}}}}}}}},
         {"local_shm",
          {{"region_name", region_name},
           {"local_rank", 0},
-          {"slot_count", 8},
+          {"slot_count", slot_count},
           {"ready_queue_count", ready_queue_count},
           {"ready_queue_burst_limit", ready_queue_burst_limit},
-          {"slot_buffer_bytes", 1 << 20},
+          {"slot_buffer_bytes", slot_buffer_bytes},
           {"client_timeout_ms", 1000}}},
     };
   }
@@ -137,33 +164,20 @@ TEST_F(LocalShmPSClientTest, InitCreatesOneRuntimePerReadyQueue) {
   EXPECT_EQ(server.runtimes_[1]->ready_queue_id_, 1u);
 }
 
-TEST_F(LocalShmPSClientTest, ThreadReadyQueueShardingIsOptIn) {
+TEST_F(LocalShmPSClientTest, ThreadReadyQueueShardingDefaultsOnAndCanBePinned) {
   auto config = MakeLocalShmConfig(
       MakeUniqueRegionName("recstore_local_shm_ps_client_thread_queues"),
       /*ready_queue_count=*/4);
   LocalShmParameterServer server;
   server.Init(config);
 
-  LocalShmPSClient fixed_client(config["local_shm"]);
-  const uint32_t fixed_queue = fixed_client.CurrentReadyQueueId();
-  ASSERT_LT(fixed_queue, 4u);
-
-  std::vector<uint32_t> fixed_observed(8, 0);
-  std::vector<std::thread> fixed_threads;
-  for (std::size_t i = 0; i < fixed_observed.size(); ++i) {
-    fixed_threads.emplace_back([&fixed_client, &fixed_observed, i]() {
-      fixed_observed[i] = fixed_client.CurrentReadyQueueId();
-    });
-  }
-  for (auto& thread : fixed_threads) {
-    thread.join();
-  }
-  for (const auto queue_id : fixed_observed) {
-    EXPECT_EQ(queue_id, fixed_queue);
-  }
-
-  config["local_shm"]["thread_ready_queue_sharding"] = true;
+  // Sharding is the default: extra threads spread over the ready queues while
+  // the constructing thread keeps the resolved queue.
   LocalShmPSClient sharded_client(config["local_shm"]);
+  EXPECT_TRUE(sharded_client.thread_ready_queue_sharding_);
+  EXPECT_EQ(sharded_client.CurrentReadyQueueId(),
+            sharded_client.ready_queue_id_);
+
   std::vector<uint32_t> sharded_observed(8, 0);
   std::vector<std::thread> sharded_threads;
   for (std::size_t i = 0; i < sharded_observed.size(); ++i) {
@@ -180,6 +194,33 @@ TEST_F(LocalShmPSClientTest, ThreadReadyQueueShardingIsOptIn) {
   std::unordered_set<uint32_t> sharded_unique(
       sharded_observed.begin(), sharded_observed.end());
   EXPECT_GT(sharded_unique.size(), 1u);
+
+  // An explicit opt-out keeps every thread on the resolved queue.
+  config["local_shm"]["thread_ready_queue_sharding"] = false;
+  LocalShmPSClient fixed_client(config["local_shm"]);
+  const uint32_t fixed_queue = fixed_client.CurrentReadyQueueId();
+  ASSERT_EQ(fixed_queue, fixed_client.ready_queue_id_);
+
+  std::vector<uint32_t> fixed_observed(8, 0);
+  std::vector<std::thread> fixed_threads;
+  for (std::size_t i = 0; i < fixed_observed.size(); ++i) {
+    fixed_threads.emplace_back([&fixed_client, &fixed_observed, i]() {
+      fixed_observed[i] = fixed_client.CurrentReadyQueueId();
+    });
+  }
+  for (auto& thread : fixed_threads) {
+    thread.join();
+  }
+  for (const auto queue_id : fixed_observed) {
+    EXPECT_EQ(queue_id, fixed_queue);
+  }
+
+  // Pinning a queue is a pin for the whole client, so sharding stays off.
+  config["local_shm"].erase("thread_ready_queue_sharding");
+  config["local_shm"]["ready_queue_index"] = 2;
+  LocalShmPSClient pinned_client(config["local_shm"]);
+  EXPECT_FALSE(pinned_client.thread_ready_queue_sharding_);
+  EXPECT_EQ(pinned_client.ready_queue_id_, 2u);
 }
 
 TEST_F(LocalShmPSClientTest, LastRequestProfileCapturesTransportStages) {
@@ -854,6 +895,351 @@ TEST_F(LocalShmPSClientTest, ServerDrainReadyQueueHonorsBurstLimit) {
       region.ready_queue_cells(0),
       &remaining_slot_id));
   EXPECT_EQ(remaining_slot_id, 2U);
+}
+
+TEST_F(LocalShmPSClientTest, DefaultServerSpawnsOneWorkerPerReadyQueue) {
+  auto config = MakeLocalShmConfig(
+      MakeUniqueRegionName("recstore_local_shm_default_queues"));
+  config["local_shm"].erase("ready_queue_count");
+  config["local_shm"].erase("slot_count");
+
+  LocalShmParameterServer server;
+  server.Init(config);
+
+  const unsigned hardware_threads = std::thread::hardware_concurrency();
+  const uint32_t expected         = std::max<uint32_t>(
+      1, std::min<uint32_t>(8, std::max<uint32_t>(1, hardware_threads / 4)));
+  EXPECT_EQ(server.region_->ready_queue_count(), expected);
+  ASSERT_EQ(server.runtimes_.size(), expected);
+  EXPECT_GE(server.region_->slot_count(), expected);
+  if (hardware_threads >= 8) {
+    EXPECT_GT(server.region_->ready_queue_count(), 1u);
+  }
+}
+
+TEST_F(LocalShmPSClientTest, ExplicitSingleReadyQueueOverrideIsRespected) {
+  auto config = MakeLocalShmConfig(
+      MakeUniqueRegionName("recstore_local_shm_single_queue"),
+      1,
+      /*ready_queue_burst_limit=*/8,
+      /*slot_count=*/16);
+  LocalShmParameterServer server;
+  server.Init(config);
+
+  EXPECT_EQ(server.region_->ready_queue_count(), 1u);
+  ASSERT_EQ(server.runtimes_.size(), 1u);
+}
+
+TEST_F(LocalShmPSClientTest, LargeReadFansOutAcrossReadyQueues) {
+  constexpr int64_t kDim        = 128;
+  constexpr int64_t kReadRows   = 50000;
+  constexpr uint32_t kQueues    = 4;
+  constexpr uint32_t kSlotBytes = 8u << 20;
+  auto config                   = MakeLocalShmConfig(
+      MakeUniqueRegionName("recstore_local_shm_parallel_read"),
+      kQueues,
+      /*ready_queue_burst_limit=*/16,
+      /*slot_count=*/8,
+      kSlotBytes,
+      /*capacity=*/65536,
+      /*value_size_bytes=*/kDim * sizeof(float),
+      /*dram_capacity_bytes=*/65536ull * kDim * sizeof(float));
+  config["local_shm"]["client_timeout_ms"] = 30000;
+
+  LocalShmParameterServer server;
+  server.Init(config);
+  RunningServer running_server(server);
+
+  LocalShmPSClient client(config["local_shm"]);
+  ASSERT_EQ(client.InitEmbeddingTable("fanout", {65536, kDim}), 0);
+
+  const auto value_of = [](uint64_t key, int64_t col) {
+    return static_cast<float>(key * 13 + static_cast<uint64_t>(col) * 7) *
+           0.25f;
+  };
+  // Keys with key % 5 == 0 stay missing. Every present row is inserted once,
+  // then a slice of them again with the same value: duplicate keys are legal
+  // in a read batch and must not change the result.
+  std::vector<uint64_t> put_keys;
+  std::vector<float> put_values;
+  put_keys.reserve(static_cast<std::size_t>(kReadRows));
+  for (uint64_t key = 0; key < static_cast<uint64_t>(kReadRows); ++key) {
+    if (key % 5 != 0) {
+      put_keys.push_back(key);
+    }
+  }
+  const std::size_t unique_rows = put_keys.size();
+  put_values.reserve((unique_rows + 4000) * kDim);
+  for (std::size_t row = 0; row < unique_rows; ++row) {
+    const uint64_t key = put_keys[row];
+    for (int64_t col = 0; col < kDim; ++col) {
+      put_values.push_back(value_of(key, col));
+    }
+  }
+  for (std::size_t dup = 1; dup <= 4000; ++dup) {
+    const uint64_t key = put_keys[(dup * 37) % unique_rows];
+    put_keys.push_back(key);
+    for (int64_t col = 0; col < kDim; ++col) {
+      put_values.push_back(value_of(key, col));
+    }
+  }
+  const int64_t put_rows = static_cast<int64_t>(put_keys.size());
+  // per_key = 8 + 128 * 4 = 520 bytes -> an 8 MiB slot holds ~16131 rows, so
+  // the write below and the read batches span several slots.
+  base::RecTensor put_tensor(put_values.data(), {put_rows, kDim});
+  ASSERT_EQ(
+      client.PutParameter(base::ConstArray<uint64_t>(put_keys), put_tensor), 0);
+
+  std::vector<uint64_t> read_keys(static_cast<std::size_t>(kReadRows));
+  std::iota(read_keys.begin(), read_keys.end(), 0);
+  base::ConstArray<uint64_t> read_key_array(read_keys);
+  std::vector<float> expected(static_cast<std::size_t>(kReadRows) * kDim);
+  for (int64_t row = 0; row < kReadRows; ++row) {
+    const uint64_t key = read_keys[static_cast<std::size_t>(row)];
+    for (int64_t col = 0; col < kDim; ++col) {
+      expected[static_cast<std::size_t>(row * kDim + col)] =
+          key % 5 == 0 ? 0.0f : value_of(key, col);
+    }
+  }
+
+  std::vector<uint32_t> dequeue_before(kQueues, 0);
+  for (uint32_t q = 0; q < kQueues; ++q) {
+    dequeue_before[q] = client.region_.ready_queue_header(q)->dequeue_pos.load(
+        std::memory_order_acquire);
+  }
+
+  std::vector<float> readback(expected.size(), -1.0f);
+  base::RecTensor read_t(readback.data(), {kReadRows, kDim});
+  ASSERT_EQ(client.GetParameter(read_key_array, read_t), 0);
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    ASSERT_FLOAT_EQ(readback[i], expected[i]) << "flat index " << i;
+  }
+
+  std::vector<uint32_t> dequeue_after(kQueues, 0);
+  uint32_t advanced_queues = 0;
+  for (uint32_t q = 0; q < kQueues; ++q) {
+    dequeue_after[q] = client.region_.ready_queue_header(q)->dequeue_pos.load(
+        std::memory_order_acquire);
+    if (dequeue_after[q] > dequeue_before[q]) {
+      ++advanced_queues;
+    }
+  }
+  EXPECT_EQ(advanced_queues, kQueues);
+
+  // Same batch through the flat path.
+  std::fill(readback.begin(), readback.end(), -1.0f);
+  ASSERT_EQ(
+      client.GetParameterFlat(read_key_array, readback.data(), kReadRows, kDim),
+      0);
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    ASSERT_FLOAT_EQ(readback[i], expected[i]) << "flat index " << i;
+  }
+
+  // Same batch with the hit mask.
+  std::fill(readback.begin(), readback.end(), -1.0f);
+  std::vector<uint8_t> found(static_cast<std::size_t>(kReadRows), 0xFF);
+  ASSERT_TRUE(client.GetParameterFlatWithFound(
+      read_key_array, readback.data(), found.data(), kReadRows, kDim));
+  for (int64_t row = 0; row < kReadRows; ++row) {
+    const uint8_t expected_found =
+        read_keys[static_cast<std::size_t>(row)] % 5 == 0 ? 0 : 1;
+    ASSERT_EQ(found[static_cast<std::size_t>(row)], expected_found)
+        << "row " << row;
+  }
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    ASSERT_FLOAT_EQ(readback[i], expected[i]) << "flat index " << i;
+  }
+}
+
+TEST_F(LocalShmPSClientTest, SmallFlatReadStaysOnOneReadyQueue) {
+  auto config = MakeLocalShmConfig(
+      MakeUniqueRegionName("recstore_local_shm_small_read"),
+      /*ready_queue_count=*/4,
+      /*ready_queue_burst_limit=*/8,
+      /*slot_count=*/8,
+      /*slot_buffer_bytes=*/1 << 20,
+      /*capacity=*/1024,
+      /*value_size_bytes=*/8 * sizeof(float),
+      /*dram_capacity_bytes=*/1024ull * 8 * sizeof(float));
+  LocalShmParameterServer server;
+  server.Init(config);
+  RunningServer running_server(server);
+
+  LocalShmPSClient client(config["local_shm"]);
+  ASSERT_EQ(client.InitEmbeddingTable("small", {128, 8}), 0);
+
+  std::vector<uint64_t> keys(512);
+  std::iota(keys.begin(), keys.end(), 0);
+  std::vector<float> values(keys.size() * 8);
+  for (std::size_t row = 0; row < keys.size(); ++row) {
+    for (int64_t col = 0; col < 8; ++col) {
+      values[row * 8 + col] = static_cast<float>(row + col);
+    }
+  }
+  base::RecTensor put_tensor(values.data(), {512, 8});
+  ASSERT_EQ(client.PutParameter(base::ConstArray<uint64_t>(keys), put_tensor),
+            0);
+
+  std::vector<uint32_t> before(4, 0);
+  for (uint32_t q = 0; q < 4; ++q) {
+    before[q] = client.region_.ready_queue_header(q)->dequeue_pos.load(
+        std::memory_order_acquire);
+  }
+  std::vector<float> readback(values.size(), -1.0f);
+  ASSERT_EQ(client.GetParameterFlat(
+                base::ConstArray<uint64_t>(keys), readback.data(), 512, 8),
+            0);
+  EXPECT_EQ(readback, values);
+
+  uint32_t advanced_queues = 0;
+  for (uint32_t q = 0; q < 4; ++q) {
+    const uint32_t after =
+        client.region_.ready_queue_header(q)->dequeue_pos.load(
+            std::memory_order_acquire);
+    if (after > before[q]) {
+      ++advanced_queues;
+    }
+  }
+  EXPECT_EQ(advanced_queues, 1u);
+}
+
+TEST_F(LocalShmPSClientTest, ConcurrentReadersSurviveTinySlotPool) {
+  constexpr int64_t kDim     = 128;
+  constexpr int64_t kRows    = 20000;
+  constexpr uint32_t kQueues = 4;
+  constexpr uint32_t kSlots  = 8;
+  constexpr int kThreads     = 8;
+  constexpr int kIterations  = 3;
+  auto config                = MakeLocalShmConfig(
+      MakeUniqueRegionName("recstore_local_shm_slot_pressure"),
+      kQueues,
+      /*ready_queue_burst_limit=*/8,
+      kSlots,
+      /*slot_buffer_bytes=*/2u << 20,
+      /*capacity=*/65536,
+      /*value_size_bytes=*/kDim * sizeof(float),
+      /*dram_capacity_bytes=*/65536ull * kDim * sizeof(float));
+  config["local_shm"]["client_timeout_ms"] = 5000;
+
+  LocalShmParameterServer server;
+  server.Init(config);
+  RunningServer running_server(server);
+
+  LocalShmPSClient client(config["local_shm"]);
+  ASSERT_EQ(client.InitEmbeddingTable("pressure", {65536, kDim}), 0);
+
+  std::vector<uint64_t> keys(static_cast<std::size_t>(kRows));
+  std::iota(keys.begin(), keys.end(), 0);
+  std::vector<float> values(static_cast<std::size_t>(kRows) * kDim);
+  for (int64_t row = 0; row < kRows; ++row) {
+    for (int64_t col = 0; col < kDim; ++col) {
+      values[static_cast<std::size_t>(row * kDim + col)] =
+          static_cast<float>(row) + static_cast<float>(col) * 0.5f;
+    }
+  }
+  base::RecTensor put_tensor(values.data(), {kRows, kDim});
+  ASSERT_EQ(client.PutParameter(base::ConstArray<uint64_t>(keys), put_tensor),
+            0);
+
+  std::atomic<int> failures{0};
+  std::vector<std::thread> readers;
+  readers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    readers.emplace_back([&client, &keys, &values, &failures]() {
+      std::vector<float> readback(values.size(), -1.0f);
+      std::vector<uint8_t> found(keys.size(), 0xFF);
+      for (int iteration = 0; iteration < kIterations; ++iteration) {
+        base::RecTensor read_t(readback.data(), {kRows, kDim});
+        if (client.GetParameter(base::ConstArray<uint64_t>(keys), read_t) !=
+            0) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+        if (readback != values) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+        std::fill(readback.begin(), readback.end(), -1.0f);
+        if (!client.GetParameterFlatWithFound(
+                base::ConstArray<uint64_t>(keys),
+                readback.data(),
+                found.data(),
+                kRows,
+                kDim)) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+        if (readback != values) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+        for (const uint8_t hit : found) {
+          if (hit != 1) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+            break;
+          }
+        }
+      }
+    });
+  }
+  for (auto& reader : readers) {
+    reader.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
+}
+
+TEST_F(LocalShmPSClientTest, ChunkedPutKeepsLastWriteWinsForDuplicateKeys) {
+  constexpr int64_t kRows = 1000;
+  constexpr int64_t kDim  = 4;
+  auto config             = MakeLocalShmConfig(
+      MakeUniqueRegionName("recstore_local_shm_put_lww"),
+      /*ready_queue_count=*/1,
+      /*ready_queue_burst_limit=*/8,
+      /*slot_count=*/8,
+      /*slot_buffer_bytes=*/2048,
+      /*capacity=*/4096,
+      /*value_size_bytes=*/kDim * sizeof(float),
+      /*dram_capacity_bytes=*/4096ull * kDim * sizeof(float));
+  config["local_shm"]["client_timeout_ms"] = 30000;
+
+  LocalShmParameterServer server;
+  server.Init(config);
+  RunningServer running_server(server);
+
+  LocalShmPSClient client(config["local_shm"]);
+  ASSERT_EQ(client.InitEmbeddingTable("lww", {4096, kDim}), 0);
+
+  std::vector<uint64_t> keys(static_cast<std::size_t>(kRows));
+  std::vector<float> values(static_cast<std::size_t>(kRows) * kDim);
+  for (int64_t row = 0; row < kRows; ++row) {
+    keys[static_cast<std::size_t>(row)] = static_cast<uint64_t>(row % 7);
+    for (int64_t col = 0; col < kDim; ++col) {
+      values[static_cast<std::size_t>(row * kDim + col)] =
+          static_cast<float>(row);
+    }
+  }
+  // per_key = 8 + 16 = 24 bytes, so 2048-byte slots force ~12 chunks and
+  // duplicate keys land in different chunks.
+  base::RecTensor put_tensor(values.data(), {kRows, kDim});
+  ASSERT_EQ(client.PutParameter(base::ConstArray<uint64_t>(keys), put_tensor),
+            0);
+
+  std::vector<int64_t> last_row(7, -1);
+  for (int64_t row = 0; row < kRows; ++row) {
+    last_row[static_cast<std::size_t>(row % 7)] = row;
+  }
+  std::vector<uint64_t> read_keys = {0, 1, 2, 3, 4, 5, 6};
+  std::vector<float> readback(read_keys.size() * kDim, -1.0f);
+  ASSERT_EQ(client.GetParameterFlat(base::ConstArray<uint64_t>(read_keys),
+                                    readback.data(),
+                                    static_cast<int64_t>(read_keys.size()),
+                                    kDim),
+            0);
+  for (std::size_t key = 0; key < read_keys.size(); ++key) {
+    for (int64_t col = 0; col < kDim; ++col) {
+      EXPECT_FLOAT_EQ(
+          readback[key * kDim + col], static_cast<float>(last_row[key]))
+          << "key " << key << " col " << col;
+    }
+  }
 }
 
 } // namespace

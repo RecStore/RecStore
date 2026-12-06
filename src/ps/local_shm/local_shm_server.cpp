@@ -23,6 +23,16 @@ uint64_t SteadyNowNs() {
           .count());
 }
 
+// Each ready queue owns one server worker, so a single queue serializes all
+// requests of a multi-core host. Four hardware threads per queue keeps small
+// hosts at one queue and caps the default at eight.
+uint32_t DefaultReadyQueueCount(uint32_t slot_count) {
+  const unsigned hardware_threads = std::thread::hardware_concurrency();
+  const uint32_t target =
+      std::min<uint32_t>(8U, std::max<uint32_t>(1U, hardware_threads / 4U));
+  return std::max<uint32_t>(1U, std::min<uint32_t>(target, slot_count));
+}
+
 void FinishWithStatus(
     LocalShmSlotHeader* header, LocalStatusCode code, uint64_t request_id) {
   if (header->request_id != request_id) {
@@ -383,11 +393,26 @@ void LocalShmParameterServer::Init(const json& config) {
   config_ = config;
   local_config_ =
       config.contains("local_shm") ? config["local_shm"] : json::object();
-  const uint32_t slot_count = local_config_.value("slot_count", 64);
+  const bool slot_count_configured = local_config_.contains("slot_count");
+  uint32_t slot_count              = local_config_.value("slot_count", 64);
   const uint32_t slot_buffer_bytes =
       local_config_.value("slot_buffer_bytes", 8 * 1024 * 1024);
-  const uint32_t ready_queue_count =
-      local_config_.value("ready_queue_count", 1);
+  uint32_t ready_queue_count = DefaultReadyQueueCount(slot_count);
+  if (local_config_.contains("ready_queue_count")) {
+    ready_queue_count = local_config_["ready_queue_count"].get<uint32_t>();
+  }
+  ready_queue_count = std::max<uint32_t>(1, ready_queue_count);
+  if (ready_queue_count > slot_count) {
+    // Explicit geometry is kept as-is; the client never waits on a free queue
+    // that cannot own a slot. Slots are dealt round-robin over the queues.
+    LOG(WARNING) << "LocalShmParameterServer: ready_queue_count="
+                 << ready_queue_count << " exceeds slot_count=" << slot_count
+                 << ", some free queues stay empty";
+  }
+  if (!slot_count_configured) {
+    // Keep every free queue populated when the default queue count grows.
+    slot_count = std::max<uint32_t>(slot_count, ready_queue_count * 4);
+  }
   const uint32_t ready_queue_burst_limit =
       std::max<uint32_t>(1, local_config_.value("ready_queue_burst_limit", 8));
   const std::string region_name =
