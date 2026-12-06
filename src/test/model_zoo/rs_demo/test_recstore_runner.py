@@ -785,6 +785,9 @@ class TestRecStoreRunner(unittest.TestCase):
 
         self.assertEqual(fake_client.enable_gpu_cache_calls, [(2048, 4)])
         self.assertTrue(fake_client.gpu_cache_enabled)
+        # The native cache is the read policy; the cold start must not trip the
+        # ops-layer low-hit latch and stop querying/filling.
+        self.assertFalse(fake_client.gpu_cache_lookup_bypass_enabled)
 
     def test_native_gpu_cache_write_through_requires_single_rank_sgd_local_shm(
         self,
