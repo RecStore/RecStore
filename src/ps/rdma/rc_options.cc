@@ -100,6 +100,19 @@ DEFINE_int32(
     "(`event=rebuild_fence_stats`). 0 disables the reports, which is the "
     "production default; test drivers enable them to assert the fence fired");
 DEFINE_int32(
+    rdma_rc_server_completion_failure_threshold,
+    1,
+    "Consecutive response-completion failures on one lane before the server "
+    "marks it unhealthy and answers later requests with kLaneUnhealthy. One "
+    "failed completion already strands its request, so the default marks the "
+    "lane immediately; raise it only to tolerate intermittent post failures");
+DEFINE_int32(
+    rdma_rc_server_fail_completion_count,
+    0,
+    "Test-only: fail this many response completions with a synthesized "
+    "exception so the lane-unhealthy path can be driven deterministically. "
+    "0 disables the injection");
+DEFINE_int32(
     rdma_rc_server_ready_delay_ms,
     0,
     "Test-only: delay the server's READY publication by this many "

@@ -67,6 +67,7 @@ class PetPSClusterRunner:
         rdma_rc_server_coroutines_per_thread=None,
         rdma_rc_server_get_workers=None,
         rdma_rc_server_get_worker_hold_us=None,
+        rdma_rc_server_fail_completion_count=None,
         rdma_rc_server_fence_stats_interval_ms=None,
         logical_clients_per_process=1,
         rdma_rc_inline_bytes=None,
@@ -228,6 +229,9 @@ class PetPSClusterRunner:
         )
         self.rdma_rc_server_get_workers = self.rdma_server_get_workers
         self.rdma_rc_server_get_worker_hold_us = rdma_rc_server_get_worker_hold_us
+        self.rdma_rc_server_fail_completion_count = (
+            rdma_rc_server_fail_completion_count
+        )
         self.rdma_rc_server_fence_stats_interval_ms = (
             rdma_rc_server_fence_stats_interval_ms
         )
@@ -383,6 +387,11 @@ class PetPSClusterRunner:
             cmd.append(
                 "--rdma_rc_server_get_worker_hold_us="
                 f"{self.rdma_rc_server_get_worker_hold_us}"
+            )
+        if self.rdma_rc_server_fail_completion_count is not None:
+            cmd.append(
+                "--rdma_rc_server_fail_completion_count="
+                f"{self.rdma_rc_server_fail_completion_count}"
             )
         if self.rdma_wait_timeout_ms is not None:
             cmd.append(f"--rdma_wait_timeout_ms={self.rdma_wait_timeout_ms}")
