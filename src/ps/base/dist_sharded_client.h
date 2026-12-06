@@ -36,12 +36,13 @@ using json = nlohmann::json;
 
 namespace recstore {
 
-// Per-request byte budget for shard RPCs. Both transports accept much more
+// Per-request byte budget for shard RPCs. The transports accept much more
 // (bRPC's -max_body_size defaults to 64 MiB, the gRPC channel and server are
-// configured unlimited), but keeping a single request below half of bRPC's
-// default guarantees headroom for the protobuf envelope and per-row offsets
-// even when embedding dims are large.
-inline constexpr int64_t kShardRpcPayloadBudgetBytes = 32 * 1024 * 1024;
+// unlimited), but bodies around 1 MiB measured at least as fast as the old
+// 256 KiB slices while cutting round trips 4x; larger fresh allocations cost
+// more in page faults and copies on a local network. The budget also keeps a
+// single request far below both transports' limits for large embedding dims.
+inline constexpr int64_t kShardRpcPayloadBudgetBytes = 1 * 1024 * 1024;
 
 // ClientT is the single-shard client type (GRPCParameterClient /
 // BRPCParameterClient). It must expose GetParameter/PutParameter/
