@@ -459,10 +459,13 @@ class RecStoreEmbeddingCollection(torch.nn.Module):
                 for idx, entry in enumerate(prepared)
                 if entry[5].numel() > 0 and entry[3] == self._master_config.name
             ]
-            if len(fused_indices) > 1:
-                combined_ids = torch.cat(
-                    [prepared[idx][5] for idx in fused_indices], dim=0
-                )
+            if len(fused_indices) >= 1:
+                if len(fused_indices) == 1:
+                    combined_ids = prepared[fused_indices[0]][5]
+                else:
+                    combined_ids = torch.cat(
+                        [prepared[idx][5] for idx in fused_indices], dim=0
+                    )
                 unique_ids, inverse = torch.unique(
                     combined_ids, return_inverse=True
                 )
@@ -470,15 +473,25 @@ class RecStoreEmbeddingCollection(torch.nn.Module):
                     name=self._master_config.name,
                     ids=unique_ids,
                 )
+                # Transfer the compact unique rows once to the shared feature
+                # device (e.g. GPU) before expanding, avoiding per-feature D2H
+                # of inverse slices and expanded H2D copies.
+                target_devices = {prepared[idx][1].device for idx in fused_indices}
+                if len(target_devices) == 1:
+                    target_device = next(iter(target_devices))
+                    if rows.device != target_device:
+                        rows = rows.to(target_device)
+                inverse_on_rows = (
+                    inverse
+                    if inverse.device == rows.device and inverse.dtype == torch.long
+                    else inverse.to(device=rows.device, dtype=torch.long)
+                )
                 cursor = 0
                 for idx in fused_indices:
                     count = prepared[idx][5].numel()
-                    inv_slice = inverse[cursor : cursor + count]
+                    inv_slice = inverse_on_rows[cursor : cursor + count]
                     cursor += count
-                    embeddings = rows.index_select(
-                        0,
-                        inv_slice.to(device=rows.device, dtype=torch.long),
-                    )
+                    embeddings = rows.index_select(0, inv_slice)
                     if embeddings.device != prepared[idx][1].device:
                         embeddings = embeddings.to(prepared[idx][1].device)
                     fused_embeddings[idx] = embeddings
