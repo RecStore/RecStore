@@ -1118,8 +1118,9 @@ class TestFusedPrefetch(unittest.TestCase):
         )
 
         # Same raw shape and same unique/fused sizes: only the identity check
-        # can tell the batches apart, and it raises by default.
-        with mock.patch.dict(os.environ, {"RECSTORE_VALIDATE_PREFETCH_SLOTS": "1"}):
+        # can tell the batches apart, and it raises by default (empty env value
+        # means the default-on path, not an explicit opt-out).
+        with mock.patch.dict(os.environ, {"RECSTORE_VALIDATE_PREFETCH_SLOTS": ""}):
             with self.assertRaisesRegex(RuntimeError, "does not match"):
                 ebc(batch_b)
 
