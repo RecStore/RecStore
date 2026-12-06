@@ -8,6 +8,11 @@ from .telemetry import emit as _telemetry_emit
 
 _KEY_TAG_SHIFT = 56
 _LOCAL_FAST_PATH_BACKENDS = {"local_shm", "hierkv"}
+_TRUTHY_ENV_VALUES = ("1", "true", "TRUE", "yes", "YES")
+
+
+def _env_flag_enabled(name: str) -> bool:
+    return os.getenv(name, "") in _TRUTHY_ENV_VALUES
 
 def report_metric(table: str, uid: str, metric: str, value: float) -> bool:
     return _telemetry_emit(table, uid, metric, value)
@@ -521,6 +526,18 @@ class RecStoreClient:
         if tag == 0 or ids.numel() == 0:
             return ids
         encode_start = time.perf_counter()
+        tag_bits = tag << _KEY_TAG_SHIFT
+        if ids.device.type == "cuda" and not _env_flag_enabled(
+            "RECSTORE_VALIDATE_KEY_TAGS"
+        ):
+            # Hot path: OR-ing the tag bits is idempotent for ids that already
+            # carry this tag and stays fully asynchronous (scalar broadcast, no
+            # device scalar tensor, no GPU->CPU readback).
+            encoded = ids.bitwise_or(tag_bits)
+            self._perf_add(
+                "sparse_encode_ids_ms", (time.perf_counter() - encode_start) * 1e3
+            )
+            return encoded
         existing = ids.bitwise_right_shift(_KEY_TAG_SHIFT)
         if bool((existing == tag).all().item()):
             self._perf_add(
@@ -531,9 +548,6 @@ class RecStoreClient:
             raise RuntimeError(
                 f"ids for '{name}' already carry tag {existing.unique().tolist()}, expected {tag}"
             )
-        tag_bits = torch.tensor(
-            tag << _KEY_TAG_SHIFT, dtype=ids.dtype, device=ids.device
-        )
         encoded = ids.bitwise_or(tag_bits)
         self._perf_add(
             "sparse_encode_ids_ms", (time.perf_counter() - encode_start) * 1e3

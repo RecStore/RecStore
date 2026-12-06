@@ -405,8 +405,37 @@ class RecStoreEmbeddingCollection(torch.nn.Module):
             device=values.device,
         )
 
+    def _as_jagged_output(
+        self,
+        values: torch.Tensor,
+        lengths: torch.Tensor,
+        trace_name: str,
+        lookup_ids: torch.Tensor,
+        embeddings: torch.Tensor,
+    ) -> JaggedTensor:
+        if torch.is_grad_enabled() and embeddings.numel() > 0:
+            embeddings.requires_grad_()
+
+            def grad_hook(
+                grad: torch.Tensor,
+                name: str = trace_name,
+                ids: torch.Tensor = lookup_ids,
+            ) -> None:
+                self._append_trace(name, ids, grad)
+
+            embeddings.register_hook(grad_hook)
+
+        return JaggedTensor(
+            values=embeddings,
+            lengths=lengths,
+            weights=values if self._need_indices else None,
+        )
+
     def forward(self, features: KeyedJaggedTensor) -> Dict[str, JaggedTensor]:
         feature_embeddings: Dict[str, JaggedTensor] = {}
+        prepared: List[
+            tuple[str, torch.Tensor, torch.Tensor, str, str, torch.Tensor]
+        ] = []
         for feature_name in self.feature_keys:
             jt = features[feature_name]
             values = jt.values()
@@ -415,7 +444,60 @@ class RecStoreEmbeddingCollection(torch.nn.Module):
                 feature_name,
                 values,
             )
-            if lookup_ids.numel() == 0:
+            prepared.append(
+                (feature_name, values, lengths, read_name, trace_name, lookup_ids)
+            )
+
+        # Fused mode: all non-empty features read the master table, so one
+        # deduplicated pull replaces F sequential per-feature pulls. Rows are
+        # expanded back per feature, which keeps identical forward values and
+        # backward traces (the hooks still see each feature's raw ID order).
+        fused_embeddings: Dict[int, torch.Tensor] = {}
+        if self._enable_fusion:
+            fused_indices = [
+                idx
+                for idx, entry in enumerate(prepared)
+                if entry[5].numel() > 0 and entry[3] == self._master_config.name
+            ]
+            if len(fused_indices) > 1:
+                combined_ids = torch.cat(
+                    [prepared[idx][5] for idx in fused_indices], dim=0
+                )
+                unique_ids, inverse = torch.unique(
+                    combined_ids, return_inverse=True
+                )
+                rows = self.kv_client.pull(
+                    name=self._master_config.name,
+                    ids=unique_ids,
+                )
+                cursor = 0
+                for idx in fused_indices:
+                    count = prepared[idx][5].numel()
+                    inv_slice = inverse[cursor : cursor + count]
+                    cursor += count
+                    embeddings = rows.index_select(
+                        0,
+                        inv_slice.to(device=rows.device, dtype=torch.long),
+                    )
+                    if embeddings.device != prepared[idx][1].device:
+                        embeddings = embeddings.to(prepared[idx][1].device)
+                    fused_embeddings[idx] = embeddings
+                if cursor != combined_ids.numel():
+                    raise RuntimeError(
+                        "fused embedding dedup produced an inconsistent inverse"
+                    )
+
+        for idx, (
+            feature_name,
+            values,
+            lengths,
+            read_name,
+            trace_name,
+            lookup_ids,
+        ) in enumerate(prepared):
+            if idx in fused_embeddings:
+                embeddings = fused_embeddings[idx]
+            elif lookup_ids.numel() == 0:
                 embeddings = self._empty_values_like_feature(feature_name, values)
             else:
                 embeddings = self.kv_client.pull(
@@ -425,22 +507,12 @@ class RecStoreEmbeddingCollection(torch.nn.Module):
                 if embeddings.device != values.device:
                     embeddings = embeddings.to(values.device)
 
-            if torch.is_grad_enabled() and embeddings.numel() > 0:
-                embeddings.requires_grad_()
-
-                def grad_hook(
-                    grad: torch.Tensor,
-                    name: str = trace_name,
-                    ids: torch.Tensor = lookup_ids,
-                ) -> None:
-                    self._append_trace(name, ids, grad)
-
-                embeddings.register_hook(grad_hook)
-
             output_name = self._feature_output_names[feature_name]
-            feature_embeddings[output_name] = JaggedTensor(
-                values=embeddings,
-                lengths=lengths,
-                weights=values if self._need_indices else None,
+            feature_embeddings[output_name] = self._as_jagged_output(
+                values,
+                lengths,
+                trace_name,
+                lookup_ids,
+                embeddings,
             )
         return feature_embeddings

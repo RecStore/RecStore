@@ -12,6 +12,8 @@ if str(_PYTHON_ROOT) not in sys.path:
 from pytorch.torchrec_kv.EmbeddingBag import RecStoreEmbeddingBagCollection
 from model_zoo.rs_demo.data.dlrm_source import build_sparse_features
 
+import torch.nn.functional as F
+
 
 class _FakeOps:
     def __init__(self):
@@ -813,6 +815,212 @@ class TestFusedPrefetch(unittest.TestCase):
         features = self._build_features()
         ebc.issue_fused_prefetch(features)
         ebc(features)
+
+    def test_direct_pull_dedupes_ids_and_preserves_trace(self):
+        class _RecordingKVClient(_FakeKVClient):
+            def __init__(self, ops):
+                super().__init__(ops)
+                self.pull_calls = []
+
+            def pull(self, name, ids):
+                self.pull_calls.append((name, ids.detach().clone()))
+                return super().pull(name, ids)
+
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+        ]
+        fake = _FakeOps()
+        client = _RecordingKVClient(fake)
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=client,
+        )
+        rows = torch.tensor(
+            [
+                [1.0, 1.1, 1.2, 1.3],
+                [2.0, 2.1, 2.2, 2.3],
+                [3.0, 3.1, 3.2, 3.3],
+            ],
+            dtype=torch.float32,
+        )
+        fake.emb_write(torch.tensor([1, 2, 3], dtype=torch.int64), rows)
+
+        values = torch.tensor([2, 1, 2, 1, 3], dtype=torch.int64)
+        lengths = torch.tensor([3, 2], dtype=torch.int32)
+        features = build_sparse_features(
+            keys=["f1"], values=values, lengths=lengths
+        )
+
+        out = ebc(features)
+
+        self.assertEqual(len(client.pull_calls), 1)
+        self.assertTrue(
+            torch.equal(
+                client.pull_calls[0][1],
+                torch.tensor([1, 2, 3], dtype=torch.int64),
+            )
+        )
+        raw_rows = fake.emb_read(values, 4)
+        expected = F.embedding_bag(
+            input=torch.arange(values.numel(), dtype=torch.long),
+            weight=raw_rows,
+            offsets=torch.tensor([0, 3], dtype=torch.long),
+            mode="sum",
+        )
+        self.assertTrue(torch.allclose(out.values(), expected))
+
+        out.values().backward(torch.ones_like(out.values()))
+
+        trace = ebc._trace[0]
+        self.assertTrue(torch.equal(trace["ids"], values))
+        self.assertTrue(torch.equal(trace["grads"], torch.ones((5, 4))))
+
+    def test_local_shm_fast_path_dedupes_lookup_and_keeps_trace_ids(self):
+        class _RecordingLocalLookupClient(_FakeKVClient):
+            def __init__(self, ops):
+                super().__init__(ops)
+                self.local_lookup_calls = []
+
+            def local_lookup_flat(self, name, ids):
+                self.local_lookup_calls.append((name, ids.detach().clone()))
+                embedding_dim = int(self._tensor_meta[name]["shape"][1])
+                return self.ops.emb_read(ids, embedding_dim).to(ids.device)
+
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+        ]
+        fake = _FakeOps()
+        client = _RecordingLocalLookupClient(fake)
+        client.is_shared_local_shm_table = lambda: True
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=client,
+        )
+        rows = torch.tensor(
+            [
+                [1.0, 1.1, 1.2, 1.3],
+                [2.0, 2.1, 2.2, 2.3],
+                [3.0, 3.1, 3.2, 3.3],
+            ],
+            dtype=torch.float32,
+        )
+        fake.emb_write(torch.tensor([1, 2, 3], dtype=torch.int64), rows)
+
+        values = torch.tensor([2, 1, 2, 3], dtype=torch.int64)
+        features = build_sparse_features(
+            keys=["f1"],
+            values=values,
+            lengths=torch.tensor([4], dtype=torch.int32),
+        )
+
+        out = ebc(features)
+
+        self.assertEqual(len(client.local_lookup_calls), 1)
+        self.assertTrue(
+            torch.equal(
+                client.local_lookup_calls[0][1],
+                torch.tensor([1, 2, 3], dtype=torch.int64),
+            )
+        )
+        expected = F.embedding_bag(
+            input=torch.arange(values.numel(), dtype=torch.long),
+            weight=fake.emb_read(values, 4),
+            offsets=torch.tensor([0], dtype=torch.long),
+            mode="sum",
+        )
+        self.assertTrue(torch.allclose(out.values(), expected))
+
+        out.values().backward(torch.ones_like(out.values()))
+        self.assertTrue(torch.equal(ebc._trace[0]["ids"], values))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_local_shm_fast_path_skips_cpu_id_copy(self):
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+        ]
+        fake = _FakeOps()
+        client = _FakeKVClient(fake)
+        client.is_shared_local_shm_table = lambda: True
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=client,
+        )
+        fake.emb_write(
+            torch.arange(16, dtype=torch.int64),
+            torch.zeros((16, 4), dtype=torch.float32),
+        )
+        device = torch.device("cuda", 0)
+        features = build_sparse_features(
+            keys=["f1"],
+            values=torch.tensor([1, 2, 1], dtype=torch.int64, device=device),
+            lengths=torch.tensor([3], dtype=torch.int32, device=device),
+        )
+
+        real_to = torch.Tensor.to
+        cpu_copies = []
+
+        def spy_to(self, *args, **kwargs):
+            target = kwargs.get("device", args[0] if args else None)
+            if str(target) == "cpu":
+                cpu_copies.append(tuple(self.shape))
+            return real_to(self, *args, **kwargs)
+
+        with mock.patch.object(torch.Tensor, "to", spy_to):
+            ebc(features)
+
+        self.assertEqual(cpu_copies, [])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_prefetch_slot_validation_is_opt_in_on_cuda(self):
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+        ]
+        fake = _FakeOps()
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=_FakeKVClient(fake),
+        )
+        prefetched_unique = torch.tensor([1, 3], dtype=torch.int64)
+        inverse = torch.tensor([0, 1, 0], dtype=torch.int64)
+        mismatched = torch.tensor([1, 3, 3], dtype=torch.int64, device="cuda")
+        device = torch.device("cuda", 0)
+
+        handle = fake.emb_prefetch(prefetched_unique)
+        ebc.set_fused_prefetch_handle(
+            handle,
+            fused_ids_cpu=prefetched_unique,
+            fused_inverse=inverse,
+            full_batch=True,
+        )
+        embeddings, used = ebc._consume_fused_prefetch_embeddings(
+            mismatched, None, compute_device=device
+        )
+        self.assertTrue(used)
+        self.assertEqual(tuple(embeddings.shape), (3, 4))
+        ebc._pop_current_fused_prefetch_slot()
+
+        handle = fake.emb_prefetch(prefetched_unique)
+        ebc.set_fused_prefetch_handle(
+            handle,
+            fused_ids_cpu=prefetched_unique,
+            fused_inverse=inverse,
+            full_batch=True,
+        )
+        with mock.patch.dict(
+            "os.environ", {"RECSTORE_VALIDATE_PREFETCH_SLOTS": "1"}
+        ):
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                ebc._consume_fused_prefetch_embeddings(
+                    mismatched, None, compute_device=device
+                )
 
 
 
