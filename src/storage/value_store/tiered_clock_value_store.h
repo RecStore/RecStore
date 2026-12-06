@@ -70,6 +70,7 @@ public:
   }
 
   uint64_t Alloc(size_t size) override {
+    std::lock_guard<std::mutex> alloc_lock(alloc_mutex_);
     if (fixed_)
       throw std::invalid_argument("CLOCK static placement requires a key");
     const size_t shard_id =
@@ -95,6 +96,7 @@ public:
   }
 
   uint64_t AllocAndWrite(uint64_t key, const void* data, size_t size) override {
+    std::lock_guard<std::mutex> alloc_lock(alloc_mutex_);
     ValidateSize(key, size);
     const size_t shard_id = key % shards_.size();
     Shard& shard          = shards_[shard_id];
@@ -132,10 +134,158 @@ public:
                      const std::vector<WriteSpec>& specs) override {
     if (keys.size() != specs.size())
       throw std::invalid_argument("CLOCK batch size mismatch");
-    std::vector<uint64_t> handles;
-    handles.reserve(keys.size());
+    std::vector<uint64_t> handles(keys.size(), kValueHandleNone);
+    if (keys.empty())
+      return handles;
     for (size_t i = 0; i < keys.size(); ++i)
-      handles.push_back(AllocAndWrite(keys[i], specs[i].data, specs[i].size));
+      ValidateSize(keys[i], specs[i].size);
+
+    struct Item {
+      uint64_t key          = 0;
+      const WriteSpec* spec = nullptr;
+      uint64_t handle       = kValueHandleNone;
+      bool resolved         = false;
+    };
+    std::vector<Item> items;
+    std::vector<std::vector<size_t>> positions;
+    std::unordered_map<uint64_t, size_t> item_of_key;
+    items.reserve(keys.size());
+    positions.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      auto [found, inserted] = item_of_key.emplace(keys[i], items.size());
+      if (inserted) {
+        items.push_back({keys[i], &specs[i], kValueHandleNone, false});
+        positions.emplace_back();
+      } else {
+        // Last write wins for a repeated key, but every position gets the same
+        // handle, exactly like the sequential AllocAndWrite loop.
+        items[found->second].spec = &specs[i];
+      }
+      positions[found->second].push_back(i);
+    }
+
+    // Serialize key creation with the single-value allocators. Batch payload
+    // writes still run under per-entry locks, which those paths also honor, so
+    // this only closes the create/publish window rather than the I/O window.
+    std::unique_lock<std::mutex> alloc_lock(alloc_mutex_);
+    std::vector<Entry*> created_entries;
+    for (;;) {
+      std::vector<size_t> pending;
+      for (size_t i = 0; i < items.size(); ++i)
+        if (!items[i].resolved)
+          pending.push_back(i);
+      if (pending.empty())
+        break;
+
+      std::vector<Entry*> entries(items.size(), nullptr);
+      std::vector<char> existed(items.size(), 0);
+      std::vector<size_t> shard_ids;
+      shard_ids.reserve(pending.size());
+      for (size_t i : pending)
+        shard_ids.push_back(items[i].key % shards_.size());
+      std::sort(shard_ids.begin(), shard_ids.end());
+      shard_ids.erase(
+          std::unique(shard_ids.begin(), shard_ids.end()), shard_ids.end());
+      std::vector<std::unique_lock<std::mutex>> shard_locks;
+      shard_locks.reserve(shard_ids.size());
+      for (size_t shard : shard_ids)
+        shard_locks.emplace_back(shards_[shard].mutex);
+
+      std::vector<std::unique_lock<ValueMutex>> created_locks;
+      for (size_t i : pending) {
+        const size_t shard_id = items[i].key % shards_.size();
+        Shard& shard          = shards_[shard_id];
+        const auto found      = shard.keys.find(items[i].key);
+        if (found != shard.keys.end()) {
+          entries[i]      = Locate(found->second);
+          items[i].handle = found->second;
+          existed[i]      = 1;
+          continue;
+        }
+        // Create reserves a slot, allocates its backing store, links it into
+        // CLOCK, and publishes the key. It returns the new entry exclusively
+        // locked; the lock is dropped before the canonical re-lock below.
+        std::unique_lock<ValueMutex> entry_lock;
+        Entry* entry = Create(
+            shard_id, items[i].key, true, items[i].spec->size, entry_lock);
+        if (!entry) {
+          items[i].handle   = kValueHandleNone;
+          items[i].resolved = true;
+          continue;
+        }
+        entries[i]      = entry;
+        items[i].handle = entry->handle;
+        created_entries.push_back(entry);
+        created_locks.push_back(std::move(entry_lock));
+      }
+      shard_locks.clear();
+      created_locks.clear();
+
+      // Re-lock every candidate entry in pointer order. Every multi-entry path
+      // sorts by Entry* before blocking, so this cannot form a cycle with
+      // BatchWrite, BatchRead, or the exchange worker.
+      std::vector<Entry*> unique_entries;
+      unique_entries.reserve(pending.size());
+      for (size_t i : pending)
+        if (entries[i])
+          unique_entries.push_back(entries[i]);
+      std::sort(
+          unique_entries.begin(), unique_entries.end(), std::less<Entry*>{});
+      unique_entries.erase(
+          std::unique(unique_entries.begin(), unique_entries.end()),
+          unique_entries.end());
+      std::vector<std::unique_lock<ValueMutex>> locks;
+      locks.reserve(unique_entries.size());
+      for (Entry* entry : unique_entries)
+        locks.emplace_back(entry->mutex);
+
+      bool stale = false;
+      for (size_t i : pending) {
+        if (!existed[i])
+          continue;
+        Entry* entry = entries[i];
+        if (!entry || !Matches(*entry, items[i].handle)) {
+          stale = true;
+          break;
+        }
+      }
+      if (stale) {
+        // A concurrent Free retired an existing value between lookup and lock.
+        // Drop every lock and resolve the key again.
+        continue;
+      }
+
+      std::vector<Entry*> write_entries;
+      std::vector<const WriteSpec*> write_specs;
+      write_entries.reserve(pending.size());
+      write_specs.reserve(pending.size());
+      for (size_t i : pending) {
+        Entry* entry = entries[i];
+        if (!entry || items[i].handle == kValueHandleNone)
+          continue;
+        write_entries.push_back(entry);
+        write_specs.push_back(items[i].spec);
+        items[i].resolved = true;
+      }
+      // Every key is resolved and its entry is exclusively locked, so creation
+      // no longer needs the global allocator serialization during payload I/O.
+      alloc_lock.unlock();
+      try {
+        WriteLockedBatch(write_entries, write_specs);
+      } catch (...) {
+        // Roll back entries this batch created but did not finish publishing,
+        // the same way AllocAndWrite frees a fresh entry when its write fails.
+        for (Entry* entry : created_entries) {
+          if (entry->alive && Matches(*entry, entry->handle))
+            FreeLocked(*entry);
+        }
+        throw;
+      }
+    }
+
+    for (size_t i = 0; i < items.size(); ++i)
+      for (size_t position : positions[i])
+        handles[position] = items[i].handle;
     return handles;
   }
 
@@ -148,6 +298,69 @@ public:
       return;
     ValidateSize(entry->key, size);
     WriteLocked(*entry, data, size);
+  }
+
+  void BatchWrite(const std::vector<uint64_t>& handles,
+                  const std::vector<WriteSpec>& specs) override {
+    if (handles.size() != specs.size())
+      throw std::invalid_argument("CLOCK batch size mismatch");
+    if (handles.empty())
+      return;
+    // Keep only the last occurrence of each handle so a repeated handle is
+    // never locked twice. kValueHandleNone has no entry and is skipped.
+    std::unordered_map<uint64_t, size_t> last;
+    last.reserve(handles.size());
+    for (size_t i = 0; i < handles.size(); ++i)
+      if (handles[i] != kValueHandleNone)
+        last[handles[i]] = i;
+    std::vector<size_t> order;
+    order.reserve(last.size());
+    for (const auto& item : last)
+      order.push_back(item.second);
+    std::sort(order.begin(), order.end());
+
+    std::vector<Entry*> entries;
+    std::vector<const WriteSpec*> write_specs;
+    entries.reserve(order.size());
+    write_specs.reserve(order.size());
+    struct Candidate {
+      Entry* entry;
+      uint64_t handle;
+      const WriteSpec* spec;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(order.size());
+    for (size_t index : order) {
+      Entry* entry = Locate(handles[index]);
+      if (!entry)
+        continue;
+      candidates.push_back({entry, handles[index], &specs[index]});
+    }
+    std::sort(candidates.begin(),
+              candidates.end(),
+              [](const Candidate& a, const Candidate& b) {
+                return std::less<Entry*>{}(a.entry, b.entry);
+              });
+    std::vector<std::unique_lock<ValueMutex>> locks;
+    locks.reserve(candidates.size());
+    for (size_t begin = 0; begin < candidates.size();) {
+      size_t end = begin + 1;
+      while (end < candidates.size() &&
+             candidates[end].entry == candidates[begin].entry)
+        ++end;
+      locks.emplace_back(candidates[begin].entry->mutex);
+      for (size_t i = begin; i < end; ++i) {
+        Entry* entry = candidates[i].entry;
+        if (!Matches(*entry, candidates[i].handle))
+          continue;
+        ValidateSize(entry->key, candidates[i].spec->size);
+        entries.push_back(entry);
+        write_specs.push_back(candidates[i].spec);
+        break;
+      }
+      begin = end;
+    }
+    WriteLockedBatch(entries, write_specs);
   }
 
   size_t Read(uint64_t handle, void* out, size_t capacity) override {
@@ -644,6 +857,96 @@ private:
       while (reader->active.load() == entry.fast)
         std::this_thread::yield();
     }
+  }
+  // Revoke every resident snapshot first, then drain reader hazards once. This
+  // turns N per-value epoch waits into a single wait for a batch write.
+  void SuspendReads(const std::vector<Entry*>& entries) {
+    std::vector<Fast*> revoked;
+    revoked.reserve(entries.size());
+    for (Entry* entry : entries) {
+      if (entry->fast->readable.exchange(0) != 0)
+        revoked.push_back(entry->fast);
+    }
+    if (revoked.empty())
+      return;
+    std::unordered_set<Fast*> pending(revoked.begin(), revoked.end());
+    std::lock_guard<std::mutex> lock(readers_mutex_);
+    for (const auto& reader : readers_) {
+      const auto epoch = reader->batch_epoch.load();
+      if (epoch & 1)
+        while (reader->batch_epoch.load(std::memory_order_acquire) == epoch)
+          std::this_thread::yield();
+      while (pending.count(reader->active.load()) != 0)
+        std::this_thread::yield();
+    }
+  }
+  struct BatchPublication {
+    BatchPublication(TieredClockValueStore& owner,
+                     const std::vector<Entry*>& values)
+        : store(owner), entries(values) {
+      store.SuspendReads(entries);
+    }
+    ~BatchPublication() {
+      for (Entry* entry : entries) {
+        if (entry->alive && entry->initialized && !entry->ssd) {
+          entry->fast->direct = entry->direct;
+          entry->fast->size   = entry->size;
+          entry->fast->readable.store(entry->handle);
+        }
+      }
+    }
+    TieredClockValueStore& store;
+    const std::vector<Entry*>& entries;
+  };
+  static void MarkWritten(Entry& entry, size_t size) {
+    entry.fast->referenced = entry.initialized;
+    entry.dirty            = !entry.ssd;
+    entry.size             = size;
+    entry.initialized      = true;
+    entry.misses.store(0, std::memory_order_relaxed);
+    ++entry.version;
+  }
+  // All entries are exclusively locked and in canonical address order. SSD
+  // rows share one backend BatchWrite; DRAM rows share one epoch drain.
+  void WriteLockedBatch(const std::vector<Entry*>& entries,
+                        const std::vector<const WriteSpec*>& specs) {
+    std::vector<size_t> dram_rows, ssd_rows, grown;
+    std::vector<uint64_t> ssd_handles;
+    std::vector<WriteSpec> ssd_specs;
+    std::vector<Entry*> published;
+    dram_rows.reserve(entries.size());
+    ssd_rows.reserve(entries.size());
+    grown.reserve(entries.size());
+    ssd_handles.reserve(entries.size());
+    ssd_specs.reserve(entries.size());
+    published.reserve(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+      Entry& entry      = *entries[i];
+      const size_t size = specs[i]->size;
+      if (size > entry.capacity) {
+        grown.push_back(i);
+      } else if (entry.ssd) {
+        ssd_rows.push_back(i);
+        ssd_handles.push_back(entry.raw);
+        ssd_specs.push_back(*specs[i]);
+        published.push_back(&entry);
+      } else {
+        dram_rows.push_back(i);
+        published.push_back(&entry);
+      }
+    }
+    BatchPublication publication(*this, published);
+    if (!ssd_handles.empty())
+      ssd_->BatchWrite(ssd_handles, ssd_specs);
+    for (size_t i : ssd_rows)
+      MarkWritten(*entries[i], specs[i]->size);
+    for (size_t i : dram_rows) {
+      Entry& entry = *entries[i];
+      dram_->Write(entry.raw, specs[i]->data, specs[i]->size);
+      MarkWritten(entry, specs[i]->size);
+    }
+    for (size_t i : grown)
+      WriteLocked(*entries[i], specs[i]->data, specs[i]->size);
   }
   struct ReadPublication {
     Entry& entry;
@@ -1359,6 +1662,9 @@ private:
   std::thread exchange_worker_;
   std::unique_ptr<std::atomic<Chunk*>[]> chunks_;
   std::mutex directory_mutex_;
+  // Serializes key creation across Alloc/AllocAndWrite/BatchAllocAndWrite so a
+  // batch can safely publish its key set before payload I/O.
+  std::mutex alloc_mutex_;
   std::atomic<uint64_t> next_slot_{0}, allocation_shard_{0}, dram_bytes_{0};
   inline static std::atomic<uint64_t> next_instance_{1};
   const uint64_t instance_ = next_instance_.fetch_add(1);
