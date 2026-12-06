@@ -165,7 +165,13 @@ int LocalShmPSClient::GetParameter(const base::ConstArray<uint64_t>& keys,
   }
   const int64_t D = values.shape(1);
   return PipelinedGetParameterFlat(
-      keys, n, D, values.data_as<float>(), nullptr, false);
+      keys,
+      n,
+      D,
+      values.data_as<float>(),
+      nullptr,
+      false,
+      CurrentReadyQueueId());
 }
 
 bool LocalShmPSClient::GetSlotPayloadRegion(const void** base,
@@ -199,7 +205,13 @@ int LocalShmPSClient::GetParameterFlat(
     return -1;
   }
   return PipelinedGetParameterFlat(
-      keys, num_rows, embedding_dim, values, nullptr, false);
+      keys,
+      num_rows,
+      embedding_dim,
+      values,
+      nullptr,
+      false,
+      CurrentReadyQueueId());
 }
 
 bool LocalShmPSClient::GetParameterFlatWithFound(
@@ -220,7 +232,13 @@ bool LocalShmPSClient::GetParameterFlatWithFound(
     return true;
   }
   return PipelinedGetParameterFlat(
-             keys, num_rows, embedding_dim, values, found, true) == 0;
+             keys,
+             num_rows,
+             embedding_dim,
+             values,
+             found,
+             true,
+             CurrentReadyQueueId()) == 0;
 }
 
 int64_t LocalShmPSClient::GetReadSliceRows(
@@ -260,7 +278,8 @@ int LocalShmPSClient::PipelinedGetParameterFlat(
     int64_t embedding_dim,
     float* values,
     uint8_t* found,
-    bool want_found) {
+    bool want_found,
+    uint32_t base_queue) {
   if (num_rows == 0) {
     return 0;
   }
@@ -291,7 +310,8 @@ int LocalShmPSClient::PipelinedGetParameterFlat(
       return -1;
     }
     LocalShmFlatGetHandle handle;
-    if (SubmitGetParameterFlat(keys, num_rows, 0, &handle) != 0) {
+    if (SubmitGetParameterFlatOnQueue(
+            keys, num_rows, 0, &handle, false, base_queue) != 0) {
       return -1;
     }
     const int wait_rc = WaitGetParameterFlat(&handle);
@@ -330,9 +350,8 @@ int LocalShmPSClient::PipelinedGetParameterFlat(
     int64_t rows  = 0;
   };
   std::deque<InflightGet> inflight;
-  const uint32_t base_queue = CurrentReadyQueueId();
-  int64_t next_start        = 0;
-  bool failed               = false;
+  int64_t next_start = 0;
+  bool failed        = false;
 
   while (next_start < num_rows || !inflight.empty()) {
     while (!failed && next_start < num_rows && inflight.size() < window) {
@@ -1098,12 +1117,23 @@ LocalShmPSClient::PrefetchParameter(const base::ConstArray<uint64_t>& keys) {
     owned.assign(keys.Data(), keys.Data() + keys.Size());
   const auto id = NextRequestId();
   // Reuse the chunked GET path so a large prefetch cannot retain all SHM slots
-  // and prevent the next sparse gradient submission from making progress.
-  auto result =
-      std::async(std::launch::async, [this, owned = std::move(owned), dim]() {
+  // and prevent the next sparse gradient submission from making progress. Pin
+  // the helper to the client's own queue: the extra thread would otherwise
+  // take the next shard index and, in a multi-rank job, land on a neighbour
+  // rank's primary queue.
+  const uint32_t base_queue = ready_queue_id_;
+  auto result               = std::async(
+      std::launch::async, [this, owned = std::move(owned), dim, base_queue]() {
         base::RecTensor values(
             {static_cast<int64_t>(owned.size()), dim}, base::DataType::FLOAT32);
-        if (GetParameter(base::ConstArray<uint64_t>(owned), values) != 0) {
+        if (PipelinedGetParameterFlat(
+                base::ConstArray<uint64_t>(owned),
+                static_cast<int64_t>(owned.size()),
+                dim,
+                values.data_as<float>(),
+                nullptr,
+                false,
+                base_queue) != 0) {
           throw std::runtime_error("SHM prefetch GET failed");
         }
         return values;
@@ -1377,9 +1407,17 @@ uint32_t LocalShmPSClient::CurrentReadyQueueId() const {
     // queue mapping stays deterministic; extra threads spread over the rest.
     return ready_queue_id_;
   }
-  static std::atomic<uint32_t> next_thread_queue{1};
-  thread_local const uint32_t thread_queue =
-      next_thread_queue.fetch_add(1, std::memory_order_relaxed);
+  // Extra threads spread from this client's own queue with a per-client
+  // counter, so several clients in one process (and other ranks' clients) do
+  // not share a shard sequence. The thread_local cache keeps a thread on the
+  // same queue across calls; it is keyed by client so a thread that serves
+  // two clients gets a distinct index for each.
+  thread_local const LocalShmPSClient* cached_client = nullptr;
+  thread_local uint32_t thread_queue                 = 1;
+  if (cached_client != this) {
+    cached_client = this;
+    thread_queue  = next_thread_queue_.fetch_add(1, std::memory_order_relaxed);
+  }
   return (ready_queue_id_ + thread_queue) % queue_count;
 }
 

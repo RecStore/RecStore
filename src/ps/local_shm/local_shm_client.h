@@ -155,14 +155,17 @@ private:
       uint32_t ready_queue_id,
       int preacquired_slot);
   // Chunked get: one slot and one request per chunk, optionally pipelined
-  // across `ready_queue_count()` server workers.
+  // across `ready_queue_count()` server workers. `base_queue` is the first
+  // ready queue of the stripes; callers pin it when a background helper must
+  // not drift onto another process's queue.
   int PipelinedGetParameterFlat(
       const base::ConstArray<uint64_t>& keys,
       int64_t num_rows,
       int64_t embedding_dim,
       float* values,
       uint8_t* found,
-      bool want_found);
+      bool want_found,
+      uint32_t base_queue);
   int64_t GetReadSliceRows(int64_t num_rows,
                            int64_t embedding_dim,
                            bool want_found,
@@ -207,7 +210,11 @@ private:
   // Thread that constructed this client. It always keeps ready_queue_id_ so
   // rank-to-queue mapping stays deterministic; only extra threads shard.
   std::thread::id owner_thread_id_ = std::this_thread::get_id();
-  uint32_t timeout_ms_             = 30000;
+  // Per-client counter for extra-thread shard indices. A function-local static
+  // would be shared by every client in the process and shift unrelated
+  // clients (including other ranks) onto each other's queues.
+  mutable std::atomic<uint32_t> next_thread_queue_{1};
+  uint32_t timeout_ms_ = 30000;
   std::unordered_map<std::string, int64_t> table_embedding_dims_;
   std::mutex prefetch_mu_;
   std::unordered_map<uint64_t, std::future<base::RecTensor>> prefetch_map_;
