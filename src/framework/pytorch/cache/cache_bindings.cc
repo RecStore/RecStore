@@ -96,6 +96,20 @@ int64_t get_gpu_cache_generation_torch() {
 #endif
 }
 
+std::tuple<int64_t, int64_t> get_gpu_cache_counters_torch() {
+#ifdef RECSTORE_ENABLE_GPU_CACHE
+  return torch_cache::GetGpuCacheCounters();
+#else
+  return {0, 0};
+#endif
+}
+
+void reset_gpu_cache_counters_torch() {
+#ifdef RECSTORE_ENABLE_GPU_CACHE
+  torch_cache::ResetGpuCacheCounters();
+#endif
+}
+
 void invalidate_gpu_cache_torch(const torch::Tensor& keys) {
 #ifdef RECSTORE_ENABLE_GPU_CACHE
   TORCH_CHECK(keys.dim() == 1, "keys must be 1-dimensional");
@@ -278,6 +292,8 @@ void RegisterGpuCacheOps(torch::Library& m) {
   m.def("prefill_gpu_cache_no_evict", prefill_gpu_cache_no_evict_torch);
   m.def("contains_gpu_cache", contains_gpu_cache_torch);
   m.def("get_gpu_cache_generation", get_gpu_cache_generation_torch);
+  m.def("get_gpu_cache_counters", get_gpu_cache_counters_torch);
+  m.def("reset_gpu_cache_counters", reset_gpu_cache_counters_torch);
   m.def("invalidate_gpu_cache", invalidate_gpu_cache_torch);
   m.def("invalidate_gpu_cache_with_mask", invalidate_gpu_cache_with_mask_torch);
   m.def("gpu_cache_lookup_flat_assuming_hits",

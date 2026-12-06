@@ -30,6 +30,15 @@ bool IsGpuCacheEnabled();
 uint64_t GetGpuCacheGeneration();
 bool CanUseGpuCache(int device, int64_t dim);
 
+// Lookup accounting since the last enable or reset. Only QueryGpuCache
+// contributes, so the counters describe the miss/backfill read path.
+struct GpuCacheCounters {
+  uint64_t query_rows   = 0;
+  uint64_t missing_rows = 0;
+};
+GpuCacheCounters GetGpuCacheCounters();
+void ResetGpuCacheCounters();
+
 // Query waits for the miss count; hit-only reads and mutations enqueue work.
 size_t QueryGpuCache(const int64_t* keys,
                      size_t count,

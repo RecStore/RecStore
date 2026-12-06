@@ -11,6 +11,10 @@ void ResetGpuCache();
 bool IsGpuCacheEnabled();
 uint64_t GetGpuCacheGeneration();
 
+// (query_rows, missing_rows) since the last enable or reset.
+std::tuple<int64_t, int64_t> GetGpuCacheCounters();
+void ResetGpuCacheCounters();
+
 bool CanUseGpuCache(const torch::Tensor& keys, int64_t embedding_dim);
 
 struct GpuCacheLookupResult {

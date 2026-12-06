@@ -708,6 +708,80 @@ class TestRecStoreRunner(unittest.TestCase):
         self.assertEqual(cfg.gpu_cache_capacity, 1024)
         self.assertTrue(cfg.disable_gpu_cache_lookup_bypass)
 
+    def test_parse_config_accepts_native_gpu_cache_options(self) -> None:
+        cfg = config.parse_config(
+            [
+                "--backend",
+                "recstore",
+                "--enable-native-gpu-cache",
+                "--native-gpu-cache-capacity",
+                "4096",
+            ]
+        )
+
+        self.assertTrue(cfg.enable_native_gpu_cache)
+        self.assertEqual(cfg.native_gpu_cache_capacity, 4096)
+        # The native cache must not hijack the BagPipe plugin alias.
+        self.assertEqual(cfg.optimization.plugin, "none")
+
+    def test_native_gpu_cache_is_off_by_default(self) -> None:
+        cfg = config.parse_config(["--backend", "recstore"])
+
+        self.assertFalse(cfg.enable_native_gpu_cache)
+        self.assertEqual(cfg.native_gpu_cache_capacity, 0)
+        self.assertEqual(config.resolve_native_gpu_cache_capacity(cfg, 1), 0)
+
+    def test_native_gpu_cache_rejects_multi_rank(self) -> None:
+        cfg = RunConfig(backend="recstore", enable_native_gpu_cache=True)
+
+        for world_size in (2, 8):
+            with self.subTest(world_size=world_size):
+                with self.assertRaisesRegex(ValueError, "single-rank only"):
+                    config.resolve_native_gpu_cache_capacity(cfg, world_size)
+
+    def test_native_gpu_cache_is_mutually_exclusive_with_bagpipe(self) -> None:
+        for overrides in (
+            {"enable_gpu_cache": True},
+            {"read_mode": "bagpipe"},
+            {"optimization": config.OptimizationConfig(plugin="bagpipe", lookahead=4)},
+        ):
+            with self.subTest(**{k: str(v) for k, v in overrides.items()}):
+                cfg = RunConfig(
+                    backend="recstore", enable_native_gpu_cache=True, **overrides
+                )
+                with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+                    config.resolve_native_gpu_cache_capacity(cfg, 1)
+
+    def test_validate_recstore_config_rejects_native_cache_on_multi_rank(self) -> None:
+        cfg = RunConfig(
+            backend="recstore",
+            enable_native_gpu_cache=True,
+            nnodes=1,
+            nproc_per_node=2,
+        )
+
+        with self.assertRaisesRegex(ValueError, "single-rank only"):
+            config.validate_recstore_config(cfg)
+
+    def test_local_worker_enables_native_gpu_cache_on_one_rank(self) -> None:
+        cfg = RunConfig(
+            backend="recstore",
+            steps=1,
+            warmup_steps=0,
+            batch_size=1,
+            embedding_dim=4,
+            num_embeddings=16,
+            enable_native_gpu_cache=True,
+            native_gpu_cache_capacity=2048,
+            recstore_main_csv="/tmp/recstore-native-gpu-cache.csv",
+        )
+
+        fake_ebc = self._run_local_worker_with_fake_embedding_module(cfg)
+        fake_client = fake_ebc.kv_client
+
+        self.assertEqual(fake_client.enable_gpu_cache_calls, [(2048, 4)])
+        self.assertTrue(fake_client.gpu_cache_enabled)
+
     def test_parse_config_accepts_read_mode_bagpipe_choice(self) -> None:
         cfg = config.parse_config(["--backend", "recstore", "--read-mode", "bagpipe"])
         self.assertEqual(cfg.read_mode, "bagpipe")

@@ -148,6 +148,8 @@ class RunConfig:
     single_node_owner_policy: str = "hash_mod_world_size"
     enable_gpu_cache: bool = False
     gpu_cache_capacity: int = 0
+    enable_native_gpu_cache: bool = False
+    native_gpu_cache_capacity: int = 0
     disable_gpu_cache_lookup_bypass: bool = False
     optimization: OptimizationConfig = field(default_factory=OptimizationConfig)
     master_addr: str = "127.0.0.1"
@@ -251,6 +253,24 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Number of embedding rows to keep in the RecStore GPU cache.",
+    )
+    parser.add_argument(
+        "--enable-native-gpu-cache",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable the process-local RecStore GPU cache without BagPipe. "
+            "Single rank only, and mutually exclusive with --enable-gpu-cache."
+        ),
+    )
+    parser.add_argument(
+        "--native-gpu-cache-capacity",
+        type=int,
+        default=0,
+        help=(
+            "Resident embedding rows for --enable-native-gpu-cache. "
+            "0 falls back to --gpu-cache-capacity, then 160000."
+        ),
     )
     parser.add_argument(
         "--disable-gpu-cache-lookup-bypass",
@@ -770,6 +790,47 @@ def validate_torchrec_config(cfg: RunConfig) -> None:
             raise RuntimeError("fair_remote requires world_size greater than 1.")
 
 
+NATIVE_GPU_CACHE_DEFAULT_CAPACITY = 160_000
+
+
+def resolve_native_gpu_cache_capacity(cfg: RunConfig, world_size: int) -> int:
+    """Resolve the native GPU cache capacity and reject unsupported layouts.
+
+    The native cache is process-local: one rank owns every resident row and
+    invalidates it on write. A second rank would need a cross-rank invalidation
+    protocol, and BagPipe already installs its own cache policy, so both are
+    rejected instead of silently corrupting residency. Returns 0 when the
+    native cache stays off.
+    """
+    if not cfg.enable_native_gpu_cache:
+        return 0
+    bagpipe = (
+        cfg.enable_gpu_cache
+        or cfg.read_mode.strip().lower() == "bagpipe"
+        or cfg.optimization.plugin == "bagpipe"
+    )
+    if bagpipe:
+        raise ValueError(
+            "--enable-native-gpu-cache is mutually exclusive with the BagPipe "
+            "GPU cache (--enable-gpu-cache, --read-mode bagpipe, or "
+            "--optimization-plugin bagpipe)"
+        )
+    if int(world_size) != 1:
+        raise ValueError(
+            "--enable-native-gpu-cache is single-rank only: the native GPU "
+            "cache has no cross-rank invalidation protocol, but "
+            f"world_size={int(world_size)}"
+        )
+    capacity = int(
+        cfg.native_gpu_cache_capacity
+        or cfg.gpu_cache_capacity
+        or NATIVE_GPU_CACHE_DEFAULT_CAPACITY
+    )
+    if capacity <= 0:
+        raise ValueError("--native-gpu-cache-capacity must be positive")
+    return capacity
+
+
 def validate_recstore_config(cfg: RunConfig) -> None:
     if cfg.ps_pipeline_dependency_split and (
             cfg.backend != "recstore" or cfg.read_mode.strip().lower() != "ps_pipeline"
@@ -847,6 +908,7 @@ def validate_recstore_config(cfg: RunConfig) -> None:
             "bagpipe_planned has been merged into bagpipe; use "
             "--read-mode bagpipe --optimization-prescan"
         )
+    resolve_native_gpu_cache_capacity(cfg, cfg.nnodes * cfg.nproc_per_node)
     if opt.plugin != "none" and opt.lookahead <= 0:
         raise RuntimeError(
             f"--optimization-plugin {opt.plugin!r} requires --optimization-lookahead > 0"
