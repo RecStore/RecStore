@@ -321,7 +321,7 @@ gRPC / bRPC 的 `ParameterServiceImpl` / `BRPCParameterServiceImpl` 不直接碰
 
 单个 RPC 的 key 数取 `max_keys_per_request` 与字节预算的较小值，避免大 embedding 维触达 bRPC 默认 64 MiB 的请求体上限。
 
-`max_keys_per_request` 的新默认值 `16384` 只在配置省略该字段时生效：仓库自带 `recstore_config.json` 显式写了 `500`，`model_zoo/criteo_kaggle/recstore_config.json` 写了 `65536`。`SparseGradientCommit` 的跨分片并行、shard 内 chunk 顺序与 1 MiB 自动切包不依赖 `max_keys_per_request`，沿用 shipped 配置也能获得这部分收益。`GRPCParameterClient::GetParameter` 使用每次调用的 `CompletionQueue` 保证并发安全，极小批量高频调用会多一次创建/销毁开销；若 profiling 证明显著可再池化。
+`max_keys_per_request` 的新默认值 `16384` 只在配置省略该字段时生效：仓库自带 `recstore_config.json` 显式写了 `500`，`model_zoo/criteo_kaggle/recstore_config.json` 写了 `65536`。`SparseGradientCommit` 的跨分片并行与 shard 内 chunk 顺序不依赖 `max_keys_per_request`，shipped 配置的 `500` 也能获得并行收益（实测 100K key 约 3.24x）；1 MiB 字节预算在 key 上限足够大时才会进一步减少单 shard RPC 数。`GRPCParameterClient::GetParameter` 使用每次调用的 `CompletionQueue` 保证并发安全，极小批量高频调用会多一次创建/销毁开销；若 profiling 证明显著可再池化。
 
 ---
 

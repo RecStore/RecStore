@@ -213,7 +213,7 @@ explicit DistributedGRPCParameterClient(json config);
 shard_id = hash(key) % num_shards
 ```
 
-Get/Put/Update 均自动将 keys 按 shard 分组，并行发送至各 shard，最终按原始 key 顺序聚合结果。`SparseGradientCommit` 跨 shard 并行、shard 内仍按 chunk 顺序提交，并按 1 MiB 字节预算自动切包；这些收益与 `max_keys_per_request` 无关，即使沿用 shipped 配置的 `500` 也能拿到并行与切包收益。
+Get/Put/Update 均自动将 keys 按 shard 分组，并行发送至各 shard，最终按原始 key 顺序聚合结果。`SparseGradientCommit` 跨 shard 并行、shard 内仍按 chunk 顺序提交；跨 shard 并行与 `max_keys_per_request` 无关，shipped 配置的 `500` 也能获得这部分收益。1 MiB 字节预算只有在 `max_keys_per_request` 允许超过约 2000 key/块时才会进一步减少 RPC 数。
 
 ### 接口
 
