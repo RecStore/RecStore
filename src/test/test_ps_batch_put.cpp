@@ -92,6 +92,32 @@ private:
   std::vector<std::vector<float>> scratch_;
 };
 
+// Engine that only implements the pure virtual API, so BatchPut exercises the
+// BaseKV default fallback instead of an override.
+class DefaultBatchPutKV : public BaseKV {
+public:
+  DefaultBatchPutKV() : BaseKV(BaseKVConfig{}) {}
+
+  void Get(const uint64_t key, std::string& value, unsigned) override {
+    auto it = store_.find(key);
+    value   = it == store_.end() ? std::string() : it->second;
+  }
+
+  void
+  Put(const uint64_t key, const std::string_view& value, unsigned) override {
+    store_[key] = std::string(value);
+  }
+
+  void BatchGet(base::ConstArray<uint64_t> keys,
+                std::vector<base::ConstArray<float>>* values,
+                unsigned) override {
+    values->clear();
+    values->resize(keys.Size());
+  }
+
+  std::unordered_map<uint64_t, std::string> store_;
+};
+
 std::string
 CompressRows(const std::vector<std::pair<uint64_t, std::vector<float>>>& rows) {
   ParameterCompressor compressor;
@@ -135,6 +161,24 @@ TEST(PSBatchPutTest, CachePSPutParameterCallsBatchPutOnce) {
   const float* second = reinterpret_cast<const float*>(value.data());
   EXPECT_FLOAT_EQ(second[0], 3.0f);
   EXPECT_FLOAT_EQ(second[1], 4.0f);
+}
+
+TEST(PSBatchPutTest, DefaultBatchPutSizeMismatchThrows) {
+  DefaultBatchPutKV kv;
+  std::vector<uint64_t> keys           = {41, 42};
+  std::vector<std::vector<float>> rows = {{1.0f, 2.0f}};
+  std::vector<base::ConstArray<float>> slices;
+  for (const auto& row : rows) {
+    slices.emplace_back(row.data(), static_cast<int>(row.size()));
+  }
+
+  // A mismatch must fail loudly so PutParameter cannot report success after
+  // dropping writes; the transport handlers map this exception to an error.
+  EXPECT_THROW(kv.BatchPut(base::ConstArray<uint64_t>(keys), &slices, 0),
+               std::invalid_argument);
+  EXPECT_THROW(kv.BatchPut(base::ConstArray<uint64_t>(keys), nullptr, 0),
+               std::invalid_argument);
+  EXPECT_TRUE(kv.store_.empty());
 }
 
 TEST(PSBatchPutTest, CachePSPutParameterEmptyReaderIsNoOp) {

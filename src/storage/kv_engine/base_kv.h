@@ -2,6 +2,7 @@
 #include <boost/coroutine2/all.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -66,13 +67,15 @@ public:
   // Default fallback for engines without a native batched write. Callers may
   // use BatchPut on any BaseKV implementation; KVEngineComposite overrides
   // this with a single batched index/value-store write.
+  //
+  // A caller-side size mismatch is a programming error, not an empty batch:
+  // throwing keeps transport handlers (which already map exceptions to an
+  // error status) from reporting success while dropping writes.
   virtual void BatchPut(base::ConstArray<uint64_t> keys,
                         std::vector<base::ConstArray<float>>* values,
                         unsigned tid) {
     if (values == nullptr || keys.Size() != static_cast<int>(values->size())) {
-      LOG(ERROR) << "BaseKV::BatchPut size mismatch, keys=" << keys.Size()
-                 << " values=" << (values == nullptr ? -1 : values->size());
-      return;
+      throw std::invalid_argument("BaseKV::BatchPut keys/values size mismatch");
     }
     if (keys.Size() == 0) {
       return;
