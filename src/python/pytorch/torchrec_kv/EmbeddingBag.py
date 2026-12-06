@@ -589,7 +589,7 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
                 return False
             return torch.equal(cached_ids.index_select(0, cached_inverse), current_ids)
 
-        if not self._prefetch_slot_validation_enabled(torch.device("cuda")):
+        if not self._prefetch_slot_validation_enabled(fused_values_all.device):
             return True
 
         compare_device = fused_values_all.device
