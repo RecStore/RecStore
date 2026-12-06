@@ -576,4 +576,79 @@ TEST_F(KVEngineCheckpointTest, RejectsMetadataMismatchAndMalformedFiles) {
   EXPECT_EQ(corrupt_value_target->CheckpointRecordCount(), 0);
 }
 
+TEST_F(KVEngineCheckpointTest,
+       ActiveKeyCountIsExactAcrossOverwritesAndDeletes) {
+  auto engine               = MakeEngine("active-count");
+  const std::string value   = FloatBytes(std::array<float, 4>{1, 2, 3, 4});
+  const std::string updated = FloatBytes(std::array<float, 4>{4, 3, 2, 1});
+  constexpr uint64_t kKeys  = 1000;
+  for (uint64_t key = 0; key < kKeys; ++key)
+    engine->Put(key, value, static_cast<unsigned>(key % 2));
+  EXPECT_EQ(engine->ActiveKeyCount(), kKeys);
+
+  // Overwriting every key from either thread must not double count.
+  for (uint64_t key = 0; key < kKeys; ++key)
+    engine->Put(key, updated, static_cast<unsigned>((key + 1) % 2));
+  EXPECT_EQ(engine->ActiveKeyCount(), kKeys);
+
+  uint64_t expected = kKeys;
+  for (uint64_t batch = 0; batch < 10; ++batch) {
+    std::vector<uint64_t> keys;
+    for (uint64_t i = 0; i < 100; ++i)
+      keys.push_back(batch * 100 + i);
+    EXPECT_EQ(engine->BatchDelete(base::ConstArray<uint64_t>(keys), 0), 100U);
+    expected -= 100;
+    EXPECT_EQ(engine->ActiveKeyCount(), expected);
+  }
+  EXPECT_EQ(engine->ActiveKeyCount(), 0U);
+
+  // Reinserting deleted keys counts them again, and the checkpoint agrees.
+  for (uint64_t key = 0; key < kKeys / 2; ++key)
+    engine->Put(key, value, 0);
+  EXPECT_EQ(engine->ActiveKeyCount(), kKeys / 2);
+  const std::string metadata = R"({"run_id":"active-count"})";
+  const auto checkpoint      = root_ / "active-count.ckpt";
+  ASSERT_TRUE(engine->SaveCheckpoint(checkpoint.string(), metadata));
+  EXPECT_EQ(engine->CheckpointRecordCount(), kKeys / 2);
+  engine.reset();
+
+  auto restored = MakeEngine("active-count-restored");
+  ASSERT_TRUE(restored->LoadCheckpoint(checkpoint.string(), metadata));
+  EXPECT_EQ(restored->CheckpointRecordCount(), kKeys / 2);
+}
+
+TEST_F(KVEngineCheckpointTest, ActiveKeyCountIsExactUnderConcurrentPuts) {
+  auto engine             = MakeEngine("active-count-mt");
+  const std::string value = FloatBytes(std::array<float, 4>{1, 2, 3, 4});
+  std::vector<std::thread> writers;
+  for (unsigned tid = 0; tid < 2; ++tid) {
+    writers.emplace_back([&, tid]() {
+      const uint64_t begin = tid == 0 ? 0 : 200;
+      for (uint64_t key = begin; key < begin + 300; ++key)
+        engine->Put(key, value, tid);
+    });
+  }
+  for (auto& writer : writers)
+    writer.join();
+  EXPECT_EQ(engine->ActiveKeyCount(), 500U);
+
+  // Both threads overwrite the same key range; the count is still the number
+  // of distinct live keys.
+  writers.clear();
+  for (unsigned tid = 0; tid < 2; ++tid) {
+    writers.emplace_back([&, tid]() {
+      for (uint64_t key = 0; key < 500; ++key)
+        engine->Put(key, value, tid);
+    });
+  }
+  for (auto& writer : writers)
+    writer.join();
+  EXPECT_EQ(engine->ActiveKeyCount(), 500U);
+  EXPECT_EQ(engine->CheckpointRecordCount(), 500U);
+  const std::string metadata = R"({"run_id":"active-count-mt"})";
+  const auto checkpoint      = root_ / "active-count-mt.ckpt";
+  ASSERT_TRUE(engine->SaveCheckpoint(checkpoint.string(), metadata));
+  EXPECT_EQ(engine->CheckpointRecordCount(), 500U);
+}
+
 } // namespace

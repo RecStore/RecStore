@@ -67,9 +67,10 @@ public:
         index_(std::move(index)),
         value_store_(std::move(value_store)),
         num_threads_(std::max(num_threads, 1)),
-        default_value_size_hint_(value_size_hint),
-        checkpoint_keys_by_thread_(static_cast<size_t>(num_threads_)) {
+        default_value_size_hint_(value_size_hint) {
     ResetTableValueSizes();
+    checkpoint_tid_limit_ = static_cast<size_t>(num_threads_);
+    InitCheckpointKeys();
     read_epochs_ = read_epochs;
     if (retired_rows_limit == 0)
       throw std::invalid_argument("retired row limit must be positive");
@@ -88,9 +89,9 @@ public:
     using VF = base::Factory<ValueStore, const BaseKVConfig&>;
     index_.reset(IF::NewInstance(index_type, config));
     value_store_.reset(VF::NewInstance(value_type, config));
-    num_threads_ = config.num_threads_;
-    checkpoint_keys_by_thread_.resize(
-        static_cast<size_t>(std::max(num_threads_, 1)));
+    num_threads_          = config.num_threads_;
+    checkpoint_tid_limit_ = static_cast<size_t>(std::max(num_threads_, 1));
+    InitCheckpointKeys();
     default_value_size_hint_ =
         j.at("value").value("default_value_size_hint", 0);
     read_epochs_      = j.value("read_epochs", false);
@@ -1494,12 +1495,10 @@ public:
 
   uint64_t CheckpointRecordCount() const override { return ActiveKeyCount(); }
 
-  // CollectCheckpointKeys traverses checkpoint_keys_by_thread_ while the put
-  // path (TrackKeys) push_backs into it under a *shared* lock, so collectors
-  // must take the exclusive lock; a shared lock here races the writers.
+  // The sharded key sets keep this exact without collecting or sorting: a key
+  // is inserted once no matter how many threads overwrite it.
   uint64_t ActiveKeyCount() const override {
-    std::unique_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
-    return static_cast<uint64_t>(CollectCheckpointKeys().size());
+    return active_key_count_.load(std::memory_order_acquire);
   }
 
   std::vector<uint64_t> SnapshotKeys() const override {
@@ -1590,6 +1589,14 @@ public:
   }
 
 private:
+  struct CheckpointKeyShard {
+    std::mutex mu;
+    std::unordered_set<uint64_t> keys;
+  };
+  // 64 shards keep concurrent TrackKey calls independent; deletes and point
+  // lookups stay O(1) regardless of how many keys the store holds.
+  static constexpr size_t kCheckpointKeyShardCount = 64;
+
   void WaitForRetirementBudget() {
     if (!read_epochs_ || retired_rows_pending_.load() < retired_rows_limit_)
       return;
@@ -2691,43 +2698,77 @@ private:
   }
 
   std::vector<uint64_t> CollectCheckpointKeys() const {
-    size_t count = 0;
-    for (const auto& keys : checkpoint_keys_by_thread_) {
-      count += keys.size();
-    }
     std::vector<uint64_t> keys;
-    keys.reserve(count);
-    for (const auto& thread_keys : checkpoint_keys_by_thread_) {
-      keys.insert(keys.end(), thread_keys.begin(), thread_keys.end());
+    keys.reserve(active_key_count_.load(std::memory_order_relaxed));
+    for (const auto& shard : checkpoint_key_shards_) {
+      std::lock_guard<std::mutex> lock(shard->mu);
+      keys.insert(keys.end(), shard->keys.begin(), shard->keys.end());
     }
+    // Keep checkpoint record order deterministic across runs.
     std::sort(keys.begin(), keys.end());
-    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
     return keys;
   }
 
   bool HasCheckpointRecords() const {
-    return std::any_of(checkpoint_keys_by_thread_.begin(),
-                       checkpoint_keys_by_thread_.end(),
-                       [](const auto& keys) { return !keys.empty(); });
+    return active_key_count_.load(std::memory_order_relaxed) != 0;
   }
 
-  std::vector<uint64_t>& CheckpointKeysForThread(unsigned tid) {
-    if (tid >= checkpoint_keys_by_thread_.size()) {
+  void InitCheckpointKeys() {
+    checkpoint_key_shards_.reserve(kCheckpointKeyShardCount);
+    for (size_t i = 0; i < kCheckpointKeyShardCount; ++i)
+      checkpoint_key_shards_.push_back(std::make_unique<CheckpointKeyShard>());
+  }
+
+  void ValidateCheckpointTid(unsigned tid) const {
+    if (tid >= checkpoint_tid_limit_) {
       LOG(FATAL) << "KVEngine checkpoint tid out of range: " << tid
-                 << " >= " << checkpoint_keys_by_thread_.size();
+                 << " >= " << checkpoint_tid_limit_;
     }
-    return checkpoint_keys_by_thread_[tid];
+  }
+
+  CheckpointKeyShard& CheckpointShard(uint64_t key) {
+    key ^= key >> 33;
+    key *= 0xff51afd7ed558ccdULL;
+    key ^= key >> 33;
+    return *checkpoint_key_shards_[key & (kCheckpointKeyShardCount - 1)];
   }
 
   void TrackKey(uint64_t key, unsigned tid) {
-    CheckpointKeysForThread(tid).push_back(key);
+    ValidateCheckpointTid(tid);
+    auto& shard = CheckpointShard(key);
+    std::lock_guard<std::mutex> lock(shard.mu);
+    if (shard.keys.insert(key).second) {
+      active_key_count_.fetch_add(1, std::memory_order_relaxed);
+    }
   }
 
   void TrackKeys(base::ConstArray<uint64_t> keys, unsigned tid) {
-    auto& thread_keys = CheckpointKeysForThread(tid);
-    thread_keys.reserve(thread_keys.size() + static_cast<size_t>(keys.Size()));
-    for (int i = 0; i < keys.Size(); ++i) {
-      thread_keys.push_back(keys[i]);
+    ValidateCheckpointTid(tid);
+    if (keys.Size() >= static_cast<int>(kCheckpointKeyShardCount)) {
+      // Bulk loads insert a large batch: take every shard once instead of
+      // paying a lock round trip per key.
+      std::vector<std::unique_lock<std::mutex>> locks;
+      locks.reserve(kCheckpointKeyShardCount);
+      for (auto& shard : checkpoint_key_shards_)
+        locks.emplace_back(shard->mu);
+      uint64_t added = 0;
+      for (int i = 0; i < keys.Size(); ++i) {
+        CheckpointKeyShard& shard = CheckpointShard(keys[i]);
+        if (shard.keys.insert(keys[i]).second)
+          ++added;
+      }
+      active_key_count_.fetch_add(added, std::memory_order_relaxed);
+      return;
+    }
+    for (int i = 0; i < keys.Size(); ++i)
+      TrackKey(keys[i], tid);
+  }
+
+  void EraseKey(uint64_t key) {
+    auto& shard = CheckpointShard(key);
+    std::lock_guard<std::mutex> lock(shard.mu);
+    if (shard.keys.erase(key) != 0) {
+      active_key_count_.fetch_sub(1, std::memory_order_relaxed);
     }
   }
 
@@ -2742,8 +2783,7 @@ private:
           << " keys; the index cannot remove rows, leaving them in place";
       return 0;
     }
-    std::unordered_set<uint64_t> deleted_keys;
-    deleted_keys.reserve(static_cast<size_t>(keys.Size()));
+    uint64_t deleted = 0;
     for (int i = 0; i < keys.Size(); ++i) {
       Value_t handle = kValueHandleNone;
       index_->Get(keys[i], handle);
@@ -2755,21 +2795,10 @@ private:
         continue;
       }
       RetireHandle(handle);
-      deleted_keys.insert(key);
+      EraseKey(key);
+      ++deleted;
     }
-    if (!deleted_keys.empty()) {
-      for (auto& tracked_keys : checkpoint_keys_by_thread_) {
-        tracked_keys.erase(
-            std::remove_if(
-                tracked_keys.begin(),
-                tracked_keys.end(),
-                [&](uint64_t key) {
-                  return deleted_keys.find(key) != deleted_keys.end();
-                }),
-            tracked_keys.end());
-      }
-    }
-    return static_cast<uint64_t>(deleted_keys.size());
+    return deleted;
   }
 
   // BulkLoad allocates every value before touching the index, so a refused key
@@ -2927,7 +2956,9 @@ private:
   mutable std::mutex checkpoint_retire_mu_;
   std::atomic<bool> checkpoint_retention_active_{false};
   std::vector<uint64_t> checkpoint_deferred_retire_;
-  std::vector<std::vector<uint64_t>> checkpoint_keys_by_thread_;
+  std::vector<std::unique_ptr<CheckpointKeyShard>> checkpoint_key_shards_;
+  std::atomic<uint64_t> active_key_count_{0};
+  size_t checkpoint_tid_limit_ = 1;
 };
 
 FACTORY_REGISTER(
