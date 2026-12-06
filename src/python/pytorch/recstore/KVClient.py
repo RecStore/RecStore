@@ -521,6 +521,14 @@ class RecStoreClient:
         return ids
 
     def _encode_ids(self, name: str, ids: torch.Tensor) -> torch.Tensor:
+        """OR the table's tag bits into ``ids``.
+
+        CUDA fast path precondition: raw IDs must carry tag 0 or already carry
+        this table's tag. ``ids.bitwise_or(tag_bits)`` is idempotent for both
+        and stays fully asynchronous, so it cannot detect foreign tags. Set
+        ``RECSTORE_VALIDATE_KEY_TAGS=1`` when callers may pass IDs tagged for a
+        different table. CPU tensors always run the strict check.
+        """
         meta = self._tensor_meta.get(name)
         tag = int(meta.get("tag", 0) or 0) if meta else 0
         if tag == 0 or ids.numel() == 0:
@@ -532,7 +540,9 @@ class RecStoreClient:
         ):
             # Hot path: OR-ing the tag bits is idempotent for ids that already
             # carry this tag and stays fully asynchronous (scalar broadcast, no
-            # device scalar tensor, no GPU->CPU readback).
+            # device scalar tensor, no GPU->CPU readback). It assumes untagged
+            # (tag 0) input or already correctly tagged input; cross-table tags
+            # need RECSTORE_VALIDATE_KEY_TAGS=1.
             encoded = ids.bitwise_or(tag_bits)
             self._perf_add(
                 "sparse_encode_ids_ms", (time.perf_counter() - encode_start) * 1e3
