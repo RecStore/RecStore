@@ -330,6 +330,12 @@ def _enable_native_gpu_cache(
             "--enable-native-gpu-cache requires GPU cache support in "
             "lib_recstore_ops (RECSTORE_ENABLE_GPU_CACHE)"
         )
+    # The native cache is the read policy here. A cold start legitimately misses
+    # every batch, and the ops-layer low-hit latch would turn lookups (and the
+    # backfill that warms the cache) off for 32 steps at a time.
+    bypass = getattr(client, "set_gpu_cache_lookup_bypass_enabled", None)
+    if callable(bypass):
+        bypass(False)
     reset = getattr(client, "reset_gpu_cache_counters", None)
     if callable(reset):
         reset()
