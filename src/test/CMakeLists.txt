@@ -220,6 +220,22 @@ target_link_libraries(test_optimizer PUBLIC
 )
 add_test(NAME test_optimizer COMMAND test_optimizer)
 
+# AdamW/AdaGrad persistence against the real composite engine.
+add_executable(test_optimizer_kv test_optimizer_kv.cpp)
+target_link_libraries(test_optimizer_kv PUBLIC
+    extendible_hash
+    base
+    base_memory
+    ps_common
+    kv_engine
+    sparse_tensor
+    gtest
+    gtest_main
+    pthread
+    TBB::tbb
+)
+add_test(NAME test_optimizer_kv COMMAND test_optimizer_kv)
+
 add_executable(test_shm_file test_shm_file.cpp)
 target_link_libraries(test_shm_file PUBLIC
     base

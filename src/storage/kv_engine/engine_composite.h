@@ -1005,6 +1005,165 @@ public:
     return true;
   }
 
+  bool ApplyAdamWUpdateFlat(
+      base::ConstArray<uint64_t> keys,
+      const float* grads,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const BaseKV::AdamWUpdateParams& params,
+      unsigned tid) override {
+    // Online admission and read epochs return copies from BatchGet, so their
+    // writeback and retirement rules differ from this path.
+    if (read_epochs_ || online_store_ != nullptr)
+      return false;
+    if (grads == nullptr || keys.Size() != static_cast<size_t>(num_rows) ||
+        num_rows < 0 || embedding_dim <= 0) {
+      return false;
+    }
+    if (num_rows == 0)
+      return true;
+    const size_t row_bytes = static_cast<size_t>(embedding_dim) * sizeof(float);
+    const int tag_bits     = static_cast<int>(sizeof(uint8_t) * 8);
+    const int shift        = static_cast<int>(sizeof(uint64_t) * 8) - tag_bits;
+    const uint64_t key_mask = ~0ULL >> tag_bits;
+
+    // One state entry per distinct row id for each of the three tensors.
+    // Repeated input rows accumulate into that entry in input order, matching
+    // the row-wise path on DRAM, and publish once.
+    thread_local std::vector<uint64_t> unique_keys;
+    thread_local std::vector<size_t> row_group;
+    thread_local std::unordered_map<uint64_t, size_t> group_index;
+    thread_local std::vector<uint64_t> tagged_keys;
+    thread_local std::vector<uint64_t> handles;
+    thread_local std::vector<uint8_t> row_state;
+    thread_local std::vector<size_t> copy_slot;
+    thread_local std::vector<float> copies;
+    thread_local std::vector<float*> pointers;
+
+    unique_keys.clear();
+    group_index.clear();
+    group_index.reserve(static_cast<size_t>(num_rows));
+    row_group.resize(static_cast<size_t>(num_rows));
+    for (int64_t row = 0; row < num_rows; ++row) {
+      const uint64_t key  = keys[static_cast<size_t>(row)] & key_mask;
+      const auto inserted = group_index.emplace(key, unique_keys.size());
+      if (inserted.second)
+        unique_keys.push_back(key);
+      row_group[static_cast<size_t>(row)] = inserted.first->second;
+    }
+    const size_t groups   = unique_keys.size();
+    const uint8_t tags[3] = {
+        params.parameter_tag,
+        params.first_moment_tag,
+        params.second_moment_tag};
+    tagged_keys.resize(groups * 3);
+    for (size_t tensor = 0; tensor < 3; ++tensor) {
+      const uint64_t tag = static_cast<uint64_t>(tags[tensor]) << shift;
+      for (size_t group = 0; group < groups; ++group)
+        tagged_keys[tensor * groups + group] = tag | unique_keys[group];
+    }
+
+    std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
+    handles.assign(tagged_keys.size(), kValueHandleNone);
+    index_->BatchGet(
+        base::ConstArray<uint64_t>(tagged_keys), handles.data(), tid);
+
+    const bool retained =
+        checkpoint_retention_active_.load(std::memory_order_relaxed);
+    // 0 = rewritten in place, 1 = mutable copy, 2 = missing row.
+    row_state.assign(handles.size(), 0);
+    copy_slot.assign(handles.size(), 0);
+    copies.clear();
+    std::vector<uint64_t> read_handles;
+    std::vector<size_t> read_slots;
+    size_t copy_count = 0;
+    for (size_t i = 0; i < handles.size(); ++i) {
+      if (handles[i] == kValueHandleNone) {
+        row_state[i] = 2;
+        copy_slot[i] = copy_count++;
+        continue;
+      }
+      const char* direct =
+          retained ? nullptr : value_store_->DirectPtr(handles[i]);
+      if (direct != nullptr) {
+        if (value_store_->SlotCapacity(handles[i]) != row_bytes)
+          return false;
+        continue;
+      }
+      row_state[i] = 1;
+      copy_slot[i] = copy_count++;
+      read_handles.push_back(handles[i]);
+      read_slots.push_back(i);
+    }
+    copies.assign(copy_count * static_cast<size_t>(embedding_dim), 0.0f);
+    pointers.assign(handles.size(), nullptr);
+    for (size_t i = 0; i < handles.size(); ++i) {
+      if (row_state[i] == 0) {
+        pointers[i] = reinterpret_cast<float*>(
+            const_cast<char*>(value_store_->DirectPtr(handles[i])));
+      } else {
+        pointers[i] =
+            copies.data() + copy_slot[i] * static_cast<size_t>(embedding_dim);
+      }
+    }
+    // Every mutation below is destructive, so validate all copied rows first.
+    if (!read_handles.empty()) {
+      std::vector<ValueStore::ReadResult> results;
+      value_store_->BatchRead(read_handles, results);
+      if (results.size() != read_handles.size())
+        return false;
+      for (size_t i = 0; i < results.size(); ++i) {
+        if (results[i].data.size() != row_bytes)
+          return false;
+        std::memcpy(pointers[read_slots[i]], results[i].data.data(), row_bytes);
+      }
+    }
+
+    const float decay = 1.0f - params.learning_rate * params.weight_decay;
+    const float one_minus_beta1 = 1.0f - params.beta1;
+    const float one_minus_beta2 = 1.0f - params.beta2;
+    for (int64_t row = 0; row < num_rows; ++row) {
+      const size_t group = row_group[static_cast<size_t>(row)];
+      float* param       = pointers[group];
+      float* moment1     = pointers[groups + group];
+      float* moment2     = pointers[2 * groups + group];
+      const float* grad  = grads + row * embedding_dim;
+#pragma omp simd
+      for (int64_t column = 0; column < embedding_dim; ++column) {
+        const float value = grad[column];
+        moment1[column] =
+            params.beta1 * moment1[column] + one_minus_beta1 * value;
+        moment2[column] =
+            params.beta2 * moment2[column] + one_minus_beta2 * value * value;
+        const float m_hat = moment1[column] * params.correction1;
+        const float v_hat = moment2[column] * params.correction2;
+        param[column] =
+            decay * param[column] -
+            params.learning_rate * m_hat / (std::sqrt(v_hat) + params.epsilon);
+      }
+    }
+
+    // In-place rows need no writeback. Copies are one batched store write when
+    // no dump holds their handles; during a dump and for missing rows they are
+    // published as fresh allocations instead.
+    std::vector<uint64_t> write_handles;
+    std::vector<ValueStore::WriteSpec> writes;
+    for (size_t i = 0; i < handles.size(); ++i) {
+      if (row_state[i] == 0)
+        continue;
+      const void* value = pointers[i];
+      if (row_state[i] == 2 || retained) {
+        PutInternal(tagged_keys[i], value, row_bytes, tid, false);
+      } else {
+        write_handles.push_back(handles[i]);
+        writes.push_back({value, row_bytes});
+      }
+    }
+    if (!write_handles.empty())
+      value_store_->BatchWrite(write_handles, writes);
+    return true;
+  }
+
   void BulkLoad(base::ConstArray<uint64_t> keys, const void* value) override {
     BulkLoadRange(keys, value, 0);
   }
