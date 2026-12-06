@@ -11,6 +11,8 @@ option(USE_GPERF_PROFILING
   "Enable gperf profiling hooks (referenced by docs/performance/profiling.md)" OFF)
 option(RECSTORE_ENABLE_THIRD_PARTY_ENGINES
   "Build the optional FASTERKV and HPS storage engines" OFF)
+option(RECSTORE_BUILD_LOCAL_SHM_BENCH
+  "Build local_shm microbenchmark binaries" OFF)
 
 # Single source of truth for the version: the repository-root VERSION file is
 # read here for the CMake build and by pyproject.toml for the package metadata.

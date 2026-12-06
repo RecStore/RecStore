@@ -596,13 +596,15 @@ set_tests_properties(test_local_shm_ps_client PROPERTIES
     RESOURCE_LOCK local_shm_tests
 )
 
-add_executable(bench_local_shm_read_fanout bench_local_shm_read_fanout.cpp)
-target_link_libraries(bench_local_shm_read_fanout PUBLIC
-    base
-    local_shm_ps_client
-    pthread
-    rt
-)
+if(RECSTORE_BUILD_LOCAL_SHM_BENCH)
+    add_executable(bench_local_shm_read_fanout bench_local_shm_read_fanout.cpp)
+    target_link_libraries(bench_local_shm_read_fanout PUBLIC
+        base
+        local_shm_ps_client
+        pthread
+        rt
+    )
+endif()
 
 add_executable(test_op_runtime_support test_op_runtime_support.cpp)
 target_sources(test_op_runtime_support PRIVATE
