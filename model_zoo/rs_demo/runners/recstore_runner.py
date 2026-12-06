@@ -954,7 +954,9 @@ class RecStoreRunner(BenchmarkRunner):
             if continuous_mode:
                 continuous = ContinuousLoop(torch, device, cfg.steps)
                 continuous.start()
-            native_cache_rows, native_cache_misses = _gpu_cache_counters(client)
+            # Run-level cache totals must not follow the per-step baselines.
+            run_cache_rows, run_cache_misses = _gpu_cache_counters(client)
+            native_cache_rows, native_cache_misses = run_cache_rows, run_cache_misses
             for step in step_iter:
                 step_wall_start = time.perf_counter()
                 backpressure_ms = continuous.admit(step) if continuous is not None else 0.0
@@ -1249,8 +1251,8 @@ class RecStoreRunner(BenchmarkRunner):
                 lifecycle["metadata_training_loop_ms"] = (time.perf_counter()-metadata_loop_start)*1e3
             if native_gpu_cache_capacity:
                 final_rows, final_misses = _gpu_cache_counters(client)
-                total_queries = max(0, final_rows - native_cache_rows)
-                total_misses = max(0, final_misses - native_cache_misses)
+                total_queries = max(0, final_rows - run_cache_rows)
+                total_misses = max(0, final_misses - run_cache_misses)
                 lifecycle["native_gpu_cache"] = {
                     "capacity": native_gpu_cache_capacity,
                     "embedding_dim": cfg.embedding_dim,
@@ -1302,7 +1304,7 @@ class RecStoreRunner(BenchmarkRunner):
                 plugin.shutdown()
                 lifecycle["bagpipe_shutdown_ms"] = (time.perf_counter() - shutdown_start) * 1e3
                 plugin = None
-            if use_bagpipe or use_ps_pipeline or dense_graph is not None:
+            if use_bagpipe or use_ps_pipeline or dense_graph is not None or native_gpu_cache_capacity:
                 lifecycle_path = Path(cfg.output_root) / "outputs" / cfg.run_id / f"lifecycle_rank{rank}.json"
                 lifecycle_path.parent.mkdir(parents=True, exist_ok=True)
                 lifecycle_path.write_text(json.dumps(lifecycle, indent=2) + "\n")
