@@ -1161,6 +1161,36 @@ class TestFusedPrefetch(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "does not match"):
             ebc(batch_b)
 
+    def test_stale_manual_slot_raises_on_cpu_with_validation_env_off(self):
+        # Without a KJT token and without CPU IDs, the CPU fallback still
+        # validates exactly; RECSTORE_VALIDATE_PREFETCH_SLOTS only relaxes the
+        # CUDA readback path.
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+        ]
+        fake = _FakeOps()
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=_FakeKVClient(fake),
+        )
+        prefetched_unique = torch.tensor([1, 3], dtype=torch.int64)
+        inverse = torch.tensor([0, 1, 0], dtype=torch.int64)
+        mismatched = torch.tensor([1, 3, 3], dtype=torch.int64)
+        handle = fake.emb_prefetch(prefetched_unique)
+        ebc.set_fused_prefetch_handle(
+            handle,
+            fused_ids_cpu=prefetched_unique,
+            fused_inverse=inverse,
+            full_batch=True,
+        )
+        with mock.patch.dict(os.environ, {"RECSTORE_VALIDATE_PREFETCH_SLOTS": "0"}):
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                ebc._consume_fused_prefetch_embeddings(
+                    mismatched, None, compute_device=torch.device("cpu")
+                )
+
     def test_prepared_token_rejects_mutated_values_same_object(self):
         configs = [
             dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
