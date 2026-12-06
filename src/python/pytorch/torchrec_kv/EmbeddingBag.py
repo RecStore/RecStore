@@ -10,6 +10,12 @@ from dataclasses import dataclass
 
 from .fused_preload import preload_fused_rows
 
+_TRUTHY_ENV_VALUES = ("1", "true", "TRUE", "yes", "YES")
+
+
+def _debug_env_enabled(name: str) -> bool:
+    return os.getenv(name, "") in _TRUTHY_ENV_VALUES
+
 try:
     from torchrec.sparse.jagged_tensor import KeyedJaggedTensor, KeyedTensor
     from torchrec.modules.embedding_configs import EmbeddingBagConfig
@@ -1150,10 +1156,20 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         self._pop_current_fused_prefetch_slot()
         return True
 
+    def _prefetch_slot_validation_enabled(self, device: torch.device) -> bool:
+        """Whether to run the full fused-prefetch slot identity check.
+
+        CPU tensors cost nothing extra, so they stay validated. CUDA tensors
+        require GPU->CPU readbacks, so validation is opt-in there.
+        """
+        if device.type != "cuda":
+            return True
+        return _debug_env_enabled("RECSTORE_VALIDATE_PREFETCH_SLOTS")
+
     def _consume_fused_prefetch_embeddings(
         self,
         fused_values_all: torch.Tensor,
-        cpu_ids: torch.Tensor,
+        cpu_ids: torch.Tensor | None = None,
         *,
         compute_device: torch.device,
     ) -> tuple[torch.Tensor, bool]:
@@ -1179,29 +1195,34 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
             if inv is not None and ids_cached is not None and all_embeddings.size(0) == ids_cached.numel():
                 if self._fused_prefetch_full_batch:
                     compare_device = fused_values_all.device
-                    cached_ids = ids_cached.detach().to(
-                        dtype=torch.int64, device=compare_device
-                    ).flatten()
-                    cached_inverse = inv.detach().to(
-                        dtype=torch.long, device=compare_device
-                    ).flatten()
-                    current_ids = fused_values_all.detach().to(
-                        dtype=torch.int64, device=compare_device
-                    ).flatten()
+                    # The slot identity check below needs several GPU->CPU
+                    # readbacks on CUDA, so it stays opt-in there. CPU tensors
+                    # are validated unconditionally (no CUDA sync involved).
                     slot_matches_current_batch = (
-                        cached_inverse.numel() == current_ids.numel()
-                        and (
-                            cached_inverse.numel() == 0
-                            or (
-                                int(cached_inverse.min().item()) >= 0
-                                and int(cached_inverse.max().item()) < cached_ids.numel()
-                                and torch.equal(
-                                    cached_ids.index_select(0, cached_inverse),
-                                    current_ids,
-                                )
+                        inv.numel() == fused_values_all.numel()
+                    )
+                    if (
+                        slot_matches_current_batch
+                        and fused_values_all.numel() > 0
+                        and self._prefetch_slot_validation_enabled(compare_device)
+                    ):
+                        cached_ids = ids_cached.detach().to(
+                            dtype=torch.int64, device=compare_device
+                        ).flatten()
+                        cached_inverse = inv.detach().to(
+                            dtype=torch.long, device=compare_device
+                        ).flatten()
+                        current_ids = fused_values_all.detach().to(
+                            dtype=torch.int64, device=compare_device
+                        ).flatten()
+                        slot_matches_current_batch = (
+                            int(cached_inverse.min().item()) >= 0
+                            and int(cached_inverse.max().item()) < cached_ids.numel()
+                            and torch.equal(
+                                cached_ids.index_select(0, cached_inverse),
+                                current_ids,
                             )
                         )
-                    )
                     if not slot_matches_current_batch:
                         raise RuntimeError(
                             "Fused prefetch slot does not match the current batch"
@@ -1380,6 +1401,27 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
             rows = rows.to(target_device)
         return rows
 
+    @staticmethod
+    def _dedupe_lookup_ids(
+        ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return unique ids and the inverse that restores the input order."""
+        if ids.numel() <= 1:
+            return ids, None
+        unique_ids, inverse = torch.unique(ids, return_inverse=True)
+        return unique_ids, inverse
+
+    @staticmethod
+    def _expand_deduped_embeddings(
+        embeddings: torch.Tensor,
+        inverse: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Expand deduplicated lookup rows back to the original per-ID order."""
+        if inverse is None:
+            return embeddings
+        indexer = inverse.to(device=embeddings.device, dtype=torch.long)
+        return embeddings.index_select(0, indexer)
+
     def forward(self, features: KeyedJaggedTensor) -> KeyedTensor:
         t_lookup_total_start = perf_counter()
         try:
@@ -1444,14 +1486,17 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
                 fused_values_all = fused_values_all.contiguous()
             if fused_values_all.device != compute_device:
                 fused_values_all = fused_values_all.to(compute_device)
-            cpu_ids = (
-                fused_values_all.to("cpu")
-                if fused_values_all.device.type != "cpu"
-                else fused_values_all
-            )
             if use_single_node_fast_path:
+                # GPU-resident paths keep the fused IDs on device for trace and
+                # lookup; they never need a CPU copy.
                 trace_ids = fused_values_all
+                cpu_ids = None
             else:
+                cpu_ids = (
+                    fused_values_all.to("cpu")
+                    if fused_values_all.device.type != "cpu"
+                    else fused_values_all
+                )
                 trace_ids = cpu_ids
 
             lengths_total = torch.cat(lengths_total_list, dim=0) if len(lengths_total_list) > 0 else torch.empty((0,), dtype=torch.int32, device=compute_device)
@@ -1503,9 +1548,15 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
                         fused_values_all,
                         compute_device=compute_device,
                     )
+                    lookup_ids, lookup_inverse = self._dedupe_lookup_ids(
+                        fused_values_all
+                    )
                     all_embeddings = self._lookup_fused_embeddings_shared_local_shm_single_table(
-                        fused_values_all,
+                        lookup_ids,
                         compute_device=compute_device,
+                    )
+                    all_embeddings = self._expand_deduped_embeddings(
+                        all_embeddings, lookup_inverse
                     )
             elif use_single_node_owner_exchange_fast_path:
                 all_embeddings = self._lookup_fused_embeddings_single_node_distributed(
@@ -1561,10 +1612,17 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
                     compute_device=compute_device,
                 )
             else:
-                # Single pull for all fused IDs
+                # Single pull for all fused IDs: dedupe first so repeated IDs
+                # cost one row transfer and one backend lookup each.
+                lookup_ids, lookup_inverse = self._dedupe_lookup_ids(
+                    fused_values_all
+                )
                 all_embeddings = self._pull_fused_rows(
-                    fused_values_all,
+                    lookup_ids,
                     target_device=compute_device,
+                )
+                all_embeddings = self._expand_deduped_embeddings(
+                    all_embeddings, lookup_inverse
                 )
             all_embeddings.requires_grad_()
 
