@@ -190,6 +190,43 @@ TEST_F(ExtendibleHashTest, ConcurrentInsertAndGet) {
   }
 }
 
+// BatchPut takes one shared-lock acquisition per batch, but keys that land in
+// a full block fall back to the split-capable single-key path.
+TEST_F(ExtendibleHashTest, BatchPutFallsBackAcrossSplits) {
+  constexpr int kBatch = 500;
+  // One directory entry: the batch keeps hitting full blocks and must split.
+  BaseKVConfig tight{0, {{"initial_capacity", 1}}};
+  ExtendibleHash hash(tight);
+
+  std::vector<Key_t> keys(kBatch);
+  std::vector<Value_t> values(kBatch);
+  for (int i = 0; i < kBatch; ++i) {
+    keys[i]   = static_cast<Key_t>(i);
+    values[i] = static_cast<Value_t>(i * 7);
+  }
+  hash.BatchPut(base::ConstArray<Key_t>(keys), values.data(), 0);
+  for (int i = 0; i < kBatch; ++i) {
+    Value_t got = 0;
+    hash.Get(keys[i], got, 0);
+    EXPECT_EQ(got, values[i]) << "key=" << keys[i];
+  }
+
+  // Overwrite every key and check that the previous handles come back.
+  std::vector<Value_t> new_values(kBatch);
+  std::vector<Value_t> old_values(kBatch, 0);
+  for (int i = 0; i < kBatch; ++i) {
+    new_values[i] = static_cast<Value_t>(i + 1000);
+  }
+  hash.BatchPutWithOld(
+      base::ConstArray<Key_t>(keys), new_values.data(), old_values.data(), 0);
+  for (int i = 0; i < kBatch; ++i) {
+    Value_t got = 0;
+    hash.Get(keys[i], got, 0);
+    EXPECT_EQ(got, new_values[i]) << "key=" << keys[i];
+    EXPECT_EQ(old_values[i], values[i]) << "key=" << keys[i];
+  }
+}
+
 // 内存使用测试
 TEST_F(ExtendibleHashTest, MemoryUsage) {
   const int num_keys = 1000;

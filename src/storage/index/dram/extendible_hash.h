@@ -148,6 +148,10 @@ public:
   void BatchPut(base::ConstArray<Key_t> keys,
                 Value_t* pointers,
                 unsigned tid) override;
+  void BatchPutWithOld(base::ConstArray<Key_t> keys,
+                       Value_t* pointers,
+                       Value_t* old_pointers,
+                       unsigned tid) override;
 
   void operator delete(void* p) noexcept { std::free(p); }
   void operator delete(void* p, std::size_t) noexcept { std::free(p); }
@@ -185,6 +189,10 @@ private:
   mutable std::array<Shard, kShardCount> shards_;
 
   size_t DirectoryIndex(size_t key_hash) const;
+  void BatchPutImpl(base::ConstArray<Key_t> keys,
+                    Value_t* pointers,
+                    Value_t* old_pointers,
+                    unsigned tid);
   Value_t ExtractWithHash(Key_t& key, size_t key_hash);
   // Caller holds D (all shards shared, or one shard shared).
   Value_t ExtractWithHashUnlocked(Key_t& key, size_t key_hash);
