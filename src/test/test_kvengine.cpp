@@ -92,7 +92,7 @@ TEST(BaseKVDefaultBatchPutTest, EmptyBatchIsNoOp) {
   EXPECT_TRUE(kv.store_.empty());
 }
 
-TEST(BaseKVDefaultBatchPutTest, SizeMismatchIsNoOp) {
+TEST(BaseKVDefaultBatchPutTest, SizeMismatchThrows) {
   FallbackBatchPutKV kv;
   std::vector<uint64_t> keys           = {1, 2};
   std::vector<std::vector<float>> rows = {{1.0f}};
@@ -101,7 +101,10 @@ TEST(BaseKVDefaultBatchPutTest, SizeMismatchIsNoOp) {
     slices.emplace_back(row.data(), static_cast<int>(row.size()));
   }
 
-  kv.BatchPut(base::ConstArray<uint64_t>(keys), &slices, 0);
+  EXPECT_THROW(kv.BatchPut(base::ConstArray<uint64_t>(keys), &slices, 0),
+               std::invalid_argument);
+  EXPECT_THROW(kv.BatchPut(base::ConstArray<uint64_t>(keys), nullptr, 0),
+               std::invalid_argument);
 
   EXPECT_EQ(kv.put_calls, 0);
   EXPECT_TRUE(kv.store_.empty());
