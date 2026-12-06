@@ -1329,9 +1329,11 @@ public:
     if (deferred) {
       BeginCheckpointRetention();
       handles.resize(keys.size(), kValueHandleNone);
-      for (size_t i = 0; i < keys.size(); ++i) {
-        index_->Get(keys[i], handles[i]);
-        missing_key = missing_key || handles[i] == kValueHandleNone;
+      if (!keys.empty()) {
+        index_->BatchGet(base::ConstArray<uint64_t>(keys), handles.data(), 0);
+      }
+      for (const Value_t handle : handles) {
+        missing_key = missing_key || handle == kValueHandleNone;
       }
       checkpoint_lock.unlock();
     }
@@ -2390,6 +2392,53 @@ private:
     value.resize(actual);
   }
 
+  // Coalesces the per-record key/size/value pieces into large file writes
+  // while leaving the on-disk layout byte-identical.
+  class CheckpointOutputBuffer {
+  public:
+    explicit CheckpointOutputBuffer(std::ofstream& output) : output_(output) {}
+
+    void Append(const void* data, size_t size) {
+      if (!ok_ || size == 0)
+        return;
+      const char* begin = static_cast<const char*>(data);
+      if (size >= kLimit) {
+        ok_ = Flush();
+        if (!ok_)
+          return;
+        output_.write(begin, static_cast<std::streamsize>(size));
+        ok_ = output_.good();
+        return;
+      }
+      if (buffer_.size() + size > kLimit) {
+        ok_ = Flush();
+        if (!ok_)
+          return;
+      }
+      buffer_.insert(buffer_.end(), begin, begin + size);
+    }
+
+    bool Flush() {
+      if (!ok_)
+        return false;
+      if (!buffer_.empty()) {
+        output_.write(
+            buffer_.data(), static_cast<std::streamsize>(buffer_.size()));
+        buffer_.clear();
+      }
+      ok_ = output_.good();
+      return ok_;
+    }
+
+    bool Good() const { return ok_; }
+
+  private:
+    static constexpr size_t kLimit = 1U << 20;
+    std::ofstream& output_;
+    std::vector<char> buffer_;
+    bool ok_ = true;
+  };
+
   // Runs under the checkpoint write lock when handles is null (the store
   // rewrites values in place, so the dump has to stay serialized).
   bool WriteCheckpointFile(const std::string& file,
@@ -2419,38 +2468,94 @@ private:
     UpdateChecksumPod(&checksum, layout_id.strategy);
     UpdateChecksumPod(&checksum, layout_id.checksum);
     UpdateChecksum(&checksum, metadata.data(), metadata.size());
-    bool write_ok =
-        WriteBytes(output, kCheckpointMagic.data(), kCheckpointMagic.size()) &&
-        WritePod(output, kCheckpointVersion) &&
-        WritePod(output, metadata_size) && WritePod(output, record_count) &&
-        WritePod(output, layout_id.strategy) &&
-        WritePod(output, layout_id.checksum) &&
-        WriteBytes(output, metadata.data(), metadata.size());
-    for (size_t i = 0; i < keys.size(); ++i) {
-      const uint64_t key = keys[i];
-      std::string value;
-      if (handles != nullptr) {
-        ReadValueByHandle((*handles)[i], value, nullptr, TableValueBytes(key));
-      } else {
+    CheckpointOutputBuffer buffer(output);
+    buffer.Append(kCheckpointMagic.data(), kCheckpointMagic.size());
+    buffer.Append(&kCheckpointVersion, sizeof(kCheckpointVersion));
+    buffer.Append(&metadata_size, sizeof(metadata_size));
+    buffer.Append(&record_count, sizeof(record_count));
+    buffer.Append(&layout_id.strategy, sizeof(layout_id.strategy));
+    buffer.Append(&layout_id.checksum, sizeof(layout_id.checksum));
+    buffer.Append(metadata.data(), metadata.size());
+    bool write_ok = buffer.Good();
+
+    auto append_record = [&](uint64_t key, const char* data, size_t size) {
+      const uint64_t value_size = static_cast<uint64_t>(size);
+      UpdateChecksumPod(&checksum, key);
+      UpdateChecksumPod(&checksum, value_size);
+      UpdateChecksum(&checksum, data, size);
+      buffer.Append(&key, sizeof(key));
+      buffer.Append(&value_size, sizeof(value_size));
+      buffer.Append(data, size);
+      return buffer.Good();
+    };
+
+    if (handles == nullptr) {
+      for (size_t i = 0; i < keys.size(); ++i) {
+        const uint64_t key = keys[i];
+        std::string value;
         ReadValue(key, value);
         if (!Exists(key, 0)) {
           LOG(ERROR) << "KVEngine checkpoint tracked key is missing: " << key;
           write_ok = false;
           break;
         }
+        if (!append_record(key, value.data(), value.size())) {
+          write_ok = false;
+          break;
+        }
       }
-      const uint64_t value_size = static_cast<uint64_t>(value.size());
-      UpdateChecksumPod(&checksum, key);
-      UpdateChecksumPod(&checksum, value_size);
-      UpdateChecksum(&checksum, value.data(), value.size());
-      write_ok =
-          write_ok && WritePod(output, key) && WritePod(output, value_size) &&
-          WriteBytes(output, value.data(), value.size());
-      if (!write_ok) {
-        break;
+    } else if (online_store_ != nullptr) {
+      // Online admission rows are sized by the configured hint, which the
+      // generic BatchRead capacity does not know.
+      for (size_t i = 0; i < keys.size(); ++i) {
+        std::string value;
+        ReadValueByHandle(
+            (*handles)[i], value, nullptr, TableValueBytes(keys[i]));
+        if (!append_record(keys[i], value.data(), value.size())) {
+          write_ok = false;
+          break;
+        }
+      }
+    } else {
+      // One I/O batch per chunk instead of one synchronous read per row.
+      constexpr size_t kReadChunk = 4096;
+      std::vector<uint64_t> chunk_handles;
+      std::vector<ValueStore::ReadResult> results;
+      chunk_handles.reserve(kReadChunk);
+      for (size_t begin = 0; begin < keys.size(); begin += kReadChunk) {
+        const size_t end   = std::min(begin + kReadChunk, keys.size());
+        const size_t count = end - begin;
+        chunk_handles.assign(handles->begin() + begin, handles->begin() + end);
+        value_store_->BatchRead(chunk_handles, results);
+        if (results.size() != count) {
+          LOG(ERROR) << "KVEngine checkpoint read result size mismatch";
+          write_ok = false;
+          break;
+        }
+        for (size_t i = 0; i < count; ++i) {
+          const uint64_t key      = keys[begin + i];
+          const size_t expected   = TableValueBytes(key);
+          const auto& data        = results[i].data;
+          if (expected != 0 && data.size() < expected) {
+            LOG(ERROR)
+                << "KVEngine checkpoint read returned fewer bytes than the "
+                   "registered table value size: key="
+                << key;
+            write_ok = false;
+            break;
+          }
+          const size_t bytes = expected != 0 ? expected : data.size();
+          if (!append_record(key, data.data(), bytes)) {
+            write_ok = false;
+            break;
+          }
+        }
+        if (!write_ok)
+          break;
       }
     }
-    write_ok = write_ok && WritePod(output, checksum);
+    buffer.Append(&checksum, sizeof(checksum));
+    write_ok = write_ok && buffer.Flush();
     output.flush();
     write_ok = write_ok && output.good();
     output.close();
@@ -2644,23 +2749,6 @@ private:
     online_promoted_rows_ += count;
     ++online_exchange_batches_;
     migration_publish_time_.Record(publish_begin);
-  }
-
-  static bool WriteBytes(std::ofstream& output, const void* data, size_t size) {
-    if (size >
-        static_cast<size_t>((std::numeric_limits<std::streamsize>::max)())) {
-      return false;
-    }
-    if (size != 0) {
-      output.write(static_cast<const char*>(data),
-                   static_cast<std::streamsize>(size));
-    }
-    return output.good();
-  }
-
-  template <typename T>
-  static bool WritePod(std::ofstream& output, const T& value) {
-    return WriteBytes(output, &value, sizeof(value));
   }
 
   static bool ReadBytes(
