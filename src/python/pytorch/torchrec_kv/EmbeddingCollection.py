@@ -459,6 +459,9 @@ class RecStoreEmbeddingCollection(torch.nn.Module):
                 for idx, entry in enumerate(prepared)
                 if entry[5].numel() > 0 and entry[3] == self._master_config.name
             ]
+            # Keep `>= 1`: even a single non-empty feature is deduplicated
+            # before pull, which cuts H2D/pull volume, and routing it through
+            # the same fused path keeps one code path for all batch shapes.
             if len(fused_indices) >= 1:
                 if len(fused_indices) == 1:
                     combined_ids = prepared[fused_indices[0]][5]
