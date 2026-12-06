@@ -192,7 +192,7 @@ explicit DistributedGRPCParameterClient(json config);
   "distributed_client": {
     "num_shards": 3,
     "hash_method": "city_hash",
-    "max_keys_per_request": 500,
+    "max_keys_per_request": 16384,
     "servers": [
       {"host": "10.0.0.1", "port": 15000, "shard": 0},
       {"host": "10.0.0.2", "port": 15000, "shard": 1},

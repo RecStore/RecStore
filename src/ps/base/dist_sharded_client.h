@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -33,6 +35,13 @@
 using json = nlohmann::json;
 
 namespace recstore {
+
+// Per-request byte budget for shard RPCs. Both transports accept much more
+// (bRPC's -max_body_size defaults to 64 MiB, the gRPC channel and server are
+// configured unlimited), but keeping a single request below half of bRPC's
+// default guarantees headroom for the protobuf envelope and per-row offsets
+// even when embedding dims are large.
+inline constexpr int64_t kShardRpcPayloadBudgetBytes = 32 * 1024 * 1024;
 
 // ClientT is the single-shard client type (GRPCParameterClient /
 // BRPCParameterClient). It must expose GetParameter/PutParameter/
@@ -72,7 +81,7 @@ public:
     }
 
     num_shards_           = client_config["num_shards"].get<int>();
-    max_keys_per_request_ = client_config.value("max_keys_per_request", 500);
+    max_keys_per_request_ = client_config.value("max_keys_per_request", 16384);
     hash_method_          = client_config.value("hash_method", "city_hash");
     if (max_keys_per_request_ <= 0) {
       LOG(FATAL) << "Invalid max_keys_per_request: " << max_keys_per_request_
@@ -104,9 +113,6 @@ public:
                    << ") doesn't match num_shards (" << num_shards_ << ")";
     }
 
-    partitioned_key_buffer_.resize(num_shards_);
-    key_index_mapping_.resize(num_shards_);
-
     InitializeClients();
 
     LOG(INFO) << "Initialized Distributed" << transport_name_
@@ -117,6 +123,16 @@ public:
   ~DistributedShardedClient() override = default;
 
   int shard_count() const { return num_shards_; }
+
+  // Smallest payload slot across the underlying shard clients; each shard
+  // chunks its own commit, so the safest advertised value is the minimum.
+  size_t SparseGradientCommitPayloadLimit() const override {
+    size_t limit = std::numeric_limits<size_t>::max();
+    for (const auto& client : clients_) {
+      limit = std::min(limit, client->SparseGradientCommitPayloadLimit());
+    }
+    return limit == std::numeric_limits<size_t>::max() ? 0 : limit;
+  }
 
   // ---- Extended (non-virtual) API ----------------------------------------
 
@@ -215,65 +231,76 @@ public:
     xmh::Timer timer(std::string("Distributed") + transport_name_ +
                      "ParameterClient::GetParameter");
 
-    std::vector<std::vector<uint64_t>> partitioned_keys;
-    PartitionKeys(keys, partitioned_keys);
-    const int64_t D = values.shape(1);
+    const int64_t D         = values.shape(1);
+    const size_t chunk_keys = EffectiveChunkKeys(D);
 
-    std::vector<std::future<int>> futures;
-    std::vector<base::RecTensor> partitioned_results;
-    partitioned_results.reserve(static_cast<size_t>(num_shards_));
-    for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
-      partitioned_results.emplace_back(
+    // Single-shard fast path: every key is already in shard order, so skip
+    // partitioning, per-shard staging buffers and thread creation entirely.
+    if (num_shards_ == 1) {
+      const auto it = shard_to_client_index_.find(0);
+      if (it == shard_to_client_index_.end()) {
+        LOG(ERROR) << "No client found for shard 0";
+        return -1;
+      }
+      ClientT* client         = clients_[it->second].get();
+      float* dst              = values.data_as<float>();
+      const size_t total_keys = static_cast<size_t>(keys.Size());
+      for (size_t start = 0; start < total_keys; start += chunk_keys) {
+        const size_t rows = std::min(chunk_keys, total_keys - start);
+        base::ConstArray<uint64_t> key_chunk(keys.Data() + start, rows);
+        base::RecTensor chunk(dst + start * static_cast<size_t>(D),
+                              {static_cast<int64_t>(rows), D});
+        if (client->GetParameter(key_chunk, chunk) != 0) {
+          LOG(ERROR) << "Failed to get parameters from shard 0";
+          return -1;
+        }
+      }
+      return 0;
+    }
+
+    std::vector<std::vector<uint64_t>> partitioned_keys;
+    std::vector<std::vector<size_t>> key_index_mapping;
+    std::vector<int> active_shards;
+    PartitionKeys(keys, &partitioned_keys, &key_index_mapping, &active_shards);
+
+    std::vector<base::RecTensor> partitioned_results(
+        static_cast<size_t>(num_shards_));
+    for (int shard_id : active_shards) {
+      partitioned_results[shard_id] = base::RecTensor(
           std::vector<int64_t>{
               static_cast<int64_t>(partitioned_keys[shard_id].size()), D},
           base::DataType::FLOAT32);
     }
 
-    for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
-      if (partitioned_keys[shard_id].empty()) {
-        continue;
+    std::vector<char> shard_ok(static_cast<size_t>(num_shards_), 1);
+    RunShards(active_shards, [&](int shard_id) {
+      ClientT* client = clients_[shard_to_client_index_.at(shard_id)].get();
+      const auto& shard_keys_vec = partitioned_keys[shard_id];
+      float* shard_dst = partitioned_results[shard_id].data_as<float>();
+      for (size_t start = 0; start < shard_keys_vec.size();
+           start += chunk_keys) {
+        const size_t rows = std::min(chunk_keys, shard_keys_vec.size() - start);
+        base::ConstArray<uint64_t> shard_chunk(
+            shard_keys_vec.data() + start, rows);
+        base::RecTensor chunk(shard_dst + start * static_cast<size_t>(D),
+                              {static_cast<int64_t>(rows), D});
+        if (client->GetParameter(shard_chunk, chunk) != 0) {
+          shard_ok[shard_id] = 0;
+          return;
+        }
       }
+    });
 
-      auto it = shard_to_client_index_.find(shard_id);
-      if (it == shard_to_client_index_.end()) {
-        LOG(ERROR) << "No client found for shard " << shard_id;
-        return -1;
-      }
-
-      int client_index = it->second;
-      auto* client     = clients_[client_index].get();
-
-      futures.push_back(std::async(
-          std::launch::async, [=, &partitioned_keys, &partitioned_results]() {
-            const auto& shard_keys_vec = partitioned_keys[shard_id];
-            float* shard_dst = partitioned_results[shard_id].data_as<float>();
-            for (size_t start = 0; start < shard_keys_vec.size();
-                 start += static_cast<size_t>(max_keys_per_request_)) {
-              size_t end =
-                  std::min(start + static_cast<size_t>(max_keys_per_request_),
-                           shard_keys_vec.size());
-              base::ConstArray<uint64_t> shard_chunk(
-                  shard_keys_vec.data() + start, static_cast<int>(end - start));
-              base::RecTensor chunk(shard_dst + start * static_cast<size_t>(D),
-                                    {static_cast<int64_t>(end - start), D});
-              if (client->GetParameter(shard_chunk, chunk) != 0) {
-                return 0;
-              }
-            }
-            return 1;
-          }));
-    }
-
-    for (auto& future : futures) {
-      if (!future.get()) {
+    for (int shard_id : active_shards) {
+      if (!shard_ok[shard_id]) {
         LOG(ERROR) << "Failed to get parameters from one of the shards";
         return -1;
       }
     }
 
-    for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
+    for (int shard_id : active_shards) {
       ScatterEmbeddingRows(
-          partitioned_results[shard_id], key_index_mapping_[shard_id], values);
+          partitioned_results[shard_id], key_index_mapping[shard_id], values);
     }
 
 #ifdef ENABLE_PERF_REPORT
@@ -317,61 +344,68 @@ public:
     }
     std::memset(found, 0, static_cast<size_t>(num_rows));
 
-    const int64_t D = embedding_dim;
+    const int64_t D         = embedding_dim;
+    const size_t chunk_keys = EffectiveChunkKeys(D);
+
+    if (num_shards_ == 1) {
+      const auto it = shard_to_client_index_.find(0);
+      if (it == shard_to_client_index_.end()) {
+        LOG(ERROR) << "No client found for shard 0";
+        return false;
+      }
+      ClientT* client         = clients_[it->second].get();
+      const size_t total_keys = static_cast<size_t>(keys.Size());
+      for (size_t start = 0; start < total_keys; start += chunk_keys) {
+        const int64_t rows =
+            static_cast<int64_t>(std::min(chunk_keys, total_keys - start));
+        base::ConstArray<uint64_t> key_chunk(keys.Data() + start, rows);
+        if (!client->GetParameterFlatWithFound(
+                key_chunk, values + start * D, found + start, rows, D)) {
+          LOG(ERROR) << "Failed to get parameters with found mask from shard 0";
+          return false;
+        }
+      }
+      return true;
+    }
+
     std::vector<std::vector<uint64_t>> partitioned_keys;
-    PartitionKeys(keys, partitioned_keys);
+    std::vector<std::vector<size_t>> key_index_mapping;
+    std::vector<int> active_shards;
+    PartitionKeys(keys, &partitioned_keys, &key_index_mapping, &active_shards);
 
     std::vector<std::vector<float>> shard_values(
         static_cast<size_t>(num_shards_));
     std::vector<std::vector<uint8_t>> shard_found(
         static_cast<size_t>(num_shards_));
     std::vector<char> shard_ok(static_cast<size_t>(num_shards_), 1);
-
-    std::vector<std::future<void>> futures;
-    for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
+    for (int shard_id : active_shards) {
       const size_t rows = partitioned_keys[shard_id].size();
-      if (rows == 0) {
-        continue;
-      }
-      auto it = shard_to_client_index_.find(shard_id);
-      if (it == shard_to_client_index_.end()) {
-        LOG(ERROR) << "No client found for shard " << shard_id;
-        return false;
-      }
-
-      auto* client = clients_[it->second].get();
       shard_values[shard_id].assign(rows * static_cast<size_t>(D), 0.0f);
       shard_found[shard_id].assign(rows, 0);
-
-      futures.push_back(std::async(
-          std::launch::async,
-          [=, &partitioned_keys, &shard_values, &shard_found, &shard_ok]() {
-            const auto& shard_keys_vec = partitioned_keys[shard_id];
-            for (size_t start = 0; start < shard_keys_vec.size();
-                 start += static_cast<size_t>(max_keys_per_request_)) {
-              size_t end =
-                  std::min(start + static_cast<size_t>(max_keys_per_request_),
-                           shard_keys_vec.size());
-              const int chunk_rows = static_cast<int>(end - start);
-              base::ConstArray<uint64_t> shard_chunk(
-                  shard_keys_vec.data() + start, chunk_rows);
-              if (!client->GetParameterFlatWithFound(
-                      shard_chunk,
-                      shard_values[shard_id].data() + start * D,
-                      shard_found[shard_id].data() + start,
-                      chunk_rows,
-                      D)) {
-                shard_ok[shard_id] = 0;
-                return;
-              }
-            }
-          }));
     }
 
-    for (auto& future : futures) {
-      future.get();
-    }
-    for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
+    RunShards(active_shards, [&](int shard_id) {
+      ClientT* client = clients_[shard_to_client_index_.at(shard_id)].get();
+      const auto& shard_keys_vec = partitioned_keys[shard_id];
+      for (size_t start = 0; start < shard_keys_vec.size();
+           start += chunk_keys) {
+        const int64_t chunk_rows = static_cast<int64_t>(
+            std::min(chunk_keys, shard_keys_vec.size() - start));
+        base::ConstArray<uint64_t> shard_chunk(
+            shard_keys_vec.data() + start, chunk_rows);
+        if (!client->GetParameterFlatWithFound(
+                shard_chunk,
+                shard_values[shard_id].data() + start * D,
+                shard_found[shard_id].data() + start,
+                chunk_rows,
+                D)) {
+          shard_ok[shard_id] = 0;
+          return;
+        }
+      }
+    });
+
+    for (int shard_id : active_shards) {
       if (!shard_ok[shard_id]) {
         LOG(ERROR) << "Failed to get parameters with found mask from shard "
                    << shard_id;
@@ -379,8 +413,8 @@ public:
       }
     }
 
-    for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
-      const auto& indices  = key_index_mapping_[shard_id];
+    for (int shard_id : active_shards) {
+      const auto& indices  = key_index_mapping[shard_id];
       const auto& src      = shard_values[shard_id];
       const auto& src_mask = shard_found[shard_id];
       for (size_t i = 0; i < indices.size(); ++i) {
@@ -403,60 +437,72 @@ public:
       return 0;
     }
 
-    std::vector<std::vector<uint64_t>> partitioned_keys;
-    PartitionKeys(keys, partitioned_keys);
-    const int64_t D = values.shape(1);
+    const int64_t D         = values.shape(1);
+    const size_t chunk_keys = EffectiveChunkKeys(D);
 
-    std::vector<base::RecTensor> partitioned_values;
-    partitioned_values.reserve(static_cast<size_t>(num_shards_));
-    for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
-      partitioned_values.emplace_back(
-          std::vector<int64_t>{
-              static_cast<int64_t>(key_index_mapping_[shard_id].size()), D},
-          base::DataType::FLOAT32);
-      GatherEmbeddingRows(
-          values, key_index_mapping_[shard_id], partitioned_values[shard_id]);
-    }
-
-    std::vector<std::future<int>> futures;
-    for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
-      if (partitioned_keys[shard_id].empty()) {
-        continue;
-      }
-
-      auto it = shard_to_client_index_.find(shard_id);
+    if (num_shards_ == 1) {
+      const auto it = shard_to_client_index_.find(0);
       if (it == shard_to_client_index_.end()) {
-        LOG(ERROR) << "No client found for shard " << shard_id;
+        LOG(ERROR) << "No client found for shard 0";
         return -1;
       }
-
-      int client_index = it->second;
-      auto* client     = clients_[client_index].get();
-
-      futures.push_back(std::async(
-          std::launch::async, [=, &partitioned_keys, &partitioned_values]() {
-            const auto& shard_keys_vec = partitioned_keys[shard_id];
-            float* shard_src = partitioned_values[shard_id].data_as<float>();
-            for (size_t start = 0; start < shard_keys_vec.size();
-                 start += static_cast<size_t>(max_keys_per_request_)) {
-              size_t end =
-                  std::min(start + static_cast<size_t>(max_keys_per_request_),
-                           shard_keys_vec.size());
-              base::ConstArray<uint64_t> shard_chunk(
-                  shard_keys_vec.data() + start, static_cast<int>(end - start));
-              base::RecTensor value_chunk(
-                  shard_src + start * static_cast<size_t>(D),
-                  {static_cast<int64_t>(end - start), D});
-              if (client->PutParameter(shard_chunk, value_chunk) != 0) {
-                return 0;
-              }
-            }
-            return 1;
-          }));
+      ClientT* client = clients_[it->second].get();
+      // data() exposes the mutable view even on a const tensor; the shard
+      // client only reads these rows.
+      float* src              = static_cast<float*>(values.data());
+      const size_t total_keys = static_cast<size_t>(keys.Size());
+      for (size_t start = 0; start < total_keys; start += chunk_keys) {
+        const int64_t rows =
+            static_cast<int64_t>(std::min(chunk_keys, total_keys - start));
+        base::ConstArray<uint64_t> key_chunk(keys.Data() + start, rows);
+        base::RecTensor value_chunk(
+            src + start * static_cast<size_t>(D), {rows, D});
+        if (client->PutParameter(key_chunk, value_chunk) != 0) {
+          LOG(ERROR) << "Failed to put parameters to shard 0";
+          return -1;
+        }
+      }
+      return 0;
     }
 
-    for (auto& future : futures) {
-      if (future.get() != 1) {
+    std::vector<std::vector<uint64_t>> partitioned_keys;
+    std::vector<std::vector<size_t>> key_index_mapping;
+    std::vector<int> active_shards;
+    PartitionKeys(keys, &partitioned_keys, &key_index_mapping, &active_shards);
+
+    std::vector<base::RecTensor> partitioned_values(
+        static_cast<size_t>(num_shards_));
+    for (int shard_id : active_shards) {
+      partitioned_values[shard_id] = base::RecTensor(
+          std::vector<int64_t>{
+              static_cast<int64_t>(key_index_mapping[shard_id].size()), D},
+          base::DataType::FLOAT32);
+      GatherEmbeddingRows(
+          values, key_index_mapping[shard_id], partitioned_values[shard_id]);
+    }
+
+    std::vector<char> shard_ok(static_cast<size_t>(num_shards_), 1);
+    RunShards(active_shards, [&](int shard_id) {
+      ClientT* client = clients_[shard_to_client_index_.at(shard_id)].get();
+      const auto& shard_keys_vec = partitioned_keys[shard_id];
+      float* shard_src = partitioned_values[shard_id].data_as<float>();
+      for (size_t start = 0; start < shard_keys_vec.size();
+           start += chunk_keys) {
+        const int64_t rows = static_cast<int64_t>(
+            std::min(chunk_keys, shard_keys_vec.size() - start));
+        base::ConstArray<uint64_t> shard_chunk(
+            shard_keys_vec.data() + start, rows);
+        base::RecTensor value_chunk(
+            shard_src + start * static_cast<size_t>(D), {rows, D});
+        if (client->PutParameter(shard_chunk, value_chunk) != 0) {
+          shard_ok[shard_id] = 0;
+          return;
+        }
+      }
+    });
+
+    for (int shard_id : active_shards) {
+      if (!shard_ok[shard_id]) {
         LOG(ERROR) << "Failed to put parameters to one of the shards";
         return -1;
       }
@@ -489,61 +535,74 @@ public:
       return 0;
     }
 
-    std::vector<std::vector<uint64_t>> partitioned_keys;
-    PartitionKeys(keys, partitioned_keys);
-    const int64_t D = grads.shape(1);
+    const int64_t D         = grads.shape(1);
+    const size_t chunk_keys = EffectiveChunkKeys(D);
 
-    std::vector<base::RecTensor> partitioned_grads;
-    partitioned_grads.reserve(static_cast<size_t>(num_shards_));
-    for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
-      partitioned_grads.emplace_back(
-          std::vector<int64_t>{
-              static_cast<int64_t>(key_index_mapping_[shard_id].size()), D},
-          base::DataType::FLOAT32);
-      GatherEmbeddingRows(
-          grads, key_index_mapping_[shard_id], partitioned_grads[shard_id]);
-    }
-
-    std::vector<std::future<int>> futures;
-    for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
-      if (partitioned_keys[shard_id].empty()) {
-        continue;
-      }
-
-      auto it = shard_to_client_index_.find(shard_id);
+    if (num_shards_ == 1) {
+      const auto it = shard_to_client_index_.find(0);
       if (it == shard_to_client_index_.end()) {
-        LOG(ERROR) << "No client found for shard " << shard_id;
+        LOG(ERROR) << "No client found for shard 0";
         return -1;
       }
-      int client_index = it->second;
-      auto* client     = clients_[client_index].get();
-
-      futures.push_back(std::async(
-          std::launch::async, [=, &partitioned_keys, &partitioned_grads]() {
-            const auto& shard_keys_vec = partitioned_keys[shard_id];
-            float* shard_src = partitioned_grads[shard_id].data_as<float>();
-            for (size_t start = 0; start < shard_keys_vec.size();
-                 start += static_cast<size_t>(max_keys_per_request_)) {
-              size_t end =
-                  std::min(start + static_cast<size_t>(max_keys_per_request_),
-                           shard_keys_vec.size());
-              base::ConstArray<uint64_t> shard_chunk(
-                  shard_keys_vec.data() + start, static_cast<int>(end - start));
-              base::RecTensor grad_chunk(
-                  shard_src + start * static_cast<size_t>(D),
-                  {static_cast<int64_t>(end - start), D});
-              if (client->UpdateParameter(
-                      table_name, shard_chunk, grad_chunk, learning_rate) !=
-                  0) {
-                return -1;
-              }
-            }
-            return 0;
-          }));
+      ClientT* client = clients_[it->second].get();
+      // data() exposes the mutable view even on a const tensor; the shard
+      // client only reads these rows.
+      float* src              = static_cast<float*>(grads.data());
+      const size_t total_keys = static_cast<size_t>(keys.Size());
+      for (size_t start = 0; start < total_keys; start += chunk_keys) {
+        const int64_t rows =
+            static_cast<int64_t>(std::min(chunk_keys, total_keys - start));
+        base::ConstArray<uint64_t> key_chunk(keys.Data() + start, rows);
+        base::RecTensor grad_chunk(
+            src + start * static_cast<size_t>(D), {rows, D});
+        if (client->UpdateParameter(
+                table_name, key_chunk, grad_chunk, learning_rate) != 0) {
+          LOG(ERROR) << "Failed to update parameters on shard 0";
+          return -1;
+        }
+      }
+      return 0;
     }
 
-    for (auto& future : futures) {
-      if (future.get() != 0) {
+    std::vector<std::vector<uint64_t>> partitioned_keys;
+    std::vector<std::vector<size_t>> key_index_mapping;
+    std::vector<int> active_shards;
+    PartitionKeys(keys, &partitioned_keys, &key_index_mapping, &active_shards);
+
+    std::vector<base::RecTensor> partitioned_grads(
+        static_cast<size_t>(num_shards_));
+    for (int shard_id : active_shards) {
+      partitioned_grads[shard_id] = base::RecTensor(
+          std::vector<int64_t>{
+              static_cast<int64_t>(key_index_mapping[shard_id].size()), D},
+          base::DataType::FLOAT32);
+      GatherEmbeddingRows(
+          grads, key_index_mapping[shard_id], partitioned_grads[shard_id]);
+    }
+
+    std::vector<char> shard_ok(static_cast<size_t>(num_shards_), 1);
+    RunShards(active_shards, [&](int shard_id) {
+      ClientT* client = clients_[shard_to_client_index_.at(shard_id)].get();
+      const auto& shard_keys_vec = partitioned_keys[shard_id];
+      float* shard_src           = partitioned_grads[shard_id].data_as<float>();
+      for (size_t start = 0; start < shard_keys_vec.size();
+           start += chunk_keys) {
+        const int64_t rows = static_cast<int64_t>(
+            std::min(chunk_keys, shard_keys_vec.size() - start));
+        base::ConstArray<uint64_t> shard_chunk(
+            shard_keys_vec.data() + start, rows);
+        base::RecTensor grad_chunk(
+            shard_src + start * static_cast<size_t>(D), {rows, D});
+        if (client->UpdateParameter(
+                table_name, shard_chunk, grad_chunk, learning_rate) != 0) {
+          shard_ok[shard_id] = 0;
+          return;
+        }
+      }
+    });
+
+    for (int shard_id : active_shards) {
+      if (!shard_ok[shard_id]) {
         LOG(ERROR) << "Failed to update parameters on one of the shards";
         return -1;
       }
@@ -558,28 +617,47 @@ public:
                                const base::RecTensor& grads) override {
     std::vector<std::vector<uint64_t>> shard_keys(clients_.size());
     std::vector<std::vector<size_t>> indices(clients_.size());
-    for (size_t i = 0; i < keys.Size(); ++i) {
-      const auto client = shard_to_client_index_.at(GetShardId(keys[i]));
-      shard_keys[client].push_back(keys[i]);
-      indices[client].push_back(i);
+    const size_t total_keys = static_cast<size_t>(keys.Size());
+    for (size_t i = 0; i < total_keys; ++i) {
+      const int shard_id   = GetShardId(keys[i]);
+      const auto client_it = shard_to_client_index_.find(shard_id);
+      if (client_it == shard_to_client_index_.end()) {
+        LOG(ERROR) << "No client found for shard " << shard_id;
+        return -1;
+      }
+      shard_keys[client_it->second].push_back(keys[i]);
+      indices[client_it->second].push_back(i);
     }
-    int64_t committed = std::numeric_limits<int64_t>::max();
-    // Every shard receives an end marker, including shards with no rows.
+
+    // Every shard receives an end marker, including shards with no rows, so
+    // this always fans out to all clients rather than only active shards.
+    // Chunks inside one shard stay ordered (the single-shard client sends them
+    // serially); the fan-out is across shards only.
+    std::vector<int64_t> committed(clients_.size(), 0);
+    std::vector<int> all_clients(clients_.size());
     for (size_t i = 0; i < clients_.size(); ++i) {
-      base::RecTensor part({static_cast<int64_t>(indices[i].size()), h.dim},
-                           base::DataType::FLOAT32);
-      if (!indices[i].empty())
-        GatherEmbeddingRows(grads, indices[i], part);
-      committed = std::min(
-          committed,
-          clients_[i]->SparseGradientCommit(
-              table,
-              h,
-              base::ConstArray<uint64_t>(
-                  shard_keys[i].data(), shard_keys[i].size()),
-              part));
+      all_clients[i] = static_cast<int>(i);
     }
-    return committed;
+    RunShards(all_clients, [&](int client_index) {
+      base::RecTensor part(
+          {static_cast<int64_t>(indices[client_index].size()), h.dim},
+          base::DataType::FLOAT32);
+      if (!indices[client_index].empty()) {
+        GatherEmbeddingRows(grads, indices[client_index], part);
+      }
+      committed[client_index] = clients_[client_index]->SparseGradientCommit(
+          table,
+          h,
+          base::ConstArray<uint64_t>(
+              shard_keys[client_index].data(), shard_keys[client_index].size()),
+          part);
+    });
+
+    int64_t result = std::numeric_limits<int64_t>::max();
+    for (int64_t step : committed) {
+      result = std::min(result, step);
+    }
+    return result;
   }
 
   int InitEmbeddingTable(
@@ -637,7 +715,8 @@ public:
 
     std::vector<std::vector<uint64_t>> shard_keys(num_shards_);
     std::vector<std::vector<size_t>> shard_indices(num_shards_);
-    for (size_t i = 0; i < keys.Size(); ++i) {
+    const size_t total_keys = static_cast<size_t>(keys.Size());
+    for (size_t i = 0; i < total_keys; ++i) {
       const int shard_id = GetShardId(keys[i]);
       shard_keys[shard_id].push_back(keys[i]);
       shard_indices[shard_id].push_back(i);
@@ -663,11 +742,10 @@ public:
       shard_state.client_index     = it->second;
       shard_state.original_indices = std::move(shard_indices[shard_id]);
 
-      const auto& skeys = shard_keys[shard_id];
-      for (size_t start = 0; start < skeys.size();
-           start += static_cast<size_t>(max_keys_per_request_)) {
-        size_t end = std::min(
-            start + static_cast<size_t>(max_keys_per_request_), skeys.size());
+      const auto& skeys       = shard_keys[shard_id];
+      const size_t chunk_keys = EffectiveChunkKeys(0);
+      for (size_t start = 0; start < skeys.size(); start += chunk_keys) {
+        size_t end = std::min(start + chunk_keys, skeys.size());
         base::ConstArray<uint64_t> chunk(
             skeys.data() + start, static_cast<int>(end - start));
         uint64_t child_prefetch_id =
@@ -914,25 +992,80 @@ private:
     }
   }
 
-  void
-  PartitionKeys(const base::ConstArray<uint64_t>& keys,
-                std::vector<std::vector<uint64_t>>& partitioned_keys) const {
-    for (auto& partition : partitioned_key_buffer_) {
-      partition.clear();
+  // Maximum keys one shard RPC may carry. max_keys_per_request_ is the hard
+  // cap; the byte budget additionally shrinks the chunk for large embedding
+  // dims so a single body never approaches bRPC's 64 MiB default. dim <= 0
+  // means the caller does not know the row width and only the hard cap
+  // applies.
+  size_t EffectiveChunkKeys(int64_t dim) const {
+    if (dim <= 0) {
+      return static_cast<size_t>(max_keys_per_request_);
     }
-    for (auto& mapping : key_index_mapping_) {
-      mapping.clear();
+    const int64_t row_bytes =
+        static_cast<int64_t>(16) + dim * static_cast<int64_t>(sizeof(float));
+    const int64_t by_bytes =
+        std::max<int64_t>(1, kShardRpcPayloadBudgetBytes / row_bytes);
+    return static_cast<size_t>(
+        std::min<int64_t>(max_keys_per_request_, by_bytes));
+  }
+
+  // Routes each key to its shard. Buffers belong to the caller so concurrent
+  // calls on one client never share mutable partition state.
+  void PartitionKeys(const base::ConstArray<uint64_t>& keys,
+                     std::vector<std::vector<uint64_t>>* partitioned_keys,
+                     std::vector<std::vector<size_t>>* key_index_mapping,
+                     std::vector<int>* active_shards) const {
+    partitioned_keys->assign(static_cast<size_t>(num_shards_), {});
+    key_index_mapping->assign(static_cast<size_t>(num_shards_), {});
+    active_shards->clear();
+
+    const size_t total_keys = static_cast<size_t>(keys.Size());
+    for (size_t i = 0; i < total_keys; ++i) {
+      const uint64_t key = keys[i];
+      const int shard_id = GetShardId(key);
+      if ((*partitioned_keys)[shard_id].empty()) {
+        active_shards->push_back(shard_id);
+      }
+      (*partitioned_keys)[shard_id].push_back(key);
+      (*key_index_mapping)[shard_id].push_back(i);
     }
+  }
 
-    for (size_t i = 0; i < keys.Size(); ++i) {
-      uint64_t key = keys[i];
-      int shard_id = GetShardId(key);
-
-      partitioned_key_buffer_[shard_id].push_back(key);
-      key_index_mapping_[shard_id].push_back(i);
+  // Runs fn(shard_id) for every shard in `shards`, executing the first shard
+  // on the caller thread and at most one std::async worker per remaining
+  // shard. A single shard therefore never creates a thread. Exceptions from
+  // any shard are captured, every other shard is still allowed to finish, and
+  // the first error is rethrown afterwards.
+  template <typename Fn>
+  static void RunShards(const std::vector<int>& shards, const Fn& fn) {
+    if (shards.empty()) {
+      return;
     }
-
-    partitioned_keys = partitioned_key_buffer_;
+    std::vector<std::future<void>> futures;
+    futures.reserve(shards.size() - 1);
+    for (size_t i = 1; i < shards.size(); ++i) {
+      const int shard_id = shards[i];
+      futures.push_back(
+          std::async(std::launch::async, [&fn, shard_id] { fn(shard_id); }));
+    }
+    std::exception_ptr first_error;
+    try {
+      fn(shards.front());
+    } catch (...) {
+      first_error = std::current_exception();
+    }
+    for (auto& future : futures) {
+      try {
+        future.get();
+      } catch (...) {
+        if (!first_error) {
+          first_error = std::current_exception();
+        }
+      }
+    }
+    if (first_error) {
+      std::rethrow_exception(first_error);
+    }
   }
 
   const char* transport_name_;
@@ -949,10 +1082,6 @@ private:
 
   // Logical shard id -> index in clients_.
   std::unordered_map<int, int> shard_to_client_index_;
-
-  // Partition buffers (reused).
-  mutable std::vector<std::vector<uint64_t>> partitioned_key_buffer_;
-  mutable std::vector<std::vector<size_t>> key_index_mapping_;
 
   std::mutex prefetch_mu_;
   std::unordered_map<uint64_t, std::shared_ptr<DistPrefetchState>>

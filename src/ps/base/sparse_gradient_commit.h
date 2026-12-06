@@ -23,6 +23,12 @@ namespace recstore {
 // Fixed embedding width shared by the v4 exact-owner replacement wire format.
 inline constexpr size_t kCanonicalSparseDim = 128;
 
+// RPC transports (bRPC, gRPC) accept one sparse commit packet per request. A
+// 16 MiB packet holds ~32K rows at dim 128, so a 20K-row step is a single RPC
+// instead of dozens of 256 KiB slices, while staying far below bRPC's default
+// 64 MiB -max_body_size.
+inline constexpr size_t kSparseGradientCommitPayloadLimit = 16 * 1024 * 1024;
+
 // Byte-unaligned finite scan over wire payloads (v4 rejects nonfinite rows).
 inline bool CanonicalAllFinite(const void* values, size_t count) {
   const auto* bytes = static_cast<const char*>(values);

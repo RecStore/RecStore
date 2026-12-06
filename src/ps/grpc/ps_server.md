@@ -299,7 +299,7 @@ gRPC / bRPC 的 `ParameterServiceImpl` / `BRPCParameterServiceImpl` 不直接碰
   "distributed_client": {
     "num_shards": 2,
     "hash_method": "city_hash",
-    "max_keys_per_request": 500,
+    "max_keys_per_request": 16384,
     "servers": [
       {"host": "127.0.0.1", "port": 15000, "shard": 0},
       {"host": "127.0.0.1", "port": 15001, "shard": 1}
@@ -313,9 +313,11 @@ gRPC / bRPC 的 `ParameterServiceImpl` / `BRPCParameterServiceImpl` 不直接碰
 | `servers` | 数组 | （必填） | 每项含 `host`、`port`、`shard`；`shard` 为逻辑分片号，用于与 `GetShardId` 结果对应。 |
 | `num_shards` | 整数 | （必填） | 参与取模的分片数；与 `servers` 条数不一致时仅打 **WARNING**。 |
 | `hash_method` | 字符串 | `"city_hash"` | `"city_hash"` → `GetHash(key) % num_shards_`（`base/hash.h`）；`"simple_mod"` → `key % num_shards_`。 |
-| `max_keys_per_request` | 整数 | `500` | **每个 shard 上**累计 key 超过该值时会 **截断** 该 shard 的 key 列表并打 WARNING（可能丢请求内部分 key，部署时需调大或控制批量）。 |
+| `max_keys_per_request` | 整数 | `16384` | 发往单个 shard 的每个 RPC 最多携带的 key 数；超出时按序切块，块内顺序保留，多个分片之间并行。显式配置的小值仍会生效（用于测试/限制单请求大小）。 |
 
-路由约定：`shard_id = f(key) % num_shards`，其中 `f` 由 `hash_method` 决定。Get / Put / Update 均先 **`PartitionKeys`**，再对非空分片并发调用底层单机客户端，最后用 **`key_index_mapping_`** 把各分片结果填回**与输入 keys 相同顺序**的输出。
+路由约定：`shard_id = f(key) % num_shards`，其中 `f` 由 `hash_method` 决定。Get / Put / Update 先 `PartitionKeys` 得到每个分片的 key 及原始下标，再对非空分片并发调用底层单机客户端，最后按原始下标写回**与输入 keys 相同顺序**的输出。只有一个分片有数据时直接在调用线程执行；`num_shards == 1` 时跳过分区与搬运，直接按块读写调用方缓冲区。
+
+单个 RPC 的 key 数取 `max_keys_per_request` 与字节预算（约 32 MiB / 行字节数）的较小值，避免大 embedding 维触达 bRPC 默认 64 MiB 的请求体上限。
 
 ---
 
@@ -339,38 +341,38 @@ gRPC / bRPC 的 `ParameterServiceImpl` / `BRPCParameterServiceImpl` 不直接碰
 
 | 方法 | 分布式行为概要 |
 |------|----------------|
-| `GetParameter(keys, float*)` | 先 `GetParameter(keys, &vector<vector<float>>)`，再合并到连续 `float` 缓冲（假定各 shard 返回的 embedding 维一致）。 |
-| `AsyncGetParameter` | 当前直接转调同步 `GetParameter(keys, float*)`。 |
-| `PutParameter(keys, values)` | 按 shard 拆分 keys 与 `vector<vector<float>>`，`std::async` 并行 `client->PutParameter`；任一分片返回非 `1` 则整体失败。 |
-| `UpdateParameter` / `UpdateParameterFlat` | 按 shard 拆分 key 与梯度行，并行 `UpdateParameter`；`Flat` 先展开为 `vector<vector<float>>` 再复用同一逻辑。 |
-| `InitEmbeddingTable(table, config)` | **广播**：对每个 `clients_[i]` 异步调用 `InitEmbeddingTable`（**每个 shard 上都建同名表**），任一分片非 0 则返回 -1。 |
-| `Command(PSCommand)` | **广播**：每个底层 client 异步 `Command(command)`，仅 `wait` 不汇总错误。 |
-
+| `GetParameter(keys, values)` | 按 shard 分区后并发读，再按原始下标写回 `values`。 |
+| `GetParameterFlatWithFound(keys, values, found, rows, dim)` | 同上，并回填每行的命中掩码。 |
+| `PutParameter(keys, values)` | 按 shard 分区并 gather 对应行后并发写，任一分片失败则返回 -1。 |
+| `UpdateParameter(table, keys, grads, lr)` | 按 shard 分区并 gather 梯度行后并发更新。 |
+| `SparseGradientCommit(table, h, keys, grads)` | 按 shard 分区梯度并**并发**提交；空分片也发送一个空包作为 end marker；返回各分片 committed step 的最小值（负错误码原样透传）。 |
+| `InitEmbeddingTable(table, config)` | **广播**：每个 shard 都建同名表，任一失败或 tag 不一致则返回 -1。 |
+| `Command(PSCommand)` | **广播**：每个底层 client 异步 `Command(command)`，仅等待完成。 |
 
 **扩展接口（头文件中声明，非 `BasePSClient` 虚函数）**
 
 | 方法 | 说明 |
 |------|------|
-| `bool GetParameter(keys, vector<vector<float>>* values)` | 分布式读的主实现路径；内部 `PartitionKeys` + 并行 RPC + `MergeResults`。 |
 | `int shard_count() const` | 返回构造时的 `num_shards_`。 |
 | `bool ClearPS()` | 对所有 shard 异步 `ClearPS()`，**全部 true** 才返回 `true`。 |
-| `bool LoadFakeData(int64_t n)` / `bool DumpFakeData(int64_t n)` | 各 shard 各调一遍（压测带宽；语义为「每节点都跑一遍」）。 |
+| `bool LoadFakeData(int64_t n)` / `bool DumpFakeData(int64_t n)` | 各 shard 各调一遍。 |
 | `bool LoadCkpt(model_paths, emb_paths)` | 各 shard 并行 `LoadCkpt`；全成功才 `true`。 |
 
 **私有辅助（实现思路，不对外）**
 
 - `GetShardId(uint64_t key) const`：哈希或取模得到 `0 .. num_shards_-1`。
-- `PartitionKeys(keys, partitioned_keys)`：填充 `partitioned_key_buffer_` 与 `key_index_mapping_[shard]`（原始 key 在请求中的下标），并施加 **`max_keys_per_request_` 截断**。
-- `MergeResults` / `MergeResultsToArray`：按 `key_index_mapping_` 把各 shard 的 `vector<vector<float>>` 写回全局顺序。
+- `PartitionKeys(keys, keys_by_shard, indices_by_shard, active_shards)`：写入调用方提供的局部缓冲区，不在客户端实例上保留可变状态，因此同一实例可被多线程并发调用。
+- `EffectiveChunkKeys(dim)`：`max_keys_per_request` 与字节预算的较小值。
+- `RunShards(shards, fn)`：第一个分片在调用线程执行，其余分片各由一个 `std::async` 执行；单分片或多分片中只有一个活跃分片时不创建线程。
 
 ---
 
 ### 6.5 客户端侧实现要点
 
 1. **单 key 归属唯一 shard**：任意 key 只发往一个 `GRPCParameterClient` / `BRPCParameterClient`，避免双写。
-2. **并行度**：按 shard 维度 `std::async(std::launch::async, ...)`，空分片跳过；无全局锁，依赖底层 stub/channel 线程安全。
-3. **顺序恢复**：分片返回的向量顺序与发往该分片的子 key 顺序一致；通过 `key_index_mapping_[shard][i] → original_index` 写回 `values[original_index]`。
-4. **与单机 API 返回值约定一致**：例如 Put 期望子客户端返回 `1` 表示成功（与单机 `GRPCParameterClient::PutParameter` 约定一致），否则分布式 Put 报失败。
+2. **并行度**：按 shard 维度并发，空分片跳过。`BRPCParameterClient` 的 Get/Put/Update/Exchange 全部使用每次调用的局部 request/controller/stub，channel 本身线程安全；`GRPCParameterClient` 的 Get 使用每次调用的局部请求缓冲与 CompletionQueue（stub 线程安全），因此同一分片客户端可被并发调用。
+3. **分片内顺序**：单个分片超过 `max_keys_per_request` 时按序切块并**串行**发送，保证 `SparseGradientCommit` 的 chunk 顺序。
+4. **顺序恢复**：分片返回的行顺序与发往该分片的子 key 顺序一致；用 `indices_by_shard[shard][i] → original_index` 写回 `values[original_index]`。
 
 
 ---
