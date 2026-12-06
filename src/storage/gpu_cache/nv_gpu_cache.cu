@@ -268,6 +268,13 @@ __global__ void update_kernel_overflow_ignore(ref_counter_type* global_counter,
 #ifdef LIBCUDACXX_VERSION
 // Kernel to read from cache
 // Also update locality information for touched slot
+//
+// Serialization invariant: every launch goes through gpu::WithCache, which
+// holds g_mu and chains cudaStreamWaitEvent on the previous cache operation,
+// so no replace/insert/update/sgd kernel can run on the GPU concurrently with
+// this one. The set is therefore read-only here and the per-set warp lock is
+// not needed. The only write is slot_counter[found_offset], which every warp
+// fills with the same global counter value read inside this kernel.
 template <typename key_type, typename ref_counter_type, typename atomic_ref_counter_type,
           typename slabset, typename set_hasher, typename slab_hasher, typename mutex,
           key_type empty_key, int set_associativity, int warp_size>
@@ -327,9 +334,6 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
 
     // Working queue before task started
     const unsigned old_active_mask = active_mask;
-
-    // Lock the slabset before operating the slabset
-    warp_lock_mutex<mutex, warp_size>(warp_tile, set_mutex[next_set]);
 
     // The warp-level inner loop: finish a single task in the work queue
     while (active_mask == old_active_mask) {
@@ -393,9 +397,6 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
       counter++;
       next_slab = (next_slab + 1) % set_associativity;
     }
-
-    // Unlock the slabset after operating the slabset
-    warp_unlock_mutex<mutex, warp_size>(warp_tile, set_mutex[next_set]);
   }
 
   // After warp_tile complete the working queue, save the result for output
@@ -414,6 +415,13 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
 #else
 // Kernel to read from cache
 // Also update locality information for touched slot
+//
+// Serialization invariant: every launch goes through gpu::WithCache, which
+// holds g_mu and chains cudaStreamWaitEvent on the previous cache operation,
+// so no replace/insert/update/sgd kernel can run on the GPU concurrently with
+// this one. The set is read-only here, so the per-set warp lock is not needed;
+// the only write is slot_counter[found_offset], which every warp fills with
+// the same global counter value read inside this kernel.
 template <typename key_type, typename ref_counter_type, typename slabset, typename set_hasher,
           typename slab_hasher, key_type empty_key, int set_associativity, int warp_size>
 __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_values,
@@ -472,9 +480,6 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
 
     // Working queue before task started
     const unsigned old_active_mask = active_mask;
-
-    // Lock the slabset before operating the slabset
-    warp_lock_mutex<warp_size>(warp_tile, set_mutex[next_set]);
 
     // The warp-level inner loop: finish a single task in the work queue
     while (active_mask == old_active_mask) {
@@ -538,9 +543,6 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
       counter++;
       next_slab = (next_slab + 1) % set_associativity;
     }
-
-    // Unlock the slabset after operating the slabset
-    warp_unlock_mutex<warp_size>(warp_tile, set_mutex[next_set]);
   }
 
   // After warp_tile complete the working queue, save the result for output
