@@ -317,7 +317,7 @@ gRPC / bRPC 的 `ParameterServiceImpl` / `BRPCParameterServiceImpl` 不直接碰
 
 路由约定：`shard_id = f(key) % num_shards`，其中 `f` 由 `hash_method` 决定。Get / Put / Update 先 `PartitionKeys` 得到每个分片的 key 及原始下标，再对非空分片并发调用底层单机客户端，最后按原始下标写回**与输入 keys 相同顺序**的输出。只有一个分片有数据时直接在调用线程执行；`num_shards == 1` 时跳过分区与搬运，直接按块读写调用方缓冲区。
 
-单个 RPC 的 key 数取 `max_keys_per_request` 与字节预算（约 32 MiB / 行字节数）的较小值，避免大 embedding 维触达 bRPC 默认 64 MiB 的请求体上限。
+单个 RPC 的 key 数取 `max_keys_per_request` 与字节预算（约 1 MiB / 行字节数）的较小值，避免大 embedding 维触达 bRPC 默认 64 MiB 的请求体上限。
 
 ---
 
