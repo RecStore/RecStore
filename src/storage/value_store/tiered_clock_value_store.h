@@ -70,7 +70,6 @@ public:
   }
 
   uint64_t Alloc(size_t size) override {
-    std::lock_guard<std::mutex> alloc_lock(alloc_mutex_);
     if (fixed_)
       throw std::invalid_argument("CLOCK static placement requires a key");
     const size_t shard_id =
@@ -96,7 +95,6 @@ public:
   }
 
   uint64_t AllocAndWrite(uint64_t key, const void* data, size_t size) override {
-    std::lock_guard<std::mutex> alloc_lock(alloc_mutex_);
     ValidateSize(key, size);
     const size_t shard_id = key % shards_.size();
     Shard& shard          = shards_[shard_id];
@@ -141,10 +139,11 @@ public:
       ValidateSize(keys[i], specs[i].size);
 
     struct Item {
-      uint64_t key          = 0;
-      const WriteSpec* spec = nullptr;
-      uint64_t handle       = kValueHandleNone;
-      bool resolved         = false;
+      uint64_t key            = 0;
+      const WriteSpec* spec   = nullptr;
+      uint64_t handle         = kValueHandleNone;
+      uint64_t created_handle = kValueHandleNone;
+      bool resolved           = false;
     };
     std::vector<Item> items;
     std::vector<std::vector<size_t>> positions;
@@ -154,7 +153,8 @@ public:
     for (size_t i = 0; i < keys.size(); ++i) {
       auto [found, inserted] = item_of_key.emplace(keys[i], items.size());
       if (inserted) {
-        items.push_back({keys[i], &specs[i], kValueHandleNone, false});
+        items.push_back(
+            {keys[i], &specs[i], kValueHandleNone, kValueHandleNone, false});
         positions.emplace_back();
       } else {
         // Last write wins for a repeated key, but every position gets the same
@@ -164,11 +164,6 @@ public:
       positions[found->second].push_back(i);
     }
 
-    // Serialize key creation with the single-value allocators. Batch payload
-    // writes still run under per-entry locks, which those paths also honor, so
-    // this only closes the create/publish window rather than the I/O window.
-    std::unique_lock<std::mutex> alloc_lock(alloc_mutex_);
-    std::vector<Entry*> created_entries;
     for (;;) {
       std::vector<size_t> pending;
       for (size_t i = 0; i < items.size(); ++i)
@@ -178,7 +173,6 @@ public:
         break;
 
       std::vector<Entry*> entries(items.size(), nullptr);
-      std::vector<char> existed(items.size(), 0);
       std::vector<size_t> shard_ids;
       shard_ids.reserve(pending.size());
       for (size_t i : pending)
@@ -192,31 +186,44 @@ public:
         shard_locks.emplace_back(shards_[shard].mutex);
 
       std::vector<std::unique_lock<ValueMutex>> created_locks;
-      for (size_t i : pending) {
-        const size_t shard_id = items[i].key % shards_.size();
-        Shard& shard          = shards_[shard_id];
-        const auto found      = shard.keys.find(items[i].key);
-        if (found != shard.keys.end()) {
-          entries[i]      = Locate(found->second);
-          items[i].handle = found->second;
-          existed[i]      = 1;
-          continue;
+      std::vector<size_t> pass_created;
+      try {
+        for (size_t i : pending) {
+          const size_t shard_id = items[i].key % shards_.size();
+          Shard& shard          = shards_[shard_id];
+          const auto found      = shard.keys.find(items[i].key);
+          if (found != shard.keys.end()) {
+            entries[i]      = Locate(found->second);
+            items[i].handle = found->second;
+            continue;
+          }
+          // Create reserves a slot, allocates its backing store, links it into
+          // CLOCK, and publishes the key. It returns the new entry exclusively
+          // locked; the lock is dropped before the canonical re-lock below.
+          std::unique_lock<ValueMutex> entry_lock;
+          Entry* entry = Create(
+              shard_id, items[i].key, true, items[i].spec->size, entry_lock);
+          if (!entry) {
+            items[i].handle   = kValueHandleNone;
+            items[i].resolved = true;
+            continue;
+          }
+          entries[i]              = entry;
+          items[i].handle         = entry->handle;
+          items[i].created_handle = entry->handle;
+          pass_created.push_back(i);
+          created_locks.push_back(std::move(entry_lock));
         }
-        // Create reserves a slot, allocates its backing store, links it into
-        // CLOCK, and publishes the key. It returns the new entry exclusively
-        // locked; the lock is dropped before the canonical re-lock below.
-        std::unique_lock<ValueMutex> entry_lock;
-        Entry* entry = Create(
-            shard_id, items[i].key, true, items[i].spec->size, entry_lock);
-        if (!entry) {
-          items[i].handle   = kValueHandleNone;
-          items[i].resolved = true;
-          continue;
+      } catch (...) {
+        // Release shard locks before FreeLocked re-acquires entry->shard.
+        // created_locks stay held so every fresh entry can be rolled back.
+        shard_locks.clear();
+        for (size_t i : pass_created) {
+          Entry* entry = entries[i];
+          if (entry && Matches(*entry, items[i].created_handle))
+            FreeLocked(*entry);
         }
-        entries[i]      = entry;
-        items[i].handle = entry->handle;
-        created_entries.push_back(entry);
-        created_locks.push_back(std::move(entry_lock));
+        throw;
       }
       shard_locks.clear();
       created_locks.clear();
@@ -239,9 +246,11 @@ public:
       for (Entry* entry : unique_entries)
         locks.emplace_back(entry->mutex);
 
+      // Re-validate every candidate (both existing and freshly created) because
+      // created_locks were dropped before canonical pointer-order re-locking.
       bool stale = false;
       for (size_t i : pending) {
-        if (!existed[i])
+        if (items[i].resolved)
           continue;
         Entry* entry = entries[i];
         if (!entry || !Matches(*entry, items[i].handle)) {
@@ -250,8 +259,8 @@ public:
         }
       }
       if (stale) {
-        // A concurrent Free retired an existing value between lookup and lock.
-        // Drop every lock and resolve the key again.
+        // A concurrent Free retired a value between lookup/create and lock.
+        // Drop every lock and resolve the keys again.
         continue;
       }
 
@@ -267,17 +276,18 @@ public:
         write_specs.push_back(items[i].spec);
         items[i].resolved = true;
       }
-      // Every key is resolved and its entry is exclusively locked, so creation
-      // no longer needs the global allocator serialization during payload I/O.
-      alloc_lock.unlock();
       try {
         WriteLockedBatch(write_entries, write_specs);
       } catch (...) {
-        // Roll back entries this batch created but did not finish publishing,
-        // the same way AllocAndWrite frees a fresh entry when its write fails.
-        for (Entry* entry : created_entries) {
-          if (entry->alive && Matches(*entry, entry->handle))
+        // Roll back only entries created by this batch whose exact handle is
+        // still live and exclusively locked in `locks`.
+        for (size_t i : pending) {
+          Entry* entry = entries[i];
+          if (entry && items[i].created_handle != kValueHandleNone &&
+              items[i].handle == items[i].created_handle &&
+              Matches(*entry, items[i].created_handle)) {
             FreeLocked(*entry);
+          }
         }
         throw;
       }
@@ -1662,9 +1672,6 @@ private:
   std::thread exchange_worker_;
   std::unique_ptr<std::atomic<Chunk*>[]> chunks_;
   std::mutex directory_mutex_;
-  // Serializes key creation across Alloc/AllocAndWrite/BatchAllocAndWrite so a
-  // batch can safely publish its key set before payload I/O.
-  std::mutex alloc_mutex_;
   std::atomic<uint64_t> next_slot_{0}, allocation_shard_{0}, dram_bytes_{0};
   inline static std::atomic<uint64_t> next_instance_{1};
   const uint64_t instance_ = next_instance_.fetch_add(1);

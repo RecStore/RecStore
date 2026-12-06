@@ -303,8 +303,20 @@ public:
           done[hit.request] = 1;
           --remaining;
           ++assigned;
-          for (const auto& copy : *copies[hit.request]) {
+          const auto& row = *copies[hit.request];
+          for (size_t copy_index = 0; copy_index < row.size(); ++copy_index) {
+            const auto& copy = row[copy_index];
             if (copy.page_id == best.page_id) {
+              continue;
+            }
+            bool repeated_page = false;
+            for (size_t prior = 0; prior < copy_index; ++prior) {
+              if (row[prior].page_id == copy.page_id) {
+                repeated_page = true;
+                break;
+              }
+            }
+            if (repeated_page) {
               continue;
             }
             auto current = cover.find(copy.page_id);
@@ -565,14 +577,17 @@ private:
       }
       spans.push_back({page_id, begin, i});
     }
+    // Lock all target page stripes once across the whole patch batch so
+    // concurrent writers cannot interleave across windows and leave MaxEmbed
+    // replicas diverged on disk. page_locks_ has at most 64 stripes.
+    std::vector<uint64_t> all_page_ids;
+    all_page_ids.reserve(spans.size());
+    for (const auto& span : spans) {
+      all_page_ids.push_back(span.page_id);
+    }
+    auto locked = LockPages(std::move(all_page_ids), true);
     for (size_t begin = 0; begin < spans.size(); begin += kIoWindowPages) {
       const size_t end = std::min(spans.size(), begin + kIoWindowPages);
-      std::vector<uint64_t> page_ids;
-      page_ids.reserve(end - begin);
-      for (size_t i = begin; i < end; ++i) {
-        page_ids.push_back(spans[i].page_id);
-      }
-      auto locked = LockPages(std::move(page_ids), true);
       PageBuffers buffers(io_backend_.get());
       std::vector<char*> pages;
       pages.reserve(end - begin);
