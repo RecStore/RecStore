@@ -65,6 +65,17 @@ inline torch::Tensor ToCpuTensor(const torch::Tensor& tensor) {
   return tensor.is_cuda() ? tensor.cpu() : tensor;
 }
 
+// Stage the CPU view of a possibly-CUDA tensor for PS transport without
+// touching the caller's tensor. Callers keep the original device tensor to
+// drive per-key GPU cache invalidation while the transport reads this copy.
+// The copy is blocking, so the returned storage stays valid for the caller.
+inline torch::Tensor StageCpuTransportTensor(const torch::Tensor& tensor) {
+  if (!tensor.is_cuda()) {
+    return tensor;
+  }
+  return StageCudaTensorToPinnedCpu(tensor, tensor.scalar_type());
+}
+
 inline std::shared_ptr<KVClientOp> GetConcreteKVClientOp() {
   auto op    = GetKVClientOp();
   auto kv_op = std::dynamic_pointer_cast<KVClientOp>(op);

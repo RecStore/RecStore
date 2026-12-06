@@ -83,6 +83,36 @@ class TestGpuCacheInvalidation(unittest.TestCase):
         _, miss = self.client.gpu_cache_lookup_flat_assuming_hits(ids, 4)
         self.assertFalse(bool(miss.any().item()))
 
+    def test_update_async_with_cuda_ids_skips_the_full_clear(self) -> None:
+        updated = torch.tensor([1, 3], dtype=torch.int64, device="cuda")
+        untouched = torch.tensor([5, 7], dtype=torch.int64, device="cuda")
+        self._prefill(updated, 5.0)
+        self._prefill(untouched, 7.0)
+        self.assertEqual(self._residency(updated), [True, True])
+        self.assertEqual(self._residency(untouched), [True, True])
+        generation = self.client.get_gpu_cache_generation()
+        clears = self.client.get_gpu_cache_clear_count()
+
+        grads = torch.ones((2, 4), dtype=torch.float32, device="cuda")
+        handle = self.client.update_async(
+            self.table, updated, grads, learning_rate=0.5
+        )
+        self.client.wait(handle)
+
+        # Device-preserved ids take the per-key invalidation path: the cache is
+        # rebuilt by no update, and untouched rows stay resident.
+        self.assertEqual(self.client.get_gpu_cache_generation(), generation)
+        self.assertEqual(self.client.get_gpu_cache_clear_count(), clears)
+        self.assertEqual(self._residency(updated), [False, False])
+        self.assertEqual(self._residency(untouched), [True, True])
+
+        # The invalidated rows reload the values the PS produced.
+        values = self.client.local_lookup_flat(self.table, updated)
+        self.assertTrue(
+            torch.equal(values, torch.full((2, 4), -0.5, device="cuda"))
+        )
+        self.assertEqual(self._residency(updated), [True, True])
+
     def test_cpu_id_update_clears_the_cache(self) -> None:
         ids = torch.tensor([1, 3], dtype=torch.int64, device="cuda")
         self._prefill(ids, 2.0)
