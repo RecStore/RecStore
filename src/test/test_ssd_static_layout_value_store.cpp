@@ -5319,3 +5319,162 @@ TEST_F(StaticLayoutValueTest, TieredClockConcurrentBatchApisNoDeadlock) {
     }));
   }
 }
+
+TEST_F(StaticLayoutValueTest,
+       ConcurrentMaxEmbedBatchWriteReplicasStayCoherent) {
+  // Place replica 0 of each row in window 0 (pages 0..259) and replica 1 in a
+  // later window (pages 260..519) so releasing locks between windows would let
+  // two concurrent writers leave the two physical replicas permanently
+  // diverged.
+  constexpr size_t kRows = 260;
+  ssd_layout::Artifact artifact;
+  artifact.strategy  = ssd_layout::Strategy::kMaxEmbed;
+  artifact.page_size = PAGE_SIZE;
+  artifact.row_size  = 512;
+  artifact.keys.resize(kRows);
+  artifact.copies.resize(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    artifact.keys[i]   = i;
+    artifact.copies[i] = {
+        {static_cast<uint64_t>(i), 0}, {static_cast<uint64_t>(kRows + i), 0}};
+  }
+  const auto data_path                 = root_ / "maxembed_coherent.db";
+  auto config                          = Config(Save(artifact), "maxembed");
+  config.json_config_["value"]["path"] = data_path.string();
+  config.json_config_["value"]["default_value_size_hint"] = 512;
+  config.json_config_["value"]["io"]["type"]              = "IOURING";
+  config.json_config_["value"]["io"]["queue_depth"]       = 4;
+  auto store = std::make_unique<SsdStaticLayoutValueStore>(config);
+
+  std::vector<uint64_t> handles(kRows);
+  for (size_t i = 0; i < kRows; ++i)
+    handles[i] = i + 1;
+  std::string seed(512, '0');
+  std::vector<ValueStore::WriteSpec> seed_specs(
+      kRows, {seed.data(), seed.size()});
+  store->BatchWrite(handles, seed_specs);
+
+  std::atomic<bool> start{false};
+  std::vector<std::thread> writers;
+  for (unsigned tid = 0; tid < 2; ++tid) {
+    writers.emplace_back([&, tid] {
+      while (!start.load())
+        std::this_thread::yield();
+      for (int round = 0; round < 30; ++round) {
+        const char fill =
+            static_cast<char>((tid == 0 ? 'A' : 'a') + round % 26);
+        const std::string payload(512, fill);
+        std::vector<ValueStore::WriteSpec> specs(
+            kRows, {payload.data(), payload.size()});
+        store->BatchWrite(handles, specs);
+      }
+    });
+  }
+  start.store(true);
+  for (auto& w : writers)
+    w.join();
+
+  // Inspect both physical replicas directly on disk: they must match byte-for-
+  // byte for every row.
+  std::ifstream in(data_path, std::ios::binary);
+  ASSERT_TRUE(in.good());
+  std::string copy0(512, '\0'), copy1(512, '\0');
+  for (size_t i = 0; i < kRows; ++i) {
+    in.seekg(static_cast<std::streamoff>(i * PAGE_SIZE));
+    in.read(copy0.data(), 512);
+    in.seekg(static_cast<std::streamoff>((kRows + i) * PAGE_SIZE));
+    in.read(copy1.data(), 512);
+    ASSERT_TRUE(in.good());
+    EXPECT_EQ(copy0, copy1) << "replica divergence at row " << i;
+    EXPECT_TRUE(std::all_of(copy0.begin(), copy0.end(), [&](char c) {
+      return c == copy0[0];
+    }));
+  }
+}
+
+TEST_F(StaticLayoutValueTest,
+       TieredClockConcurrentBatchAllocAndFreeNoCorruption) {
+  auto config = ClockConfig(root_, "clock-batch-alloc-free", 4, 512, true);
+  config.json_config_["value"]["tiering"]["cache_shards"]         = 4;
+  config.json_config_["value"]["tiering"]["promote_min_misses"]   = 1;
+  config.json_config_["value"]["tiering"]["clock_async_exchange"] = true;
+  HybridValueStore store(config);
+
+  constexpr uint64_t kKeys = 48;
+  std::array<std::atomic<uint64_t>, kKeys> live_handles;
+  for (auto& h : live_handles)
+    h.store(kValueHandleNone, std::memory_order_relaxed);
+
+  std::atomic<bool> start{false}, failed{false};
+  std::vector<std::thread> threads;
+  // Two concurrent BatchAllocAndWrite threads over overlapping key ranges.
+  for (unsigned tid = 0; tid < 2; ++tid) {
+    threads.emplace_back([&, tid] {
+      while (!start.load())
+        std::this_thread::yield();
+      std::vector<uint64_t> keys;
+      for (uint64_t k = tid * 16; k < tid * 16 + 32; ++k)
+        keys.push_back(k);
+      for (int round = 0; round < 200; ++round) {
+        const std::string value(
+            512, static_cast<char>('A' + (round + tid) % 26));
+        std::vector<ValueStore::WriteSpec> specs(
+            keys.size(), {value.data(), value.size()});
+        auto handles = store.BatchAllocAndWrite(keys, specs);
+        for (size_t i = 0; i < keys.size(); ++i)
+          live_handles[keys[i]].store(handles[i], std::memory_order_relaxed);
+      }
+    });
+  }
+  // Concurrent single-key AllocAndWrite + Free to trigger stale-retry windows
+  // on both existing and newly created entries.
+  threads.emplace_back([&] {
+    while (!start.load())
+      std::this_thread::yield();
+    for (int round = 0; round < 400; ++round) {
+      const uint64_t key  = static_cast<uint64_t>(round % kKeys);
+      const uint64_t prev = live_handles[key].exchange(
+          kValueHandleNone, std::memory_order_relaxed);
+      if (prev != kValueHandleNone)
+        store.Free(prev);
+      if (round % 3 == 0) {
+        const std::string value(512, static_cast<char>('a' + round % 26));
+        const uint64_t h = store.AllocAndWrite(key, value.data(), value.size());
+        live_handles[key].store(h, std::memory_order_relaxed);
+      }
+    }
+  });
+  // Concurrent BatchRead checking no torn values are ever observed.
+  threads.emplace_back([&] {
+    while (!start.load())
+      std::this_thread::yield();
+    for (int round = 0; round < 400; ++round) {
+      std::vector<uint64_t> query;
+      query.reserve(kKeys);
+      for (uint64_t k = 0; k < kKeys; ++k) {
+        const uint64_t h = live_handles[k].load(std::memory_order_relaxed);
+        if (h != kValueHandleNone)
+          query.push_back(h);
+      }
+      if (query.empty())
+        continue;
+      std::vector<ValueStore::ReadResult> results;
+      store.BatchRead(query, results);
+      for (const auto& r : results) {
+        if (r.data.empty())
+          continue;
+        if (r.data.size() != 512 ||
+            !std::all_of(r.data.begin(), r.data.end(), [&](char c) {
+              return c == r.data[0];
+            }))
+          failed.store(true);
+      }
+    }
+  });
+
+  start.store(true);
+  for (auto& t : threads)
+    t.join();
+  EXPECT_FALSE(failed.load());
+  EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_clock_failures"), 0);
+}
