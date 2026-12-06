@@ -6,10 +6,12 @@
 #include <cstring>
 #include <memory>
 #include <array>
+#include <queue>
 #include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "base/factory.h"
@@ -187,6 +189,7 @@ public:
     std::vector<const std::vector<ssd_layout::Location>*> copies(
         handles.size());
     size_t remaining = 0;
+    bool single_copy = artifact_.strategy == ssd_layout::Strategy::kBandana;
     for (size_t i = 0; i < handles.size(); ++i) {
       if (handles[i] == kValueHandleNone) {
         out_results[i].data.clear();
@@ -196,53 +199,166 @@ public:
       done[i]   = 0;
       ++remaining;
       out_results[i].data.resize(artifact_.row_size);
+      if (copies[i]->size() != 1) {
+        single_copy = false;
+      }
     }
     requested_rows_.fetch_add(remaining, std::memory_order_relaxed);
     payload_read_bytes_.fetch_add(
         remaining * artifact_.row_size, std::memory_order_relaxed);
-    // ponytail: rescan candidate pages each round. Invert page->request if a
-    // batch profile shows this scan above the SSD read.
-    while (remaining > 0) {
-      std::unordered_map<uint64_t, uint32_t> cover;
-      for (size_t i = 0; i < done.size(); ++i) {
+    if (remaining == 0) {
+      return;
+    }
+
+    struct Hit {
+      uint32_t request;
+      uint32_t byte_offset;
+    };
+    struct PagePlan {
+      uint64_t page_id;
+      std::vector<Hit> hits;
+    };
+    std::vector<PagePlan> plans;
+    if (single_copy) {
+      // Every request has exactly one replica: group requests by their only
+      // page in one pass. No set cover is needed, so page selection is O(N).
+      std::unordered_map<uint64_t, size_t> plan_of_page;
+      for (size_t i = 0; i < handles.size(); ++i) {
         if (done[i]) {
           continue;
         }
-        for (const auto& copy : *copies[i]) {
+        const auto& copy    = copies[i]->front();
+        auto [it, inserted] = plan_of_page.emplace(copy.page_id, plans.size());
+        if (inserted) {
+          plans.push_back({copy.page_id, {}});
+        }
+        plans[it->second].hits.push_back(
+            {static_cast<uint32_t>(i), copy.byte_offset});
+      }
+      effective_rows_.fetch_add(remaining, std::memory_order_relaxed);
+    } else {
+      // Greedy set cover over replica pages, but build the inverted index and
+      // the cover counts once and update them lazily through a max-heap keyed
+      // by (cover_count, -page_id). This reproduces the original selection
+      // order exactly while replacing the per-round O(N) rescans.
+      std::unordered_map<uint64_t, std::vector<Hit>> index;
+      index.reserve(remaining * 2);
+      std::unordered_map<uint64_t, uint32_t> cover;
+      cover.reserve(remaining * 2);
+      for (size_t i = 0; i < handles.size(); ++i) {
+        if (done[i]) {
+          continue;
+        }
+        const auto& row = *copies[i];
+        for (size_t copy_index = 0; copy_index < row.size(); ++copy_index) {
+          const auto& copy   = row[copy_index];
+          bool repeated_page = false;
+          for (size_t prior = 0; prior < copy_index; ++prior) {
+            if (row[prior].page_id == copy.page_id) {
+              repeated_page = true;
+              break;
+            }
+          }
+          if (repeated_page) {
+            continue;
+          }
+          index[copy.page_id].push_back(
+              {static_cast<uint32_t>(i), copy.byte_offset});
           ++cover[copy.page_id];
         }
       }
-      uint64_t best_page  = UINT64_MAX;
-      uint32_t best_cover = 0;
+      struct HeapItem {
+        uint32_t count;
+        uint64_t page_id;
+      };
+      struct HeapOrder {
+        bool operator()(const HeapItem& a, const HeapItem& b) const {
+          if (a.count != b.count) {
+            return a.count < b.count;
+          }
+          return a.page_id > b.page_id;
+        }
+      };
+      std::priority_queue<HeapItem, std::vector<HeapItem>, HeapOrder> queue;
       for (const auto& item : cover) {
-        if (item.second > best_cover ||
-            (item.second == best_cover && item.first < best_page)) {
-          best_page  = item.first;
-          best_cover = item.second;
-        }
+        queue.push({item.second, item.first});
       }
-      auto locked  = LockPages({best_page}, false);
-      char* page   = ReadRawPage(best_page, true);
-      uint32_t hit = 0;
-      for (size_t i = 0; i < done.size(); ++i) {
-        if (done[i]) {
-          continue;
+      uint64_t assigned = 0;
+      while (remaining > 0) {
+        HeapItem best{};
+        for (;;) {
+          best = queue.top();
+          queue.pop();
+          const auto current = cover.find(best.page_id);
+          if (current != cover.end() && current->second == best.count) {
+            break;
+          }
         }
-        for (const auto& copy : *copies[i]) {
-          if (copy.page_id != best_page) {
+        PagePlan plan{best.page_id, {}};
+        for (const auto& hit : index[best.page_id]) {
+          if (done[hit.request]) {
             continue;
           }
-          std::memcpy(out_results[i].data.data(),
-                      page + copy.byte_offset,
-                      artifact_.row_size);
-          done[i] = 1;
+          plan.hits.push_back(hit);
+          done[hit.request] = 1;
           --remaining;
-          ++hit;
-          break;
+          ++assigned;
+          for (const auto& copy : *copies[hit.request]) {
+            if (copy.page_id == best.page_id) {
+              continue;
+            }
+            auto current = cover.find(copy.page_id);
+            if (current == cover.end() || current->second == 0) {
+              continue;
+            }
+            --current->second;
+            queue.push({current->second, copy.page_id});
+          }
+        }
+        if (!plan.hits.empty()) {
+          plans.push_back(std::move(plan));
+        }
+        cover[best.page_id] = 0;
+      }
+      effective_rows_.fetch_add(assigned, std::memory_order_relaxed);
+    }
+
+    // Read selected pages in bounded windows so page locks and scratch buffers
+    // stay capped. Sorting gives the I/O backend sequential page access.
+    std::sort(
+        plans.begin(), plans.end(), [](const PagePlan& a, const PagePlan& b) {
+          return a.page_id < b.page_id;
+        });
+    for (size_t begin = 0; begin < plans.size(); begin += kIoWindowPages) {
+      const size_t end = std::min(plans.size(), begin + kIoWindowPages);
+      std::vector<uint64_t> page_ids;
+      page_ids.reserve(end - begin);
+      for (size_t i = begin; i < end; ++i) {
+        page_ids.push_back(plans[i].page_id);
+      }
+      auto locked = LockPages(std::move(page_ids), false);
+      PageBuffers buffers(io_backend_.get());
+      std::vector<char*> pages;
+      pages.reserve(end - begin);
+      std::vector<IOBackend::IOEntry> entries;
+      entries.reserve(end - begin);
+      for (size_t i = begin; i < end; ++i) {
+        char* page = buffers.Allocate();
+        pages.push_back(page);
+        entries.push_back({plans[i].page_id + page_id_offset_, page, 1});
+      }
+      io_backend_->BatchReadPages(entries);
+      page_reads_.fetch_add(entries.size(), std::memory_order_relaxed);
+      bytes_read_.fetch_add(
+          entries.size() * PAGE_SIZE, std::memory_order_relaxed);
+      for (size_t i = begin; i < end; ++i) {
+        const char* page = pages[i - begin];
+        for (const auto& hit : plans[i].hits) {
+          std::memcpy(out_results[hit.request].data.data(),
+                      page + hit.byte_offset,
+                      artifact_.row_size);
         }
       }
-      io_backend_->FreeBuffer(page);
-      effective_rows_.fetch_add(hit, std::memory_order_relaxed);
     }
   }
 
@@ -289,6 +405,8 @@ public:
   }
 
 private:
+  static constexpr size_t kIoWindowPages = 256;
+
   struct PageLock {
     std::vector<std::shared_mutex*> mutexes;
     bool exclusive                       = false;
@@ -380,6 +498,47 @@ private:
     size_t size;
   };
 
+  struct PageBuffers {
+    explicit PageBuffers(IOBackend* backend) : backend(backend) {}
+    PageBuffers(const PageBuffers&)            = delete;
+    PageBuffers& operator=(const PageBuffers&) = delete;
+    ~PageBuffers() {
+      for (char* buffer : buffers) {
+        backend->FreeBuffer(buffer);
+      }
+    }
+    char* Allocate() {
+      char* buffer = backend->AllocateBuffer();
+      buffers.push_back(buffer);
+      return buffer;
+    }
+    IOBackend* backend;
+    std::vector<char*> buffers;
+  };
+
+  static bool PageNeedsRead(
+      const std::vector<RowPatch>& patches, size_t begin, size_t end) {
+    uint64_t covered = 0;
+    uint32_t reach   = 0;
+    bool initialized = false;
+    for (size_t i = begin; i < end; ++i) {
+      const uint32_t lower = patches[i].byte_offset;
+      const uint32_t upper = lower + static_cast<uint32_t>(patches[i].size);
+      if (!initialized) {
+        covered     = upper - lower;
+        reach       = upper;
+        initialized = true;
+      } else if (lower > reach) {
+        covered += upper - lower;
+        reach = upper;
+      } else if (upper > reach) {
+        covered += upper - reach;
+        reach = upper;
+      }
+    }
+    return covered < PAGE_SIZE;
+  }
+
   void ApplyPatches(std::vector<RowPatch>& patches) {
     if (patches.empty()) {
       return;
@@ -391,31 +550,64 @@ private:
                                 ? a.page_id < b.page_id
                                 : a.byte_offset < b.byte_offset;
                      });
-    std::vector<uint64_t> pages;
-    pages.reserve(patches.size());
-    for (const auto& patch : patches) {
-      if (pages.empty() || pages.back() != patch.page_id) {
-        pages.push_back(patch.page_id);
+    struct PageSpan {
+      uint64_t page_id;
+      size_t begin;
+      size_t end;
+    };
+    std::vector<PageSpan> spans;
+    spans.reserve(patches.size());
+    for (size_t i = 0; i < patches.size();) {
+      const uint64_t page_id = patches[i].page_id;
+      const size_t begin     = i;
+      while (i < patches.size() && patches[i].page_id == page_id) {
+        ++i;
       }
+      spans.push_back({page_id, begin, i});
     }
-    auto locked       = LockPages(pages, true);
-    size_t next_patch = 0;
-    while (next_patch < patches.size()) {
-      const uint64_t page_id = patches[next_patch].page_id;
-      char* page             = ReadRawPage(page_id, false);
-      while (next_patch < patches.size() &&
-             patches[next_patch].page_id == page_id) {
-        std::memcpy(page + patches[next_patch].byte_offset,
-                    patches[next_patch].data,
-                    patches[next_patch].size);
-        payload_written_bytes_.fetch_add(
-            patches[next_patch].size, std::memory_order_relaxed);
-        ++next_patch;
+    for (size_t begin = 0; begin < spans.size(); begin += kIoWindowPages) {
+      const size_t end = std::min(spans.size(), begin + kIoWindowPages);
+      std::vector<uint64_t> page_ids;
+      page_ids.reserve(end - begin);
+      for (size_t i = begin; i < end; ++i) {
+        page_ids.push_back(spans[i].page_id);
       }
-      io_backend_->BatchWritePages({{page_id + page_id_offset_, page, 1}});
-      io_backend_->FreeBuffer(page);
-      page_writes_.fetch_add(1, std::memory_order_relaxed);
-      bytes_written_.fetch_add(PAGE_SIZE, std::memory_order_relaxed);
+      auto locked = LockPages(std::move(page_ids), true);
+      PageBuffers buffers(io_backend_.get());
+      std::vector<char*> pages;
+      pages.reserve(end - begin);
+      std::vector<IOBackend::IOEntry> read_entries;
+      std::vector<IOBackend::IOEntry> write_entries;
+      read_entries.reserve(end - begin);
+      write_entries.reserve(end - begin);
+      for (size_t i = begin; i < end; ++i) {
+        char* page = buffers.Allocate();
+        pages.push_back(page);
+        const auto& span       = spans[i];
+        const uint64_t io_page = span.page_id + page_id_offset_;
+        write_entries.push_back({io_page, page, 1});
+        if (PageNeedsRead(patches, span.begin, span.end)) {
+          read_entries.push_back({io_page, page, 1});
+        }
+      }
+      if (!read_entries.empty()) {
+        io_backend_->BatchReadPages(read_entries);
+      }
+      for (size_t i = begin; i < end; ++i) {
+        char* page       = pages[i - begin];
+        const auto& span = spans[i];
+        for (size_t patch = span.begin; patch < span.end; ++patch) {
+          std::memcpy(page + patches[patch].byte_offset,
+                      patches[patch].data,
+                      patches[patch].size);
+          payload_written_bytes_.fetch_add(
+              patches[patch].size, std::memory_order_relaxed);
+        }
+      }
+      io_backend_->BatchWritePages(write_entries);
+      page_writes_.fetch_add(write_entries.size(), std::memory_order_relaxed);
+      bytes_written_.fetch_add(
+          write_entries.size() * PAGE_SIZE, std::memory_order_relaxed);
     }
   }
 
