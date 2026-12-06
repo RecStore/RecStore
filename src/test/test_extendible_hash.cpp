@@ -227,6 +227,42 @@ TEST_F(ExtendibleHashTest, BatchPutFallsBackAcrossSplits) {
   }
 }
 
+// Fresh keys inserted via BatchPutWithOld must write kValueHandleNone even
+// when the caller passes an uninitialized or reused old_pointers buffer.
+TEST_F(ExtendibleHashTest, BatchPutWithOldInitializesFreshKeysToNone) {
+  constexpr int kBatch        = 256;
+  constexpr Value_t kSentinel = 0xDEADBEEF12345678ULL;
+  BaseKVConfig tight{0, {{"initial_capacity", 1}}};
+  ExtendibleHash hash(tight);
+
+  // Pre-insert even keys so the batch mixes overwrites and fresh inserts.
+  for (int i = 0; i < kBatch; i += 2) {
+    Key_t k = static_cast<Key_t>(i);
+    hash.Put(k, static_cast<Value_t>(i + 10), 0);
+  }
+
+  std::vector<Key_t> keys(kBatch);
+  std::vector<Value_t> values(kBatch);
+  std::vector<Value_t> old_values(kBatch, kSentinel);
+  for (int i = 0; i < kBatch; ++i) {
+    keys[i]   = static_cast<Key_t>(i);
+    values[i] = static_cast<Value_t>(i + 1000);
+  }
+
+  hash.BatchPutWithOld(
+      base::ConstArray<Key_t>(keys), values.data(), old_values.data(), 0);
+  for (int i = 0; i < kBatch; ++i) {
+    Value_t got = 0;
+    hash.Get(keys[i], got, 0);
+    EXPECT_EQ(got, values[i]) << "key=" << keys[i];
+    if (i % 2 == 0) {
+      EXPECT_EQ(old_values[i], static_cast<Value_t>(i + 10)) << "key=" << i;
+    } else {
+      EXPECT_EQ(old_values[i], kValueHandleNone) << "key=" << i;
+    }
+  }
+}
+
 // 内存使用测试
 TEST_F(ExtendibleHashTest, MemoryUsage) {
   const int num_keys = 1000;
