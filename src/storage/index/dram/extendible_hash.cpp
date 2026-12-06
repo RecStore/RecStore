@@ -659,15 +659,29 @@ Value_t ExtendibleHash::Put(Key_t key, Value_t pointer, unsigned tid) {
   return Insert(key, static_cast<Value_t>(pointer));
 }
 
+namespace {
+
+// Pick one stable shard per OS thread for batch shared locks. Every structural
+// writer takes all kShardCount shards exclusively, so holding any single shard
+// shared excludes splits and directory growth without touching all 64 locks.
+size_t BatchShardIndex() {
+  static std::atomic<size_t> next_shard{0};
+  thread_local const size_t shard =
+      next_shard.fetch_add(1, std::memory_order_relaxed);
+  return shard;
+}
+
+} // namespace
+
 void ExtendibleHash::BatchGet(
     base::ConstArray<Key_t> keys, Value_t* pointers, unsigned tid) {
+  (void)tid;
   if (pointers == nullptr || keys.Size() == 0) {
     LOG(FATAL) << "Invalid pointers array or empty keys";
   }
-  // One shared acquisition for the whole batch: 500 keys would otherwise pay
-  // 500 lock/unlock pairs. Writers (splits, directory growth) are rare and
-  // wait for the batch to finish.
-  auto guards = LockAllShared();
+  // One shared shard lock for the whole batch: structural writers acquire all
+  // shards exclusively, so one thread-local shard lock excludes every split.
+  std::shared_lock<std::shared_mutex> lock(ShardFor(BatchShardIndex()));
   for (size_t i = 0; i < keys.Size(); ++i) {
     Key_t key     = keys[static_cast<int>(i)];
     auto key_hash = h(&key, sizeof(key));
@@ -688,9 +702,9 @@ void ExtendibleHash::BatchPutWithOld(
   BatchPutImpl(keys, pointers, old_pointers, tid);
 }
 
-// One shared-lock acquisition for the whole batch. A key that lands in a full
-// block (or races a split) goes through Put(), which takes the exclusive shard
-// locks and can grow the directory; the rest stay on the fast path.
+// One shared shard lock for the whole batch. A key that lands in a full block
+// (or races a split) goes through Put(), which takes all shard locks
+// exclusively and can grow the directory; the rest stay on the fast path.
 void ExtendibleHash::BatchPutImpl(
     base::ConstArray<Key_t> keys,
     Value_t* pointers,
@@ -699,11 +713,17 @@ void ExtendibleHash::BatchPutImpl(
   if (pointers == nullptr || keys.Size() == 0) {
     LOG(FATAL) << "Invalid pointers array or empty keys";
   }
-  size_t i = 0;
+  const size_t shard_idx = BatchShardIndex();
+  size_t i               = 0;
   while (i < keys.Size()) {
     {
-      auto guards = LockAllShared();
+      std::shared_lock<std::shared_mutex> lock(ShardFor(shard_idx));
       for (; i < keys.Size(); ++i) {
+        if (old_pointers != nullptr) {
+          // Block::Insert only writes *old_value on overwrite; fresh inserts
+          // must still report kValueHandleNone even with uninitialized buffers.
+          old_pointers[i] = kValueHandleNone;
+        }
         Key_t key      = keys[i];
         auto key_hash  = h(&key, sizeof(key));
         const auto ret = dir._[DirectoryIndex(key_hash)]->Insert(
