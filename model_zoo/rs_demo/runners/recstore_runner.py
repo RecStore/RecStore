@@ -18,6 +18,7 @@ if _pytorch_src not in sys.path:
 from ..config import (
     RunConfig,
     ensure_shared_dir,
+    resolve_native_gpu_cache_capacity,
     resolve_num_embeddings_per_feature,
     validate_recstore_config,
 )
@@ -246,6 +247,63 @@ def _maybe_warmup_gpu_local_shm_fast_path(
     if client.current_ps_backend() != "local_shm":
         client.set_ps_backend("local_shm")
     return bool(client.warmup_local_lookup_flat_cuda_region())
+
+
+def _gpu_cache_counters(client: Any) -> tuple[int, int]:
+    getter = getattr(client, "get_gpu_cache_counters", None)
+    if not callable(getter):
+        return (0, 0)
+    try:
+        rows, missing = getter()
+    except Exception:
+        return (0, 0)
+    return int(rows), int(missing)
+
+
+def _record_native_gpu_cache_step(
+    row: dict[str, Any],
+    client: Any,
+    previous_rows: int,
+    previous_misses: int,
+) -> tuple[int, int]:
+    """Record this step's cache query/miss rows and return the new baselines."""
+    query_rows, missing_rows = _gpu_cache_counters(client)
+    step_rows = max(0, query_rows - previous_rows)
+    step_misses = max(0, missing_rows - previous_misses)
+    row["native_gpu_cache_query_rows"] = step_rows
+    row["native_gpu_cache_missing_rows"] = step_misses
+    row["native_gpu_cache_hit_rate"] = (
+        float(step_rows - step_misses) / step_rows if step_rows else 0.0
+    )
+    return query_rows, missing_rows
+
+
+def _enable_native_gpu_cache(
+    cfg: RunConfig, client: Any, world_size: int
+) -> int:
+    """Enable the process-local GPU cache and return its capacity.
+
+    Returns 0 when the flag is off. Rejects multi-rank and BagPipe layouts
+    through ``resolve_native_gpu_cache_capacity`` instead of enabling a cache
+    whose residency no other rank can invalidate.
+    """
+    capacity = resolve_native_gpu_cache_capacity(cfg, world_size)
+    if capacity == 0:
+        return 0
+    enable = getattr(client, "enable_gpu_cache", None)
+    if not callable(enable) or not enable(int(capacity), int(cfg.embedding_dim)):
+        raise RuntimeError(
+            "--enable-native-gpu-cache requires GPU cache support in "
+            "lib_recstore_ops (RECSTORE_ENABLE_GPU_CACHE)"
+        )
+    reset = getattr(client, "reset_gpu_cache_counters", None)
+    if callable(reset):
+        reset()
+    print(
+        "[rs_demo] native GPU cache enabled: "
+        f"capacity={capacity} dim={cfg.embedding_dim} world_size={world_size}"
+    )
+    return int(capacity)
 
 
 def _sparse_checkpoint_identity(cfg: RunConfig, eb_configs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -626,6 +684,10 @@ class RecStoreRunner(BenchmarkRunner):
             )
             record_pooled_grad = getattr(embedding_module, "record_pooled_grad", None)
 
+            native_gpu_cache_capacity = _enable_native_gpu_cache(
+                cfg, client, world_size
+            )
+
             if _maybe_warmup_gpu_local_shm_fast_path(cfg=cfg, client=client, device=device):
                 print("[rs_demo] warmed local_shm lookup payload region for GPU fast path")
                 _barrier_for_step_alignment(
@@ -849,6 +911,7 @@ class RecStoreRunner(BenchmarkRunner):
             if continuous_mode:
                 continuous = ContinuousLoop(torch, device, cfg.steps)
                 continuous.start()
+            native_cache_rows, native_cache_misses = _gpu_cache_counters(client)
             for step in step_iter:
                 step_wall_start = time.perf_counter()
                 backpressure_ms = continuous.admit(step) if continuous is not None else 0.0
@@ -1066,6 +1129,13 @@ class RecStoreRunner(BenchmarkRunner):
                 _merge_consumed_perf_stats(
                     row, _consume_perf_stats(getattr(embedding_module, "kv_client", None))
                 )
+                if native_gpu_cache_capacity:
+                    (
+                        native_cache_rows,
+                        native_cache_misses,
+                    ) = _record_native_gpu_cache_step(
+                        row, client, native_cache_rows, native_cache_misses
+                    )
                 row["step_sync_wait_ms"] = timer.finish()
                 # These stats are CPU-only. In continuous mode they describe
                 # enqueue/protocol state, not completed GPU work.
@@ -1134,6 +1204,27 @@ class RecStoreRunner(BenchmarkRunner):
                 loop_path.write_text(json.dumps(loop_summary, indent=2) + "\n")
             if metadata_depth:
                 lifecycle["metadata_training_loop_ms"] = (time.perf_counter()-metadata_loop_start)*1e3
+            if native_gpu_cache_capacity:
+                final_rows, final_misses = _gpu_cache_counters(client)
+                total_queries = max(0, final_rows - native_cache_rows)
+                total_misses = max(0, final_misses - native_cache_misses)
+                lifecycle["native_gpu_cache"] = {
+                    "capacity": native_gpu_cache_capacity,
+                    "embedding_dim": cfg.embedding_dim,
+                    "query_rows": total_queries,
+                    "missing_rows": total_misses,
+                    "hit_rate": (
+                        float(total_queries - total_misses) / total_queries
+                        if total_queries else 0.0
+                    ),
+                }
+                print(
+                    "[rs_demo] native GPU cache hit rate: "
+                    f"{(total_queries - total_misses)}/{total_queries} rows "
+                    f"({100.0 * (total_queries - total_misses) / total_queries:.2f}%)"
+                    if total_queries else
+                    "[rs_demo] native GPU cache hit rate: no queries"
+                )
             if sparse_checkpointer is not None:
                 lifecycle["sparse_checkpoint"] = {
                     "directory": sparse_checkpoint_dir,

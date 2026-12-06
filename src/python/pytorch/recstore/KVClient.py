@@ -835,6 +835,19 @@ class RecStoreClient:
         """Return a generation that changes whenever the C++ cache is reset."""
         return int(self.ops.get_gpu_cache_generation())
 
+    def get_gpu_cache_counters(self) -> tuple[int, int]:
+        """Return ``(query_rows, missing_rows)`` since the last enable/reset."""
+        counters = getattr(self.ops, "get_gpu_cache_counters", None)
+        if not callable(counters):
+            return (0, 0)
+        rows, missing = counters()
+        return int(rows), int(missing)
+
+    def reset_gpu_cache_counters(self) -> None:
+        reset = getattr(self.ops, "reset_gpu_cache_counters", None)
+        if callable(reset):
+            reset()
+
     def gpu_cache_lookup_flat_assuming_hits(
         self, keys: torch.Tensor, embedding_dim: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
