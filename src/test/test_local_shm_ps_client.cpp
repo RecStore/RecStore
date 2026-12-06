@@ -164,6 +164,45 @@ TEST_F(LocalShmPSClientTest, InitCreatesOneRuntimePerReadyQueue) {
   EXPECT_EQ(server.runtimes_[1]->ready_queue_id_, 1u);
 }
 
+TEST_F(LocalShmPSClientTest,
+       ExplicitNumThreadsOneKeepsDefaultReadyQueueCountAtOne) {
+  auto config = MakeLocalShmConfig(
+      MakeUniqueRegionName("recstore_local_shm_ps_client_one_thread"));
+  config["cache_ps"]["num_threads"] = 1;
+  config["local_shm"].erase("ready_queue_count");
+
+  LocalShmParameterServer server;
+  server.Init(config);
+
+  // An explicit num_threads must not be silently raised; the default ready
+  // queue count is capped to it so every worker keeps a distinct CachePS tid.
+  EXPECT_EQ(server.cache_ps_num_threads(), 1u);
+  EXPECT_EQ(server.region_->ready_queue_count(), 1u);
+  ASSERT_EQ(server.runtimes_.size(), 1u);
+
+  RunningServer running(server);
+  const auto resolved = server.runtimes_[0]->ready_queue_id_;
+  EXPECT_EQ(resolved, 0u);
+}
+
+TEST_F(LocalShmPSClientTest,
+       ExplicitReadyQueueCountAboveNumThreadsRaisesNumThreads) {
+  auto config = MakeLocalShmConfig(
+      MakeUniqueRegionName("recstore_local_shm_ps_client_queue_above_threads"),
+      /*ready_queue_count=*/4);
+  config["cache_ps"]["num_threads"] = 2;
+
+  LocalShmParameterServer server;
+  server.Init(config);
+
+  // Each ready queue runs a worker with its own tid, so an explicit but too
+  // small num_threads is raised to the queue count instead of indexing out of
+  // bounds in CachePS.
+  EXPECT_EQ(server.region_->ready_queue_count(), 4u);
+  EXPECT_EQ(server.cache_ps_num_threads(), 4u);
+  ASSERT_EQ(server.runtimes_.size(), 4u);
+}
+
 TEST_F(LocalShmPSClientTest, ThreadReadyQueueShardingDefaultsOnAndCanBePinned) {
   auto config = MakeLocalShmConfig(
       MakeUniqueRegionName("recstore_local_shm_ps_client_thread_queues"),
@@ -900,6 +939,9 @@ TEST_F(LocalShmPSClientTest, ServerDrainReadyQueueHonorsBurstLimit) {
 TEST_F(LocalShmPSClientTest, DefaultServerSpawnsOneWorkerPerReadyQueue) {
   auto config = MakeLocalShmConfig(
       MakeUniqueRegionName("recstore_local_shm_default_queues"));
+  // Exercise the default path: no pinned queue geometry and no explicit
+  // num_threads, which would cap the default queue count.
+  config["cache_ps"].erase("num_threads");
   config["local_shm"].erase("ready_queue_count");
   config["local_shm"].erase("slot_count");
 
@@ -910,6 +952,7 @@ TEST_F(LocalShmPSClientTest, DefaultServerSpawnsOneWorkerPerReadyQueue) {
   const uint32_t expected         = std::max<uint32_t>(
       1, std::min<uint32_t>(8, std::max<uint32_t>(1, hardware_threads / 4)));
   EXPECT_EQ(server.region_->ready_queue_count(), expected);
+  EXPECT_EQ(server.cache_ps_num_threads(), expected);
   ASSERT_EQ(server.runtimes_.size(), expected);
   EXPECT_GE(server.region_->slot_count(), expected);
   if (hardware_threads >= 8) {

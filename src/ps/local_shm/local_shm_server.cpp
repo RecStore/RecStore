@@ -397,11 +397,35 @@ void LocalShmParameterServer::Init(const json& config) {
   uint32_t slot_count              = local_config_.value("slot_count", 64);
   const uint32_t slot_buffer_bytes =
       local_config_.value("slot_buffer_bytes", 8 * 1024 * 1024);
+  const uint32_t ready_queue_burst_limit =
+      std::max<uint32_t>(1, local_config_.value("ready_queue_burst_limit", 8));
+  const std::string region_name =
+      local_config_.value("region_name", "recstore_local_ps");
+
+  json cache_ps_config =
+      config_.contains("cache_ps") ? config_["cache_ps"] : json::object();
+  const bool num_threads_configured = cache_ps_config.contains("num_threads");
+  const bool ready_queue_configured =
+      local_config_.contains("ready_queue_count");
+  const uint32_t configured_num_threads =
+      num_threads_configured
+          ? std::max<uint32_t>(
+                1, cache_ps_config["num_threads"].get<uint32_t>())
+          : 0;
+
+  // LocalShmStoreRuntime passes ready_queue_id as the CachePS tid, so every
+  // ready queue needs its own CachePS thread slot; a worker whose tid reaches
+  // num_threads would index past the per-thread state.
   uint32_t ready_queue_count = DefaultReadyQueueCount(slot_count);
-  if (local_config_.contains("ready_queue_count")) {
-    ready_queue_count = local_config_["ready_queue_count"].get<uint32_t>();
+  if (ready_queue_configured) {
+    ready_queue_count = std::max<uint32_t>(
+        1, local_config_["ready_queue_count"].get<uint32_t>());
+  } else if (num_threads_configured) {
+    // Respect an explicit num_threads instead of silently raising it: keep the
+    // default queue count within it so each worker still has a distinct tid.
+    ready_queue_count = std::max<uint32_t>(
+        1, std::min<uint32_t>(ready_queue_count, configured_num_threads));
   }
-  ready_queue_count = std::max<uint32_t>(1, ready_queue_count);
   if (ready_queue_count > slot_count) {
     // Explicit geometry is kept as-is; the client never waits on a free queue
     // that cannot own a slot. Slots are dealt round-robin over the queues.
@@ -410,23 +434,32 @@ void LocalShmParameterServer::Init(const json& config) {
                  << ", some free queues stay empty";
   }
   if (!slot_count_configured) {
-    // Keep every free queue populated when the default queue count grows.
-    slot_count = std::max<uint32_t>(slot_count, ready_queue_count * 4);
+    // Keep every free queue populated when the default queue count grows, but
+    // do not let a huge ready_queue_count allocate multi-GiB /dev/shm: slots
+    // are slot_buffer_bytes each.
+    slot_count = std::min<uint32_t>(
+        128U, std::max<uint32_t>(slot_count, ready_queue_count * 4));
   }
-  const uint32_t ready_queue_burst_limit =
-      std::max<uint32_t>(1, local_config_.value("ready_queue_burst_limit", 8));
-  const std::string region_name =
-      local_config_.value("region_name", "recstore_local_ps");
 
-  region_ = std::make_unique<LocalShmRegion>();
+  if (ready_queue_configured && num_threads_configured &&
+      ready_queue_count > configured_num_threads) {
+    // Both are explicit but inconsistent; each ready queue runs a worker with
+    // a distinct tid, so num_threads has to grow to avoid an out-of-bounds
+    // per-thread access in CachePS.
+    LOG(WARNING) << "LocalShmParameterServer: cache_ps.num_threads="
+                 << configured_num_threads
+                 << " is raised to ready_queue_count=" << ready_queue_count
+                 << " because each ready queue runs a worker with a distinct "
+                    "CachePS tid";
+    cache_ps_config["num_threads"] = ready_queue_count;
+  } else if (!num_threads_configured) {
+    cache_ps_config["num_threads"] = ready_queue_count;
+  }
+
+  cache_ps_num_threads_ = cache_ps_config["num_threads"].get<uint32_t>();
+  region_               = std::make_unique<LocalShmRegion>();
   CHECK(region_->Create(
       region_name, slot_count, slot_buffer_bytes, ready_queue_count));
-  json cache_ps_config =
-      config_.contains("cache_ps") ? config_["cache_ps"] : json::object();
-  const uint32_t configured_num_threads =
-      cache_ps_config.value("num_threads", 1U);
-  cache_ps_config["num_threads"] =
-      std::max<uint32_t>(configured_num_threads, ready_queue_count);
   cache_ps_ = std::make_shared<CachePS>(cache_ps_config);
   runtimes_.clear();
   runtimes_.reserve(ready_queue_count);
