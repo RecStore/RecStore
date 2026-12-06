@@ -789,6 +789,31 @@ class TestRecStoreRunner(unittest.TestCase):
         # ops-layer low-hit latch and stop querying/filling.
         self.assertFalse(fake_client.gpu_cache_lookup_bypass_enabled)
 
+    def test_native_gpu_cache_step_metrics_use_per_step_deltas(self) -> None:
+        class _CountingClient:
+            def __init__(self) -> None:
+                self.rows = 1000
+                self.missing = 250
+
+            def get_gpu_cache_counters(self) -> tuple[int, int]:
+                return self.rows, self.missing
+
+        client = _CountingClient()
+        row: dict[str, object] = {}
+        baseline = recstore_runner._record_native_gpu_cache_step(
+            row, client, 0, 0
+        )
+        self.assertEqual(baseline, (1000, 250))
+        self.assertEqual(row["native_gpu_cache_query_rows"], 1000)
+        self.assertEqual(row["native_gpu_cache_missing_rows"], 250)
+        self.assertAlmostEqual(row["native_gpu_cache_hit_rate"], 0.75)
+
+        client.rows, client.missing = 1300, 260
+        recstore_runner._record_native_gpu_cache_step(row, client, *baseline)
+        self.assertEqual(row["native_gpu_cache_query_rows"], 300)
+        self.assertEqual(row["native_gpu_cache_missing_rows"], 10)
+        self.assertAlmostEqual(row["native_gpu_cache_hit_rate"], 290 / 300)
+
     def test_native_gpu_cache_write_through_requires_single_rank_sgd_local_shm(
         self,
     ) -> None:
