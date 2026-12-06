@@ -1032,6 +1032,10 @@ class RecStoreClient:
     ) -> int:
         """Submit an embedding update and return a handle for synchronization.
 
+        CUDA ``ids`` are kept on the device while a native GPU cache is
+        enabled, so the update invalidates only the updated keys instead of
+        clearing the whole cache.
+
         ``learning_rate`` is forwarded to the server so it can reject updates
         whose client rate does not match the server optimizer. 0 means the
         caller does not advertise a rate.
@@ -1040,9 +1044,17 @@ class RecStoreClient:
             raise RuntimeError(f"Tensor '{name}' has not been initialized.")
 
         submit_start = time.perf_counter()
-        ids = self._normalize_ids(ids, name=name)
+        # Keep CUDA ids only when a native GPU cache is resident. The C++ op
+        # stages CPU keys for the transport but forwards the original tensor to
+        # CacheActions, which then invalidates just these keys. CPU keys instead
+        # take the full-cache clear path, and a clear rebuilds the cache
+        # (cudaFree + cudaMalloc + stream sync) on every update step.
+        preserve_ids_device = bool(self._gpu_cache_enabled) and ids.device.type == "cuda"
+        ids = self._normalize_ids(
+            ids, preserve_device=preserve_ids_device, name=name
+        )
         ids_done = time.perf_counter()
-        grads = self._normalize_grads(grads)
+        grads = self._normalize_grads(grads, preserve_device=preserve_ids_device)
         grads_done = time.perf_counter()
 
         handle = self._next_async_handle
