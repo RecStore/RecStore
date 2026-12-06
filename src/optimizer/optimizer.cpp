@@ -2,8 +2,13 @@
 #include "ps/local_shm/local_shm_stage_report.h"
 #include "storage/index/dram/extendible_hash.h"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+
+#if defined(__x86_64__) || defined(__i386__)
+#  include <immintrin.h>
+#endif
 
 namespace {
 
@@ -703,6 +708,108 @@ void AdamW::UpdateFlat(
   UpdateRows(table, keys.Data(), grads, num_rows, embedding_dim, tid);
 }
 
+struct AdamWRowParams {
+  float beta1;
+  float one_minus_beta1;
+  float beta2;
+  float one_minus_beta2;
+  float correction1;
+  float correction2;
+  float decay;
+  float learning_rate;
+  float epsilon;
+};
+
+void AdamWRowUpdateScalar(
+    const float* grads,
+    float* param,
+    float* first,
+    float* second,
+    int64_t dim,
+    const AdamWRowParams& q) {
+  for (int64_t col = 0; col < dim; ++col) {
+    const float grad  = grads[col];
+    first[col]        = q.beta1 * first[col] + q.one_minus_beta1 * grad;
+    second[col]       = q.beta2 * second[col] + q.one_minus_beta2 * grad * grad;
+    const float m_hat = first[col] * q.correction1;
+    const float v_hat = second[col] * q.correction2;
+    param[col]        = q.decay * param[col] -
+                 q.learning_rate * m_hat / (std::sqrt(v_hat) + q.epsilon);
+  }
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+// Default-on AVX2/FMA path. The scalar version stays available for CPUs
+// without AVX2 and for A/B runs via RECSTORE_OPTIMIZER_AVX2=0.
+__attribute__((target("avx2,fma"), noinline)) void AdamWRowUpdateAvx2(
+    const float* grads,
+    float* param,
+    float* first,
+    float* second,
+    int64_t dim,
+    const AdamWRowParams& q) {
+  const __m256 vbeta1       = _mm256_set1_ps(q.beta1);
+  const __m256 vone_minus_1 = _mm256_set1_ps(q.one_minus_beta1);
+  const __m256 vbeta2       = _mm256_set1_ps(q.beta2);
+  const __m256 vone_minus_2 = _mm256_set1_ps(q.one_minus_beta2);
+  const __m256 vcorr1       = _mm256_set1_ps(q.correction1);
+  const __m256 vcorr2       = _mm256_set1_ps(q.correction2);
+  const __m256 vdecay       = _mm256_set1_ps(q.decay);
+  const __m256 vlr          = _mm256_set1_ps(q.learning_rate);
+  const __m256 veps         = _mm256_set1_ps(q.epsilon);
+
+  int64_t col = 0;
+  for (; col + 8 <= dim; col += 8) {
+    const __m256 grad = _mm256_loadu_ps(grads + col);
+    const __m256 p    = _mm256_loadu_ps(param + col);
+    __m256 m1         = _mm256_loadu_ps(first + col);
+    __m256 m2         = _mm256_loadu_ps(second + col);
+    m1 = _mm256_fmadd_ps(vbeta1, m1, _mm256_mul_ps(vone_minus_1, grad));
+    m2 = _mm256_fmadd_ps(
+        vbeta2, m2, _mm256_mul_ps(vone_minus_2, _mm256_mul_ps(grad, grad)));
+    const __m256 m_hat   = _mm256_mul_ps(m1, vcorr1);
+    const __m256 v_hat   = _mm256_mul_ps(m2, vcorr2);
+    const __m256 denom   = _mm256_add_ps(_mm256_sqrt_ps(v_hat), veps);
+    const __m256 updated = _mm256_fmsub_ps(
+        vdecay, p, _mm256_div_ps(_mm256_mul_ps(vlr, m_hat), denom));
+    _mm256_storeu_ps(first + col, m1);
+    _mm256_storeu_ps(second + col, m2);
+    _mm256_storeu_ps(param + col, updated);
+  }
+  for (; col < dim; ++col) {
+    const float grad  = grads[col];
+    first[col]        = q.beta1 * first[col] + q.one_minus_beta1 * grad;
+    second[col]       = q.beta2 * second[col] + q.one_minus_beta2 * grad * grad;
+    const float m_hat = first[col] * q.correction1;
+    const float v_hat = second[col] * q.correction2;
+    param[col]        = q.decay * param[col] -
+                 q.learning_rate * m_hat / (std::sqrt(v_hat) + q.epsilon);
+  }
+}
+#endif
+
+using AdamWRowUpdateFn = void (*)(
+    const float*, float*, float*, float*, int64_t, const AdamWRowParams&);
+
+AdamWRowUpdateFn SelectAdamWRowUpdate() {
+#if defined(__x86_64__) || defined(__i386__)
+  static const AdamWRowUpdateFn selected = [] {
+    const char* disable = std::getenv("RECSTORE_OPTIMIZER_AVX2");
+    if (disable != nullptr && std::strcmp(disable, "0") == 0) {
+      return &AdamWRowUpdateScalar;
+    }
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+      return &AdamWRowUpdateAvx2;
+    }
+    return &AdamWRowUpdateScalar;
+  }();
+  return selected;
+#else
+  return &AdamWRowUpdateScalar;
+#endif
+}
+
 void AdamW::UpdateRows(
     const std::string& table,
     const uint64_t* keys,
@@ -746,6 +853,17 @@ void AdamW::UpdateRows(
   const float decay       = 1.0f - learning_rate_ * weight_decay_;
   const float correction1 = 1.0f / bias1;
   const float correction2 = 1.0f / bias2;
+  const AdamWRowParams row_params{
+      beta1_,
+      1.0f - beta1_,
+      beta2_,
+      1.0f - beta2_,
+      correction1,
+      correction2,
+      decay,
+      learning_rate_,
+      epsilon_};
+  const AdamWRowUpdateFn row_update = SelectAdamWRowUpdate();
   for (int64_t row = 0; row < num_rows; ++row) {
     const auto index      = static_cast<size_t>(row);
     const float* row_grad = grads + row * embedding_dim;
@@ -779,19 +897,12 @@ void AdamW::UpdateRows(
                 second[index].Data() + embedding_dim,
                 moment2.begin());
     }
-    for (int64_t col = 0; col < embedding_dim; ++col) {
-      const float grad = row_grad[col];
-      moment1[static_cast<size_t>(col)] =
-          beta1_ * moment1[static_cast<size_t>(col)] + (1.0f - beta1_) * grad;
-      moment2[static_cast<size_t>(col)] =
-          beta2_ * moment2[static_cast<size_t>(col)] +
-          (1.0f - beta2_) * grad * grad;
-      const float m_hat = moment1[static_cast<size_t>(col)] * correction1;
-      const float v_hat = moment2[static_cast<size_t>(col)] * correction2;
-      param[static_cast<size_t>(col)] =
-          decay * param[static_cast<size_t>(col)] -
-          learning_rate_ * m_hat / (std::sqrt(v_hat) + epsilon_);
-    }
+    row_update(row_grad,
+               param.data(),
+               moment1.data(),
+               moment2.data(),
+               embedding_dim,
+               row_params);
     const std::string param_value(reinterpret_cast<const char*>(param.data()),
                                   param.size() * sizeof(float));
     const std::string first_value(reinterpret_cast<const char*>(moment1.data()),
