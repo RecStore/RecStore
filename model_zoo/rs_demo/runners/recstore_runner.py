@@ -260,6 +260,40 @@ def _gpu_cache_counters(client: Any) -> tuple[int, int]:
     return int(rows), int(missing)
 
 
+def _enable_native_gpu_cache_write_through(
+    cfg: RunConfig, client: Any, world_size: int, sparse_optimizer: Any
+) -> bool:
+    """Keep updated rows resident on the single-rank local_shm SGD path.
+
+    The PS applies ``value -= lr * grad`` and the cache can replay exactly that
+    increment on resident rows. AdamW/AdaGrad-style optimizers carry state the
+    cache does not have, and a second rank or a remote PS would break the
+    "cache row equals PS row" invariant, so both keep per-key invalidation.
+    """
+    if not cfg.enable_native_gpu_cache or int(world_size) != 1:
+        return False
+    if type(sparse_optimizer) is not recstore.SparseSGD:
+        return False
+    if not cfg.recstore_enable_fusion:
+        return False
+    if not client.is_shared_local_shm_table():
+        return False
+    setter = getattr(
+        client, "set_local_update_flat_gpu_cache_write_through", None
+    )
+    if not callable(setter):
+        raise RuntimeError(
+            "--enable-native-gpu-cache write-through requires a "
+            "lib_recstore_ops build with GPU cache support"
+        )
+    setter(True)
+    print(
+        "[rs_demo] native GPU cache write-through enabled "
+        "(single-rank SGD, local_shm flat update)"
+    )
+    return True
+
+
 def _record_native_gpu_cache_step(
     row: dict[str, Any],
     client: Any,
@@ -686,6 +720,9 @@ class RecStoreRunner(BenchmarkRunner):
 
             native_gpu_cache_capacity = _enable_native_gpu_cache(
                 cfg, client, world_size
+            )
+            native_gpu_cache_write_through = _enable_native_gpu_cache_write_through(
+                cfg, client, world_size, sparse_optimizer
             )
 
             if _maybe_warmup_gpu_local_shm_fast_path(cfg=cfg, client=client, device=device):
@@ -1217,6 +1254,7 @@ class RecStoreRunner(BenchmarkRunner):
                         float(total_queries - total_misses) / total_queries
                         if total_queries else 0.0
                     ),
+                    "write_through": bool(native_gpu_cache_write_through),
                 }
                 print(
                     "[rs_demo] native GPU cache hit rate: "

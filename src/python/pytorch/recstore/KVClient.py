@@ -788,6 +788,35 @@ class RecStoreClient:
     def set_clear_gpu_cache_after_cpu_update(self, enabled: bool) -> None:
         self._clear_gpu_cache_after_cpu_update = bool(enabled)
 
+    def set_local_update_flat_gpu_cache_write_through(self, enabled: bool) -> None:
+        """Keep resident rows instead of evicting them after local flat updates.
+
+        When enabled, ``local_update_flat`` applies the same
+        ``value -= learning_rate * grad`` to resident cache rows that the
+        server applies to the PS. It is only exact for a unique-key ``SGD``
+        update on a single rank, where the cache row and the PS row start
+        equal and receive the identical increment. Other optimizers,
+        multi-rank deployments and remote updates must keep per-key
+        invalidation, so the caller owns this decision.
+        """
+        setter = getattr(
+            self.ops, "set_local_update_flat_gpu_cache_write_through", None
+        )
+        if not callable(setter):
+            if enabled:
+                raise RuntimeError(
+                    "local_update_flat GPU cache write-through requires a "
+                    "lib_recstore_ops build with GPU cache support"
+                )
+            return
+        setter(bool(enabled))
+
+    def is_local_update_flat_gpu_cache_write_through(self) -> bool:
+        getter = getattr(
+            self.ops, "is_local_update_flat_gpu_cache_write_through", None
+        )
+        return bool(getter()) if callable(getter) else False
+
     def set_prefetch_table_name(self, name: str) -> None:
         if name not in self._tensor_meta:
             raise RuntimeError(f"Tensor '{name}' has not been initialized.")
