@@ -52,6 +52,7 @@ class _FakeRecStoreClient:
         self.gpu_cache_lookup_bypass_enabled: bool | None = True
         self.gpu_cache_clear_count = 0
         self.clear_after_cpu_update_flags: list[bool] = []
+        self.write_through_flags: list[bool] = []
         self.gpu_cache_sgd_update_calls = []
         self.local_shm_warmup_calls = 0
         self._shared_local_shm_table = False
@@ -85,6 +86,9 @@ class _FakeRecStoreClient:
 
     def set_clear_gpu_cache_after_cpu_update(self, enabled: bool) -> None:
         self.clear_after_cpu_update_flags.append(bool(enabled))
+
+    def set_local_update_flat_gpu_cache_write_through(self, enabled: bool) -> None:
+        self.write_through_flags.append(bool(enabled))
 
     def apply_sgd_update_gpu_cache(self, name, ids, grads, *, learning_rate) -> bool:
         self.gpu_cache_sgd_update_calls.append(
@@ -781,6 +785,41 @@ class TestRecStoreRunner(unittest.TestCase):
 
         self.assertEqual(fake_client.enable_gpu_cache_calls, [(2048, 4)])
         self.assertTrue(fake_client.gpu_cache_enabled)
+
+    def test_native_gpu_cache_write_through_requires_single_rank_sgd_local_shm(
+        self,
+    ) -> None:
+        cfg = RunConfig(backend="recstore", enable_native_gpu_cache=True)
+        sgd = recstore_runner.recstore.SparseSGD([], lr=0.01)
+        client = _FakeRecStoreClient()
+        client._shared_local_shm_table = True
+
+        self.assertTrue(
+            recstore_runner._enable_native_gpu_cache_write_through(
+                cfg, client, 1, sgd
+            )
+        )
+        self.assertEqual(client.write_through_flags, [True])
+
+        # Multi-rank, non-SGD, remote PS and disabled-cache layouts must not
+        # replay the update on the cache.
+        self.assertFalse(
+            recstore_runner._enable_native_gpu_cache_write_through(
+                cfg, client, 2, sgd
+            )
+        )
+        self.assertFalse(
+            recstore_runner._enable_native_gpu_cache_write_through(
+                cfg, client, 1, object()
+            )
+        )
+        client._shared_local_shm_table = False
+        self.assertFalse(
+            recstore_runner._enable_native_gpu_cache_write_through(
+                cfg, client, 1, sgd
+            )
+        )
+        self.assertEqual(client.write_through_flags, [True])
 
     def test_parse_config_accepts_read_mode_bagpipe_choice(self) -> None:
         cfg = config.parse_config(["--backend", "recstore", "--read-mode", "bagpipe"])
