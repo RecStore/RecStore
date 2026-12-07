@@ -798,6 +798,12 @@ class RecStoreClient:
         equal and receive the identical increment. Other optimizers,
         multi-rank deployments and remote updates must keep per-key
         invalidation, so the caller owns this decision.
+
+        It also requires a single-threaded step: no cache fill may run between
+        ``EmbUpdateCached`` and ``ApplySgdUpdateBestEffortGpuCache``, because a
+        fill that reads the post-update PS row would then receive the same
+        increment a second time. Continuous mode overlaps steps with background
+        fills and must keep per-key invalidation.
         """
         setter = getattr(
             self.ops, "set_local_update_flat_gpu_cache_write_through", None
