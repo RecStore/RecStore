@@ -50,13 +50,13 @@ public:
     std::lock_guard<std::mutex> lock(mu_);
     // std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> Query(
     // torch::Tensor keys) {
-    const cudaStream_t stream = at::cuda::getDefaultCUDAStream();
 
     torch::Device device = keys.device();
     TORCH_CHECK(device.is_cuda(),
                 "The tensor of requested indices must be on GPU.");
     c10::cuda::CUDAGuard device_guard(device);
     SetDeviceLocked(device);
+    const cudaStream_t stream = at::cuda::getDefaultCUDAStream(device.index());
 
     TORCH_CHECK(keys.scalar_type() == torch::kLong,
                 "The tensor of requested indices must be of type int64.");
@@ -99,7 +99,6 @@ public:
 
   void Replace(torch::Tensor keys, torch::Tensor values) {
     std::lock_guard<std::mutex> lock(mu_);
-    const cudaStream_t stream = at::cuda::getDefaultCUDAStream();
     TORCH_CHECK(keys.scalar_type() == torch::kLong,
                 "The tensor of requested indices must be of type int64.");
     TORCH_CHECK(keys.sizes()[0] == values.sizes()[0],
@@ -112,6 +111,7 @@ public:
                 "The tensor of requested indices must be on GPU.");
     c10::cuda::CUDAGuard device_guard(device);
     SetDeviceLocked(device);
+    const cudaStream_t stream = at::cuda::getDefaultCUDAStream(device.index());
 
     WaitForPreviousLocked(stream);
     cache.Replace(keys.data_ptr<key_t>(),
@@ -122,10 +122,24 @@ public:
   }
 
   virtual ~GpuCache() {
-    if (last_event_ != nullptr) {
-      c10::cuda::CUDAGuard device_guard(device_);
-      cudaEventDestroy(last_event_);
-      last_event_ = nullptr;
+    if (last_event_ == nullptr) {
+      return;
+    }
+    // Synchronize before member `cache` frees GPU memory (Replace is async),
+    // and avoid throwing CUDAGuard inside a noexcept destructor during
+    // teardown.
+    int prev_device       = -1;
+    const bool got_device = cudaGetDevice(&prev_device) == cudaSuccess;
+    const bool switched =
+        got_device && device_ >= 0 && prev_device != device_ &&
+        cudaSetDevice(device_) == cudaSuccess;
+    if (device_ < 0 || (got_device && prev_device == device_) || switched) {
+      (void)cudaEventSynchronize(last_event_);
+      (void)cudaEventDestroy(last_event_);
+    }
+    last_event_ = nullptr;
+    if (switched) {
+      (void)cudaSetDevice(prev_device);
     }
   }
 
@@ -138,6 +152,12 @@ private:
   void SetDeviceLocked(const torch::Device& device) {
     if (device_ < 0) {
       device_ = device.index();
+    } else {
+      TORCH_CHECK(device_ == device.index(),
+                  "GpuCache device mismatch: expected ",
+                  device_,
+                  ", got ",
+                  device.index());
     }
   }
 
