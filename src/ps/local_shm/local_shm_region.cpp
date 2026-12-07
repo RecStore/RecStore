@@ -4,9 +4,11 @@
 
 #include <cerrno>
 #include <cstring>
+#include <limits>
 
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -39,8 +41,20 @@ bool LocalShmRegion::Create(const std::string& region_name,
   slot_count_        = slot_count;
   slot_buffer_bytes_ = slot_buffer_bytes;
   ready_queue_count_ = ready_queue_count;
-  mapped_size_ =
-      TotalRegionBytes(slot_count_, slot_buffer_bytes_, ready_queue_count_);
+
+  std::size_t total_bytes = 0;
+  if (!TryTotalRegionBytes(
+          slot_count_, slot_buffer_bytes_, ready_queue_count_, &total_bytes) ||
+      total_bytes >
+          static_cast<std::size_t>(std::numeric_limits<off_t>::max())) {
+    LOG(ERROR) << "LocalShmRegion::Create invalid geometry for " << region_name_
+               << ": slot_count=" << slot_count_
+               << " slot_buffer_bytes=" << slot_buffer_bytes_
+               << " ready_queue_count=" << ready_queue_count_
+               << " overflows the addressable region size";
+    return false;
+  }
+  mapped_size_ = total_bytes;
 
   fd_ = shm_open(region_name_.c_str(), O_CREAT | O_RDWR, 0666);
   if (fd_ < 0) {
@@ -48,6 +62,48 @@ bool LocalShmRegion::Create(const std::string& region_name,
                << std::strerror(errno);
     return false;
   }
+
+  // ftruncate on tmpfs succeeds lazily, so an oversized /dev/shm region would
+  // only fail later with SIGBUS when pages are first faulted. Check free space
+  // before growing the backing file.
+  struct stat st {};
+  if (fstat(fd_, &st) != 0) {
+    LOG(ERROR) << "fstat failed for " << region_name_ << ": "
+               << std::strerror(errno);
+    Close();
+    return false;
+  }
+  const uint64_t existing_bytes =
+      st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
+  struct statvfs vfs {};
+  if (fstatvfs(fd_, &vfs) != 0) {
+    LOG(WARNING) << "fstatvfs failed for " << region_name_ << ": "
+                 << std::strerror(errno)
+                 << "; skipping /dev/shm free-space preflight";
+  } else {
+    const uint64_t avail_bytes =
+        static_cast<uint64_t>(vfs.f_bavail) *
+        static_cast<uint64_t>(vfs.f_frsize);
+    const uint64_t mapped_bytes = static_cast<uint64_t>(mapped_size_);
+    const uint64_t needed_growth =
+        mapped_bytes > existing_bytes ? mapped_bytes - existing_bytes : 0;
+    if (needed_growth > avail_bytes) {
+      LOG(ERROR) << "LocalShmRegion create for " << region_name_ << " needs "
+                 << (mapped_bytes >> 20) << " MiB but only "
+                 << (avail_bytes >> 20) << " MiB is available in /dev/shm ("
+                 << (needed_growth >> 20) << " MiB growth; slot_count="
+                 << slot_count_ << " slot_buffer_bytes=" << slot_buffer_bytes_
+                 << "); reduce local_shm.slot_count / "
+                    "local_shm.slot_buffer_bytes or increase /dev/shm size";
+      const bool created_region = existing_bytes == 0;
+      if (created_region) {
+        shm_unlink(region_name_.c_str());
+      }
+      Close();
+      return false;
+    }
+  }
+
   if (ftruncate(fd_, static_cast<off_t>(mapped_size_)) != 0) {
     LOG(ERROR) << "ftruncate failed for " << region_name_ << ": "
                << std::strerror(errno);
