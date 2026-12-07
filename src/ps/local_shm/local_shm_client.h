@@ -59,7 +59,7 @@ struct LocalShmActiveRequestProfile {
 class LocalShmPSClient : public BasePSClient {
 public:
   explicit LocalShmPSClient(json config);
-  ~LocalShmPSClient() override = default;
+  ~LocalShmPSClient() override;
 
   int64_t ExchangeSparseGradientCommit(const std::string& table,
                                        const std::string& payload) override;
