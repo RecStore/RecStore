@@ -839,6 +839,70 @@ TEST_P(KVEngineCartesianTest,
   }
 }
 
+TEST_P(KVEngineCartesianTest,
+       ApplySgdUpdateFlatConcurrentMissesPublishOneEntry) {
+  if (value_type_ != "DRAM_VALUE_STORE") {
+    GTEST_SKIP() << "Direct flat SGD update requires DRAM_VALUE_STORE";
+  }
+
+  constexpr int64_t kDim = 32;
+  constexpr int kThreads = 8;
+  constexpr int kRounds  = 20;
+  constexpr float kLr    = 0.01f;
+  constexpr float kGrad  = 1.0f;
+  std::vector<uint64_t> keys;
+  for (uint64_t i = 0; i < 32; ++i) {
+    keys.push_back(9000 + i);
+  }
+  std::vector<float> grads(keys.size() * kDim, kGrad);
+  std::atomic<int> failures{0};
+
+  // All writers start from an empty index and race to publish the same rows.
+  // Two publishers would create a second index entry, leak a value row, and
+  // drop one batch of gradients.
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&]() {
+      for (int round = 0; round < kRounds; ++round) {
+        if (!kv_engine_->ApplySgdUpdateFlat(
+                base::ConstArray<uint64_t>(keys),
+                grads.data(),
+                static_cast<int64_t>(keys.size()),
+                kDim,
+                kLr,
+                0,
+                0)) {
+          ++failures;
+          return;
+        }
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  ASSERT_EQ(failures.load(), 0);
+
+  const float expected = -kLr * kGrad * static_cast<float>(kThreads * kRounds);
+  for (uint64_t key : keys) {
+    std::string value;
+    kv_engine_->Get(key, value, 0);
+    ASSERT_EQ(value.size(), sizeof(float) * kDim) << "key " << key;
+    const auto* floats = reinterpret_cast<const float*>(value.data());
+    for (int64_t col = 0; col < kDim; ++col) {
+      EXPECT_NEAR(floats[col], expected, 1e-4f) << "key " << key;
+    }
+  }
+
+  // clear() removes one entry per tracked key. A duplicated entry would
+  // survive and keep reporting the key as present.
+  kv_engine_->clear();
+  for (uint64_t key : keys) {
+    EXPECT_FALSE(kv_engine_->Exists(key, 0)) << "key " << key;
+  }
+}
+
 TEST_P(KVEngineCartesianTest, BatchPutMixedOverwriteAndRealloc) {
   const std::vector<uint64_t> keys = {7001, 7002, 7003, 7004};
   std::vector<std::vector<float>> initial_values(
