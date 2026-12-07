@@ -163,7 +163,13 @@ public:
 
   bool HasConcurrentOwnedReads() const override { return read_epochs_; }
 
-  void DrainBackgroundWork() override { WaitForBackgroundWork(); }
+  void DrainBackgroundWork() override {
+    WaitForBackgroundWork();
+    // Queued miss publications become visible state (index entries and
+    // tracked keys), so checkpoint, load and clear paths must not run ahead
+    // of them.
+    WaitForMissingInserts();
+  }
 
   void Get(const uint64_t key, std::string& value, unsigned tid) override {
     bool cold = false;
@@ -555,8 +561,9 @@ public:
   }
 
   void WaitForMissingInserts() {
-    if (!AsyncMissingInsertEnabled())
-      return;
+    // Drain even when the feature is currently off: a job queued while it was
+    // on must still be observed, otherwise the following update can race the
+    // queued publication.
     std::unique_lock<std::mutex> lock(missing_mu_);
     missing_cv_.wait(lock, [this] {
       return missing_queue_.empty() && !missing_active_;
@@ -665,6 +672,10 @@ public:
     {
       std::lock_guard<std::mutex> lock(missing_mu_);
       missing_stop_ = true;
+      // Best-effort jobs: drop the backlog instead of inserting up to
+      // kMissingQueueKeyLimit rows during teardown.
+      missing_queue_.clear();
+      missing_queued_keys_ = 0;
     }
     missing_cv_.notify_all();
     if (missing_thread_.joinable())
@@ -1044,6 +1055,9 @@ public:
         update_offset > row_dim || update_dim > row_dim - update_offset) {
       return false;
     }
+    // This path rejects missing rows, so it must not inspect the index while
+    // a queued publication for the same key is still in flight.
+    WaitForMissingInserts();
     const size_t row_bytes = static_cast<size_t>(row_dim) * sizeof(float);
     if (default_value_size_hint_ != row_bytes ||
         !value_store_->GetLayoutId().plain()) {

@@ -1086,6 +1086,35 @@ TEST_P(KVEngineCartesianTest,
   }
 }
 
+TEST_P(KVEngineCartesianTest, ApplySgdUpdateFlatRangeDrainsQueuedMissInsert) {
+  if (value_type_ != "DRAM_VALUE_STORE") {
+    GTEST_SKIP() << "Async missing-row insert requires DRAM_VALUE_STORE";
+  }
+  ScopedEnvVar async_flag("RECSTORE_ASYNC_MISSING_INSERT", "1");
+
+  constexpr int64_t kDim     = 32;
+  const uint64_t missing_key = 5201;
+  base::ConstArray<uint64_t> keys(&missing_key, 1);
+
+  // The read miss queues an async zero-row publication for this key.
+  std::vector<float> out(kDim, -1.0f);
+  ASSERT_TRUE(kv_engine_->BatchGetFlat(keys, out.data(), 1, kDim, 0));
+
+  // The range update rejects rows that are still missing, so it must drain
+  // the queued publication instead of racing it.
+  std::vector<float> grads(kDim, 2.0f);
+  ASSERT_TRUE(kv_engine_->ApplySgdUpdateFlatRange(
+      keys, grads.data(), 1, kDim, 0, kDim, 0.5f, 0));
+
+  std::string value;
+  kv_engine_->Get(missing_key, value, 0);
+  ASSERT_EQ(value.size(), static_cast<size_t>(kDim) * sizeof(float));
+  const auto* floats = reinterpret_cast<const float*>(value.data());
+  for (int64_t col = 0; col < kDim; ++col) {
+    EXPECT_FLOAT_EQ(floats[col], -1.0f);
+  }
+}
+
 TEST_P(KVEngineCartesianTest, BatchPutMixedOverwriteAndRealloc) {
   const std::vector<uint64_t> keys = {7001, 7002, 7003, 7004};
   std::vector<std::vector<float>> initial_values(
