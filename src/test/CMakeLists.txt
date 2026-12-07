@@ -107,13 +107,11 @@ target_link_libraries(test_ssd_layout PUBLIC
 )
 add_test(NAME test_ssd_layout COMMAND test_ssd_layout)
 
-# CCEH has no build target of its own; compile it into this test so the
-# index implementation is exercised without changing the production build.
 add_executable(test_cceh
     test_cceh.cpp
-    ${PROJECT_SOURCE_DIR}/src/storage/index/ssd/CCEH.cpp
 )
 target_link_libraries(test_cceh PUBLIC
+    cceh
     base
     io_backend
     boost_context
@@ -260,7 +258,6 @@ endif()
 
 add_executable(test_kvengine
     test_kvengine.cpp
-    ${PROJECT_SOURCE_DIR}/src/storage/index/ssd/CCEH.cpp
 )
 target_compile_definitions(test_kvengine PRIVATE ${RECSTORE_KVENGINE_TEST_DEFS})
 target_link_libraries(test_kvengine PUBLIC

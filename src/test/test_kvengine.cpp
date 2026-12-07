@@ -30,7 +30,6 @@
 #include "storage/kv_engine/engine_factory.h"
 #include "storage/kv_engine/engine_selector.h"
 #include "storage/kv_engine/load_db.h"
-#include "storage/index/ssd/ssd_extendible_hash_index.h"
 #include "storage/nvm/pet_kv/pet_hash.h"
 #include "test_io_uring_helper.h"
 
