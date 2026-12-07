@@ -1019,6 +1019,64 @@ TEST_F(OptimizerKvTest, AdaGradFlatFallsBackDuringCheckpointDump) {
   ExpectAdaGradRows(initial, restored.get(), tags);
 }
 
+TEST_F(OptimizerKvTest, RowWiseAdaGradFlatFallsBackDuringCheckpointDump) {
+  constexpr int64_t kDim      = 8;
+  constexpr uint64_t kTableId = 15;
+  const std::string metadata  = R"({"run_id":"rowwise-retention"})";
+  BaseKVConfig config         = DramConfig(16, kDim, "retention-rowwise");
+  auto store      = std::make_unique<BlockingDramValueStore>(config);
+  auto* store_ptr = store.get();
+  auto engine     = std::make_unique<CountingComposite>(
+      std::make_unique<DramUnorderedMapIndex>(config),
+      std::move(store),
+      /*num_threads=*/2,
+      /*read_epochs=*/false,
+      /*retired_rows_limit=*/65536,
+      /*value_size_hint=*/static_cast<size_t>(kDim) * sizeof(float));
+
+  RowWiseAdaGrad optimizer(kLearningRate, kEpsilon);
+  EmbeddingTableConfig table_config{16, static_cast<uint64_t>(kDim)};
+  table_config.table_id = kTableId;
+  optimizer.Init({"table"}, table_config, engine.get());
+  const AdaGradKeys tags = MakeAdaGradKeys(kTableId);
+
+  std::unordered_map<uint64_t, AdaGradRow> initial;
+  for (uint64_t key = 0; key < 4; ++key) {
+    AdaGradRow row;
+    row.param.assign(static_cast<size_t>(kDim), 1.0f + static_cast<float>(key));
+    row.accum.assign(1, 0.0f);
+    initial.emplace(key, std::move(row));
+  }
+  SeedAdaGradRows(engine.get(), tags, initial);
+
+  const std::filesystem::path checkpoint = root_ / "rowwise-retention.ckpt";
+  store_ptr->BlockNextRead();
+  std::atomic<bool> saved{false};
+  std::thread dump([&] {
+    saved.store(engine->SaveCheckpoint(checkpoint.string(), metadata));
+  });
+  store_ptr->WaitForRead();
+
+  std::vector<uint64_t> keys{TaggedKey(0, tags.param)};
+  std::vector<float> grads(static_cast<size_t>(kDim), 2.0f);
+  optimizer.UpdateFlat("table", keys, grads.data(), 1, kDim, 0);
+  EXPECT_EQ(engine->row_wise_calls, 1);
+  EXPECT_EQ(engine->row_wise_in_place, 0);
+
+  auto updated = initial;
+  ApplyReferenceRowWiseAdaGrad(&updated[0], grads.data(), kDim);
+  ExpectAdaGradRows(updated, engine.get(), tags);
+
+  store_ptr->Release();
+  dump.join();
+  ASSERT_TRUE(saved.load());
+
+  auto restored =
+      MakeEngine(DramConfig(16, kDim, "retention-rowwise-restored"));
+  ASSERT_TRUE(restored->LoadCheckpoint(checkpoint.string(), metadata));
+  ExpectAdaGradRows(initial, restored.get(), tags);
+}
+
 // SSD rows are not directly addressable, so the fast path must decline and the
 // BatchPut write-back has to keep persisting both tensors.
 TEST_F(OptimizerKvTest, AdaGradFlatPersistsOnSsd) {
