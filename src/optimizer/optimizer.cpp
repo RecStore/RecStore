@@ -82,6 +82,49 @@ void ValidateFlatUpdateArgs(const base::ConstArray<uint64_t>& keys,
   }
 }
 
+// Points at each reader item's gradient row. Items are laid out with a header
+// between rows, so they cannot be handed to the engine as one dense block; the
+// engine takes a row pointer per item instead.
+void FillReaderGradRows(const ParameterCompressReader* reader,
+                        int64_t embedding_dim,
+                        std::vector<float>* padded,
+                        std::vector<const float*>* rows) {
+  const int size = static_cast<int>(reader->item_size());
+  rows->resize(static_cast<size_t>(size));
+  bool dense = true;
+  for (int i = 0; i < size; ++i) {
+    const auto* item                = reader->item(i);
+    (*rows)[static_cast<size_t>(i)] = item->data();
+    dense                           = dense && item->dim == embedding_dim;
+  }
+  if (dense)
+    return;
+  // A short item only updates its own columns; zero-fill the rest so the row
+  // still sees the same gradient as the dense path.
+  const size_t dim = static_cast<size_t>(embedding_dim);
+  padded->resize(static_cast<size_t>(size) * dim);
+  for (int i = 0; i < size; ++i) {
+    const auto* item = reader->item(i);
+    float* dst       = padded->data() + static_cast<size_t>(i) * dim;
+    int64_t count    = std::min<int64_t>(embedding_dim, item->dim);
+    if (count < 0)
+      count = 0;
+    std::copy_n(item->data(), count, dst);
+    std::fill(dst + count, dst + embedding_dim, 0.0f);
+    (*rows)[static_cast<size_t>(i)] = dst;
+  }
+}
+
+// Dense grads to the per-row pointers the engine fast path takes.
+void FillDenseGradRows(const float* grads,
+                       int64_t num_rows,
+                       int64_t embedding_dim,
+                       std::vector<const float*>* rows) {
+  rows->resize(static_cast<size_t>(num_rows));
+  for (int64_t row = 0; row < num_rows; ++row)
+    (*rows)[static_cast<size_t>(row)] = grads + row * embedding_dim;
+}
+
 // Splits one direct sparse update into its stages so the perf report can tell
 // index probing, value-store reads, the in-place write-back, and the
 // missing-row inserts apart. The stage buckets are disjoint.
@@ -380,67 +423,28 @@ void AdaGrad::Update(
         "Accumulated gradient table not found: " + acc_table);
   }
 
-  int size                   = reader->item_size();
+  const int size = reader->item_size();
+  if (size == 0)
+    return;
   std::vector<uint64_t> keys = CollectReaderKeys(reader);
-  if (!keys.empty()) {
-    CheckUpdateKeyTag(keys[0], param_it->second->Tag(), table);
-  }
+  CheckUpdateKeyTag(keys[0], param_it->second->Tag(), table);
 
-  const auto params       = FetchOwnedRows(param_it->second, keys, tid);
-  const auto accumulators = FetchOwnedRows(acc_it->second, keys, tid);
-
-  const KeyGroups groups = BuildKeyGroups(keys);
-  std::vector<std::vector<float>> group_params(groups.keys.size());
-  std::vector<std::vector<float>> group_accumulators(groups.keys.size());
-  std::vector<char> present(groups.keys.size(), 0);
-  for (size_t group = 0; group < groups.keys.size(); ++group) {
-    const size_t first = groups.first_row[group];
-    if (params[first].empty() || accumulators[first].empty()) {
-      // Fallback to sequential initialization if not found
-      // (This is rare in training but kept for robustness)
-      continue;
-    }
-    group_params[group]       = params[first];
-    group_accumulators[group] = accumulators[first];
-    present[group]            = 1;
+  const int64_t embedding_dim = param_it->second->EmbeddingDim();
+  if (embedding_dim <= 0) {
+    throw std::runtime_error("AdaGrad requires a positive embedding dimension");
   }
-
-  for (int i = 0; i < size; ++i) {
-    const auto* item   = reader->item(i);
-    const size_t group = groups.row_group[static_cast<size_t>(i)];
-    if (!present[group])
-      continue;
-
-    float* param_data = group_params[group].data();
-    float* acc_data   = group_accumulators[group].data();
-    const int dim =
-        std::min(static_cast<int>(group_params[group].size()), item->dim);
-#pragma omp simd
-    for (int j = 0; j < dim; ++j) {
-      acc_data[j] += item->data()[j] * item->data()[j];
-      const float adaptive_lr =
-          learning_rate_ / (std::sqrt(acc_data[j]) + epsilon_);
-      param_data[j] -= adaptive_lr * item->data()[j];
-    }
-  }
-
-  std::vector<uint64_t> updated_keys;
-  std::vector<base::ConstArray<float>> updated_params;
-  std::vector<base::ConstArray<float>> updated_accumulators;
-  for (size_t group = 0; group < groups.keys.size(); ++group) {
-    if (!present[group])
-      continue;
-    updated_keys.push_back(groups.keys[group]);
-    updated_params.emplace_back(group_params[group].data(),
-                                static_cast<int>(group_params[group].size()));
-    updated_accumulators.emplace_back(
-        group_accumulators[group].data(),
-        static_cast<int>(group_accumulators[group].size()));
-  }
-  if (!updated_keys.empty()) {
-    param_it->second->BatchPut(updated_keys, &updated_params, tid);
-    acc_it->second->BatchPut(updated_keys, &updated_accumulators, tid);
-  }
+  thread_local std::vector<float> padded;
+  thread_local std::vector<const float*> grad_rows;
+  FillReaderGradRows(reader, embedding_dim, &padded, &grad_rows);
+  // Same single implementation for both transports so the DRAM fast path and
+  // the SSD write-back cover this entry point too.
+  UpdateFlatRows(
+      table,
+      base::ConstArray<uint64_t>(keys),
+      grad_rows.data(),
+      size,
+      embedding_dim,
+      tid);
 }
 
 void AdaGrad::UpdateFlat(
@@ -451,7 +455,18 @@ void AdaGrad::UpdateFlat(
     int64_t embedding_dim,
     unsigned tid) {
   ValidateFlatUpdateArgs(keys, grads, num_rows, embedding_dim);
+  thread_local std::vector<const float*> grad_rows;
+  FillDenseGradRows(grads, num_rows, embedding_dim, &grad_rows);
+  UpdateFlatRows(table, keys, grad_rows.data(), num_rows, embedding_dim, tid);
+}
 
+void AdaGrad::UpdateFlatRows(
+    std::string table,
+    const base::ConstArray<uint64_t>& keys,
+    const float* const* grad_rows,
+    int64_t num_rows,
+    int64_t embedding_dim,
+    unsigned tid) {
   auto param_it = tensor_map_.find(table);
   if (param_it == tensor_map_.end()) {
     throw std::runtime_error("Table not found: " + table);
@@ -467,6 +482,17 @@ void AdaGrad::UpdateFlat(
   if (keys.Size() > 0) {
     CheckUpdateKeyTag(keys[0], param_it->second->Tag(), table);
   }
+
+  BaseKV::AdaGradUpdateParams fast_params;
+  fast_params.learning_rate   = learning_rate_;
+  fast_params.epsilon         = epsilon_;
+  fast_params.parameter_tag   = param_it->second->Tag();
+  fast_params.accumulator_tag = acc_it->second->Tag();
+  if (param_it->second->ApplyAdaGradUpdateFlat(
+          keys, grad_rows, num_rows, embedding_dim, fast_params, tid)) {
+    return;
+  }
+
   std::vector<uint64_t> key_vec(keys.Data(), keys.Data() + keys.Size());
   const auto params       = FetchOwnedRows(param_it->second, key_vec, tid);
   const auto accumulators = FetchOwnedRows(acc_it->second, key_vec, tid);
@@ -501,7 +527,7 @@ void AdaGrad::UpdateFlat(
     const size_t group = groups.row_group[static_cast<size_t>(row)];
     if (!present[group])
       continue;
-    const float* row_grad = grads + row * embedding_dim;
+    const float* row_grad = grad_rows[row];
     float* param_data     = group_params.data() + group * dim;
     float* acc_data       = group_accumulators.data() + group * dim;
 #pragma omp simd
@@ -573,83 +599,31 @@ void RowWiseAdaGrad::Update(
         "Row-wise accumulated gradient table not found: " + acc_table);
   }
 
-  int size                   = reader->item_size();
+  const int size = reader->item_size();
+  if (size == 0)
+    return;
   std::vector<uint64_t> keys = CollectReaderKeys(reader);
-  if (!keys.empty()) {
-    CheckUpdateKeyTag(keys[0], param_it->second->Tag(), table);
-  }
+  CheckUpdateKeyTag(keys[0], param_it->second->Tag(), table);
 
-  const auto params       = FetchOwnedRows(param_it->second, keys, tid);
-  const auto accumulators = FetchOwnedRows(acc_it->second, keys, tid);
-
-  const KeyGroups groups = BuildKeyGroups(keys);
-  std::vector<std::vector<float>> group_params(groups.keys.size());
-  std::vector<std::vector<float>> group_accumulators(groups.keys.size());
-  const int64_t expected_dim = param_it->second->EmbeddingDim();
-  for (size_t group = 0; group < groups.keys.size(); ++group) {
-    const size_t first = groups.first_row[group];
-    group_params[group].assign(static_cast<size_t>(expected_dim), 0.0f);
-    group_accumulators[group].assign(1, 0.0f);
-    if (!params[first].empty()) {
-      if (static_cast<int64_t>(params[first].size()) != expected_dim) {
-        throw std::runtime_error(
-            "RowWiseAdaGrad::Update embedding_dim mismatch for table " + table);
-      }
-      group_params[group] = params[first];
-    }
-    if (!accumulators[first].empty()) {
-      if (accumulators[first].size() != 1) {
-        throw std::runtime_error(
-            "RowWiseAdaGrad::Update embedding_dim mismatch for table " + table);
-      }
-      group_accumulators[group] = accumulators[first];
-    }
-  }
-
+  const int64_t embedding_dim = param_it->second->EmbeddingDim();
   for (int i = 0; i < size; ++i) {
-    const auto* item   = reader->item(i);
-    const size_t group = groups.row_group[static_cast<size_t>(i)];
-    if (item->dim != expected_dim) {
+    if (reader->item(i)->dim != embedding_dim) {
       throw std::runtime_error(
           "RowWiseAdaGrad::Update embedding_dim mismatch for table " + table);
     }
-    const int dim = item->dim;
-
-    float grad_square_mean = 0.0;
-#pragma omp simd reduction(+ : grad_square_mean)
-    for (int j = 0; j < dim; ++j) {
-      grad_square_mean += item->data()[j] * item->data()[j];
-    }
-    grad_square_mean /= dim;
-
-    float& accumulated_grad = group_accumulators[group][0];
-    accumulated_grad += grad_square_mean;
-    const float adaptive_lr =
-        learning_rate_ / (std::sqrt(accumulated_grad) + epsilon_);
-    float* param_data = group_params[group].data();
-#pragma omp simd
-    for (int j = 0; j < dim; ++j) {
-      param_data[j] -= adaptive_lr * item->data()[j];
-    }
   }
-
-  // Persist both tensors: BatchGet returns copies for SSD rows, so the local
-  // updates above are not visible to a later read without this write-back.
-  std::vector<uint64_t> updated_keys;
-  std::vector<base::ConstArray<float>> updated_params;
-  std::vector<base::ConstArray<float>> updated_accumulators;
-  for (size_t group = 0; group < groups.keys.size(); ++group) {
-    updated_keys.push_back(groups.keys[group]);
-    updated_params.emplace_back(group_params[group].data(),
-                                static_cast<int>(group_params[group].size()));
-    updated_accumulators.emplace_back(
-        group_accumulators[group].data(),
-        static_cast<int>(group_accumulators[group].size()));
-  }
-  if (!updated_keys.empty()) {
-    param_it->second->BatchPut(updated_keys, &updated_params, tid);
-    acc_it->second->BatchPut(updated_keys, &updated_accumulators, tid);
-  }
+  thread_local std::vector<float> padded;
+  thread_local std::vector<const float*> grad_rows;
+  FillReaderGradRows(reader, embedding_dim, &padded, &grad_rows);
+  // Same single implementation for both transports so the DRAM fast path and
+  // the SSD write-back cover this entry point too.
+  UpdateFlatRows(
+      table,
+      base::ConstArray<uint64_t>(keys),
+      grad_rows.data(),
+      size,
+      embedding_dim,
+      tid);
 }
 
 void RowWiseAdaGrad::UpdateFlat(
@@ -660,7 +634,18 @@ void RowWiseAdaGrad::UpdateFlat(
     int64_t embedding_dim,
     unsigned tid) {
   ValidateFlatUpdateArgs(keys, grads, num_rows, embedding_dim);
+  thread_local std::vector<const float*> grad_rows;
+  FillDenseGradRows(grads, num_rows, embedding_dim, &grad_rows);
+  UpdateFlatRows(table, keys, grad_rows.data(), num_rows, embedding_dim, tid);
+}
 
+void RowWiseAdaGrad::UpdateFlatRows(
+    std::string table,
+    const base::ConstArray<uint64_t>& keys,
+    const float* const* grad_rows,
+    int64_t num_rows,
+    int64_t embedding_dim,
+    unsigned tid) {
   auto param_it = tensor_map_.find(table);
   if (param_it == tensor_map_.end()) {
     throw std::runtime_error("Table not found: " + table);
@@ -676,6 +661,17 @@ void RowWiseAdaGrad::UpdateFlat(
   if (keys.Size() > 0) {
     CheckUpdateKeyTag(keys[0], param_it->second->Tag(), table);
   }
+
+  BaseKV::AdaGradUpdateParams fast_params;
+  fast_params.learning_rate   = learning_rate_;
+  fast_params.epsilon         = epsilon_;
+  fast_params.parameter_tag   = param_it->second->Tag();
+  fast_params.accumulator_tag = acc_it->second->Tag();
+  if (param_it->second->ApplyRowWiseAdaGradUpdateFlat(
+          keys, grad_rows, num_rows, embedding_dim, fast_params, tid)) {
+    return;
+  }
+
   std::vector<uint64_t> key_vec(keys.Data(), keys.Data() + keys.Size());
   const auto params       = FetchOwnedRows(param_it->second, key_vec, tid);
   const auto accumulators = FetchOwnedRows(acc_it->second, key_vec, tid);
@@ -707,7 +703,7 @@ void RowWiseAdaGrad::UpdateFlat(
 
   for (int64_t row = 0; row < num_rows; ++row) {
     const size_t group     = groups.row_group[static_cast<size_t>(row)];
-    const float* row_grad  = grads + row * embedding_dim;
+    const float* row_grad  = grad_rows[row];
     float grad_square_mean = 0.0f;
 #pragma omp simd reduction(+ : grad_square_mean)
     for (int64_t col = 0; col < embedding_dim; ++col) {

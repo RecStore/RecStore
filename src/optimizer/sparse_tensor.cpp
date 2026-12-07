@@ -96,3 +96,27 @@ bool SparseTensor::ApplyAdamWUpdateFlat(
          kv->ApplyAdamWUpdateFlat(
              keys, grads, num_rows, embedding_dim, params, tid);
 }
+
+bool SparseTensor::ApplyAdaGradUpdateFlat(
+    const base::ConstArray<uint64_t>& keys,
+    const float* const* grad_rows,
+    int64_t num_rows,
+    int64_t embedding_dim,
+    const BaseKV::AdaGradUpdateParams& params,
+    unsigned tid) {
+  return kv != nullptr &&
+         kv->ApplyAdaGradUpdateFlat(
+             keys, grad_rows, num_rows, embedding_dim, params, tid);
+}
+
+bool SparseTensor::ApplyRowWiseAdaGradUpdateFlat(
+    const base::ConstArray<uint64_t>& keys,
+    const float* const* grad_rows,
+    int64_t num_rows,
+    int64_t embedding_dim,
+    const BaseKV::AdaGradUpdateParams& params,
+    unsigned tid) {
+  return kv != nullptr &&
+         kv->ApplyRowWiseAdaGradUpdateFlat(
+             keys, grad_rows, num_rows, embedding_dim, params, tid);
+}

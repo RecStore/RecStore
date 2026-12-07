@@ -273,6 +273,57 @@ public:
     return false;
   }
 
+  // AdaGrad and RowWiseAdaGrad own two tensors that share the row ids: the
+  // parameter and one accumulator row. The accumulator is embedding_dim wide
+  // for AdaGrad and a single float for RowWiseAdaGrad. Repeated keys accumulate
+  // every gradient into one entry in input order; missing keys are skipped by
+  // AdaGrad and inserted from zero by RowWiseAdaGrad, exactly like the
+  // row-wise BatchGet/BatchPut path the optimizer falls back to.
+  struct AdaGradUpdateParams {
+    float learning_rate     = 0.0f;
+    float epsilon           = 0.0f;
+    uint8_t parameter_tag   = 0;
+    uint8_t accumulator_tag = 0;
+  };
+
+  // grad_rows[row] points at embedding_dim gradient floats. The pointer form
+  // lets the compressed reader transport hand over its per-item payloads
+  // without flattening them into a dense buffer first.
+  //
+  // A true return means the rows were updated in place. False asks the caller
+  // to run the allocating BatchGet/BatchPut path instead.
+  virtual bool ApplyAdaGradUpdateFlat(
+      base::ConstArray<uint64_t> keys,
+      const float* const* grad_rows,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const AdaGradUpdateParams& params,
+      unsigned tid) {
+    (void)keys;
+    (void)grad_rows;
+    (void)num_rows;
+    (void)embedding_dim;
+    (void)params;
+    (void)tid;
+    return false;
+  }
+
+  virtual bool ApplyRowWiseAdaGradUpdateFlat(
+      base::ConstArray<uint64_t> keys,
+      const float* const* grad_rows,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const AdaGradUpdateParams& params,
+      unsigned tid) {
+    (void)keys;
+    (void)grad_rows;
+    (void)num_rows;
+    (void)embedding_dim;
+    (void)params;
+    (void)tid;
+    return false;
+  }
+
   // AdamW applies one sparse step to three tensors that share the row ids:
   // the parameter, the first moment, and the second moment. The tags identify
   // each tensor in the 8-bit tagged key layout used by the optimizer (#400).

@@ -1006,6 +1006,28 @@ public:
     return true;
   }
 
+  bool ApplyAdaGradUpdateFlat(
+      base::ConstArray<uint64_t> keys,
+      const float* const* grad_rows,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const AdaGradUpdateParams& params,
+      unsigned tid) override {
+    return ApplyAdaGradUpdateFlatImpl(
+        keys, grad_rows, num_rows, embedding_dim, params, tid, false);
+  }
+
+  bool ApplyRowWiseAdaGradUpdateFlat(
+      base::ConstArray<uint64_t> keys,
+      const float* const* grad_rows,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const AdaGradUpdateParams& params,
+      unsigned tid) override {
+    return ApplyAdaGradUpdateFlatImpl(
+        keys, grad_rows, num_rows, embedding_dim, params, tid, true);
+  }
+
   bool ApplyAdamWUpdateFlat(
       base::ConstArray<uint64_t> keys,
       const float* grads,
@@ -1882,6 +1904,123 @@ private:
              "_calls=" + std::to_string(calls.load());
     }
   };
+
+  // AdaGrad/RowWiseAdaGrad in-place path. It is the zero-allocation DRAM form
+  // of the optimizer update: the two tensors share the row ids, so one batched
+  // index lookup resolves both and the gradient is applied to the live rows.
+  // Repeated keys hit the same handle, so they accumulate in input order.
+  //
+  // It returns false for everything it cannot rewrite safely, which keeps the
+  // optimizer on its allocating FetchOwnedRows + BatchPut path:
+  //   - read epochs or an online tier, where BatchGet hands out copies;
+  //   - a checkpoint dump holding the handles it snapshotted (retention);
+  //   - a value store without direct DRAM backing (SSD_SLAB, tiered, static
+  //     layouts), so the SSD writeback that fixed the lost updates stays in
+  //     effect;
+  //   - any missing key or unexpected row size, because this path cannot
+  //     insert and must not write a partial row (RowWiseAdaGrad inserts
+  //     missing rows from zero, AdaGrad skips them).
+  //
+  // It takes the exclusive checkpoint lock plus ApplySgdUpdateFlat's four
+  // publication guards, so no concurrent Put/BatchPut/Delete or checkpoint
+  // handle snapshot can replace a row under the in-place writes.
+  bool ApplyAdaGradUpdateFlatImpl(
+      base::ConstArray<uint64_t> keys,
+      const float* const* grad_rows,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const BaseKV::AdaGradUpdateParams& params,
+      unsigned tid,
+      bool row_wise) {
+    if (read_epochs_ || online_store_ != nullptr)
+      return false;
+    if (grad_rows == nullptr || keys.Size() != static_cast<size_t>(num_rows) ||
+        num_rows < 0 || embedding_dim <= 0) {
+      return false;
+    }
+    if (num_rows == 0)
+      return true;
+    // Only a directly addressable DRAM store can be rewritten in place; tiered
+    // and SSD stores keep a handle's bytes behind a copy or a page read.
+    if (value_store_->RDMABackingData() == nullptr)
+      return false;
+    const size_t row_bytes = static_cast<size_t>(embedding_dim) * sizeof(float);
+    const size_t acc_bytes = row_wise ? sizeof(float) : row_bytes;
+    const int tag_bits     = static_cast<int>(sizeof(params.parameter_tag) * 8);
+    const int shift        = static_cast<int>(sizeof(uint64_t) * 8) - tag_bits;
+    const uint64_t key_mask = ~0ULL >> tag_bits;
+    const size_t rows       = static_cast<size_t>(num_rows);
+
+    thread_local std::vector<uint64_t> tagged_keys;
+    thread_local std::vector<uint64_t> handles;
+    thread_local std::vector<float*> param_rows;
+    thread_local std::vector<float*> acc_rows;
+
+    tagged_keys.resize(rows * 2);
+    const uint8_t tags[2] = {params.parameter_tag, params.accumulator_tag};
+    for (size_t tensor = 0; tensor < 2; ++tensor) {
+      const uint64_t tag = static_cast<uint64_t>(tags[tensor]) << shift;
+      for (size_t row = 0; row < rows; ++row)
+        tagged_keys[tensor * rows + row] = tag | (keys[row] & key_mask);
+    }
+
+    WaitForRetirementBudget();
+    auto read_epoch  = LockReadEpoch();
+    auto online_lock = LockOnlineWrite();
+    BumpOnlineGeneration();
+    std::unique_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
+    if (checkpoint_retention_active_.load(std::memory_order_relaxed))
+      return false;
+
+    handles.assign(tagged_keys.size(), kValueHandleNone);
+    index_->BatchGet(
+        base::ConstArray<uint64_t>(tagged_keys), handles.data(), tid);
+    // Every row must already live in a directly addressable value of exactly
+    // the row size, otherwise the caller's BatchPut path owns the write. All
+    // rows are validated before the first mutation.
+    param_rows.resize(rows);
+    acc_rows.resize(rows);
+    for (size_t row = 0; row < rows; ++row) {
+      const char* param = value_store_->DirectPtr(handles[row]);
+      const char* acc   = value_store_->DirectPtr(handles[rows + row]);
+      if (param == nullptr || acc == nullptr ||
+          value_store_->SlotCapacity(handles[row]) != row_bytes ||
+          value_store_->SlotCapacity(handles[rows + row]) != acc_bytes) {
+        return false;
+      }
+      param_rows[row] = reinterpret_cast<float*>(const_cast<char*>(param));
+      acc_rows[row]   = reinterpret_cast<float*>(const_cast<char*>(acc));
+    }
+
+    for (int64_t row = 0; row < num_rows; ++row) {
+      const size_t index    = static_cast<size_t>(row);
+      const float* row_grad = grad_rows[index];
+      float* param          = param_rows[index];
+      float* acc            = acc_rows[index];
+      if (row_wise) {
+        float grad_square_mean = 0.0f;
+#pragma omp simd reduction(+ : grad_square_mean)
+        for (int64_t col = 0; col < embedding_dim; ++col)
+          grad_square_mean += row_grad[col] * row_grad[col];
+        grad_square_mean /= static_cast<float>(embedding_dim);
+        acc[0] += grad_square_mean;
+        const float adaptive_lr =
+            params.learning_rate / (std::sqrt(acc[0]) + params.epsilon);
+#pragma omp simd
+        for (int64_t col = 0; col < embedding_dim; ++col)
+          param[col] -= adaptive_lr * row_grad[col];
+        continue;
+      }
+#pragma omp simd
+      for (int64_t col = 0; col < embedding_dim; ++col) {
+        acc[col] += row_grad[col] * row_grad[col];
+        const float adaptive_lr =
+            params.learning_rate / (std::sqrt(acc[col]) + params.epsilon);
+        param[col] -= adaptive_lr * row_grad[col];
+      }
+    }
+    return true;
+  }
 
   // A dump may still read handles snapshotted before it released
   // checkpoint_mu_, so every rewritten row is published as a new allocation.

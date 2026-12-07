@@ -72,4 +72,18 @@ public:
       int64_t embedding_dim,
       const BaseKV::AdamWUpdateParams& params,
       unsigned tid);
+  bool ApplyAdaGradUpdateFlat(
+      const base::ConstArray<uint64_t>& keys,
+      const float* const* grad_rows,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const BaseKV::AdaGradUpdateParams& params,
+      unsigned tid);
+  bool ApplyRowWiseAdaGradUpdateFlat(
+      const base::ConstArray<uint64_t>& keys,
+      const float* const* grad_rows,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const BaseKV::AdaGradUpdateParams& params,
+      unsigned tid);
 };

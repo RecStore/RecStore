@@ -92,6 +92,14 @@ public:
                   int64_t num_rows,
                   int64_t embedding_dim,
                   unsigned tid) override;
+
+private:
+  void UpdateFlatRows(std::string table,
+                      const base::ConstArray<uint64_t>& keys,
+                      const float* const* grad_rows,
+                      int64_t num_rows,
+                      int64_t embedding_dim,
+                      unsigned tid);
 };
 
 class RowWiseAdaGrad : public Optimizer {
@@ -117,6 +125,14 @@ public:
                   int64_t num_rows,
                   int64_t embedding_dim,
                   unsigned tid) override;
+
+private:
+  void UpdateFlatRows(std::string table,
+                      const base::ConstArray<uint64_t>& keys,
+                      const float* const* grad_rows,
+                      int64_t num_rows,
+                      int64_t embedding_dim,
+                      unsigned tid);
 };
 
 // Sparse AdamW keeps first/second moments and a persisted step counter in

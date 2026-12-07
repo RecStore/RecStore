@@ -49,6 +49,20 @@ public:
   explicit CountingComposite(const BaseKVConfig& config)
       : KVEngineComposite(config) {}
 
+  CountingComposite(std::unique_ptr<Index> index,
+                    std::unique_ptr<ValueStore> value_store,
+                    int num_threads,
+                    bool read_epochs,
+                    uint64_t retired_rows_limit,
+                    size_t value_size_hint)
+      : KVEngineComposite(
+            std::move(index),
+            std::move(value_store),
+            num_threads,
+            read_epochs,
+            retired_rows_limit,
+            value_size_hint) {}
+
   bool ApplyAdamWUpdateFlat(
       base::ConstArray<uint64_t> keys,
       const float* grads,
@@ -61,7 +75,39 @@ public:
         keys, grads, num_rows, embedding_dim, params, tid);
   }
 
-  int calls = 0;
+  bool ApplyAdaGradUpdateFlat(
+      base::ConstArray<uint64_t> keys,
+      const float* const* grad_rows,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const AdaGradUpdateParams& params,
+      unsigned tid) override {
+    ++adagrad_calls;
+    const bool in_place = KVEngineComposite::ApplyAdaGradUpdateFlat(
+        keys, grad_rows, num_rows, embedding_dim, params, tid);
+    adagrad_in_place += in_place ? 1 : 0;
+    return in_place;
+  }
+
+  bool ApplyRowWiseAdaGradUpdateFlat(
+      base::ConstArray<uint64_t> keys,
+      const float* const* grad_rows,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const AdaGradUpdateParams& params,
+      unsigned tid) override {
+    ++row_wise_calls;
+    const bool in_place = KVEngineComposite::ApplyRowWiseAdaGradUpdateFlat(
+        keys, grad_rows, num_rows, embedding_dim, params, tid);
+    row_wise_in_place += in_place ? 1 : 0;
+    return in_place;
+  }
+
+  int calls             = 0;
+  int adagrad_calls     = 0;
+  int adagrad_in_place  = 0;
+  int row_wise_calls    = 0;
+  int row_wise_in_place = 0;
 };
 
 struct RowState {
@@ -73,6 +119,11 @@ struct RowState {
 class BlockingDramValueStore : public DramValueStore {
 public:
   using DramValueStore::DramValueStore;
+
+  uint64_t AllocAndWrite(const void* data, size_t size) override {
+    ++allocations;
+    return DramValueStore::AllocAndWrite(data, size);
+  }
 
   void ReadValue(uint64_t handle, std::string& value) override {
     WaitOnce();
@@ -99,6 +150,10 @@ public:
     }
     cv_.notify_all();
   }
+
+  // Counts value allocations so tests can assert an update rewrote rows in
+  // place instead of republishing them.
+  std::atomic<int> allocations{0};
 
 private:
   void WaitOnce() {
@@ -280,6 +335,162 @@ void ExpectRowsMatch(const std::unordered_map<uint64_t, RowState>& expected,
       EXPECT_NEAR(second[c], entry.second.second_moment[c], 1e-6);
     }
   }
+}
+
+// AdaGrad and RowWiseAdaGrad both keep one accumulator row per key; the
+// RowWise accumulator is a single float.
+struct AdaGradKeys {
+  uint64_t param = 0;
+  uint64_t accum = 0;
+};
+
+AdaGradKeys MakeAdaGradKeys(uint64_t table_id) {
+  AdaGradKeys keys;
+  keys.param = MakeTensorTag(table_id, 0, 2);
+  keys.accum = MakeTensorTag(table_id, 1, 2);
+  return keys;
+}
+
+struct AdaGradRow {
+  std::vector<float> param;
+  std::vector<float> accum;
+};
+
+void ApplyReferenceAdaGrad(AdaGradRow* row, const float* grad, int64_t dim) {
+  for (int64_t col = 0; col < dim; ++col) {
+    const size_t c = static_cast<size_t>(col);
+    row->accum[c] += grad[col] * grad[col];
+    const float adaptive_lr =
+        kLearningRate / (std::sqrt(row->accum[c]) + kEpsilon);
+    row->param[c] -= adaptive_lr * grad[col];
+  }
+}
+
+void ApplyReferenceRowWiseAdaGrad(
+    AdaGradRow* row, const float* grad, int64_t dim) {
+  float grad_square_mean = 0.0f;
+  for (int64_t col = 0; col < dim; ++col)
+    grad_square_mean += grad[col] * grad[col];
+  grad_square_mean /= static_cast<float>(dim);
+  row->accum[0] += grad_square_mean;
+  const float adaptive_lr =
+      kLearningRate / (std::sqrt(row->accum[0]) + kEpsilon);
+  for (int64_t col = 0; col < dim; ++col)
+    row->param[static_cast<size_t>(col)] -= adaptive_lr * grad[col];
+}
+
+void SeedAdaGradRows(BaseKV* engine,
+                     const AdaGradKeys& tags,
+                     const std::unordered_map<uint64_t, AdaGradRow>& rows) {
+  for (const auto& entry : rows) {
+    engine->Put(
+        TaggedKey(entry.first, tags.param), FloatBytes(entry.second.param), 0);
+    engine->Put(
+        TaggedKey(entry.first, tags.accum), FloatBytes(entry.second.accum), 0);
+  }
+}
+
+void ExpectAdaGradRows(const std::unordered_map<uint64_t, AdaGradRow>& expected,
+                       BaseKV* engine,
+                       const AdaGradKeys& tags) {
+  for (const auto& entry : expected) {
+    if (entry.second.param.empty())
+      continue;
+    std::string value;
+    engine->Get(TaggedKey(entry.first, tags.param), value, 0);
+    ASSERT_EQ(value.size(), entry.second.param.size() * sizeof(float))
+        << "key=" << entry.first;
+    const auto param = FloatValues(value);
+    for (size_t c = 0; c < param.size(); ++c)
+      EXPECT_NEAR(param[c], entry.second.param[c], 1e-6)
+          << "key=" << entry.first << " col=" << c;
+    engine->Get(TaggedKey(entry.first, tags.accum), value, 0);
+    ASSERT_EQ(value.size(), entry.second.accum.size() * sizeof(float));
+    const auto accum = FloatValues(value);
+    for (size_t c = 0; c < accum.size(); ++c)
+      EXPECT_NEAR(accum[c], entry.second.accum[c], 1e-6)
+          << "key=" << entry.first << " col=" << c;
+  }
+}
+
+void ExpectAdaGradRowAbsent(
+    BaseKV* engine, const AdaGradKeys& tags, uint64_t key) {
+  std::string value;
+  engine->Get(TaggedKey(key, tags.param), value, 0);
+  EXPECT_TRUE(value.empty()) << "key=" << key;
+  engine->Get(TaggedKey(key, tags.accum), value, 0);
+  EXPECT_TRUE(value.empty()) << "key=" << key;
+}
+
+// Two identical-width steps including a duplicate key and one never-seeded key.
+// AdaGrad skips the absent key, RowWiseAdaGrad inserts it from zero, and both
+// accumulate duplicates in input order.
+void RunAdaGradSequence(BaseKV* engine, int64_t dim, bool row_wise) {
+  constexpr uint64_t kTableId = 9;
+  std::unique_ptr<Optimizer> optimizer;
+  if (row_wise)
+    optimizer = std::make_unique<RowWiseAdaGrad>(kLearningRate, kEpsilon);
+  else
+    optimizer = std::make_unique<AdaGrad>(kLearningRate, kEpsilon);
+  EmbeddingTableConfig config{32, static_cast<uint64_t>(dim)};
+  config.table_id = kTableId;
+  optimizer->Init({"table"}, config, engine);
+  const AdaGradKeys tags = MakeAdaGradKeys(kTableId);
+
+  std::unordered_map<uint64_t, AdaGradRow> expected;
+  for (uint64_t key = 0; key < 6; ++key) {
+    AdaGradRow row;
+    row.param.resize(static_cast<size_t>(dim));
+    row.accum.assign(row_wise ? 1 : static_cast<size_t>(dim), 0.0f);
+    for (int64_t col = 0; col < dim; ++col) {
+      row.param[static_cast<size_t>(col)] =
+          0.01f * static_cast<float>(key + 1) * static_cast<float>(col + 1);
+    }
+    expected.emplace(key, std::move(row));
+  }
+  SeedAdaGradRows(engine, tags, expected);
+
+  auto run_step = [&](const std::vector<uint64_t>& keys) {
+    const size_t rows = keys.size();
+    std::vector<float> grads(rows * static_cast<size_t>(dim));
+    for (size_t row = 0; row < rows; ++row) {
+      for (int64_t col = 0; col < dim; ++col) {
+        grads[row * static_cast<size_t>(dim) + static_cast<size_t>(col)] =
+            0.05f * static_cast<float>(row + 1) -
+            0.01f * static_cast<float>(col);
+      }
+    }
+    std::vector<uint64_t> tagged_keys;
+    tagged_keys.reserve(rows);
+    for (uint64_t key : keys)
+      tagged_keys.push_back(TaggedKey(key, tags.param));
+    optimizer->UpdateFlat(
+        "table", tagged_keys, grads.data(), static_cast<int64_t>(rows), dim, 0);
+
+    for (size_t row = 0; row < rows; ++row) {
+      AdaGradRow& expected_row = expected[keys[row]];
+      if (expected_row.param.empty()) {
+        if (!row_wise)
+          continue;
+        expected_row.param.assign(static_cast<size_t>(dim), 0.0f);
+        expected_row.accum.assign(1, 0.0f);
+      }
+      const float* grad = grads.data() + row * static_cast<size_t>(dim);
+      if (row_wise)
+        ApplyReferenceRowWiseAdaGrad(&expected_row, grad, dim);
+      else
+        ApplyReferenceAdaGrad(&expected_row, grad, dim);
+    }
+  };
+
+  run_step({1, 2, 3});
+  // A duplicate key accumulates both gradients into one row.
+  run_step({2, 2, 4});
+  // 9 was never seeded: AdaGrad leaves it absent, RowWiseAdaGrad inserts it.
+  run_step({0, 9});
+  ExpectAdaGradRows(expected, engine, tags);
+  if (!row_wise)
+    ExpectAdaGradRowAbsent(engine, tags, 9);
 }
 
 void RunAdamWSequence(BaseKV* engine, int64_t dim) {
@@ -681,6 +892,157 @@ TEST_F(OptimizerKvTest, AdamWFlatStaysConsistentUnderConcurrentWritesOnSsd) {
       /*rounds=*/2,
       /*with_checkpoint=*/false,
       {});
+}
+
+// DRAM rows are rewritten in place: the two test steps that touch only
+// existing rows must not allocate, and the third one falls back for the
+// missing key.
+TEST_F(OptimizerKvTest, AdaGradFlatUpdatesDramRowsInPlace) {
+  constexpr int64_t kDim = 8;
+  auto engine =
+      std::make_unique<CountingComposite>(DramConfig(32, kDim, "dram-adagrad"));
+  RunAdaGradSequence(engine.get(), kDim, /*row_wise=*/false);
+  EXPECT_EQ(engine->adagrad_calls, 3);
+  EXPECT_EQ(engine->adagrad_in_place, 2);
+}
+
+TEST_F(OptimizerKvTest, RowWiseAdaGradFlatUpdatesDramRowsInPlace) {
+  constexpr int64_t kDim = 8;
+  auto engine =
+      std::make_unique<CountingComposite>(DramConfig(32, kDim, "dram-rowwise"));
+  RunAdaGradSequence(engine.get(), kDim, /*row_wise=*/true);
+  EXPECT_EQ(engine->row_wise_calls, 3);
+  EXPECT_EQ(engine->row_wise_in_place, 2);
+}
+
+// A fully present DRAM batch must rewrite the existing values, not publish new
+// ones: zero store allocations while param and accumulator both change.
+TEST_F(OptimizerKvTest, AdaGradFlatDramBatchAllocatesNothing) {
+  constexpr int64_t kDim      = 8;
+  constexpr uint64_t kTableId = 11;
+  BaseKVConfig config         = DramConfig(32, kDim, "dram-adagrad-alloc");
+  auto store      = std::make_unique<BlockingDramValueStore>(config);
+  auto* store_ptr = store.get();
+  auto engine     = std::make_unique<KVEngineComposite>(
+      std::make_unique<DramUnorderedMapIndex>(config),
+      std::move(store),
+      /*num_threads=*/2,
+      /*read_epochs=*/false,
+      /*retired_rows_limit=*/65536,
+      /*value_size_hint=*/static_cast<size_t>(kDim) * sizeof(float));
+
+  AdaGrad optimizer(kLearningRate, kEpsilon);
+  EmbeddingTableConfig table_config{32, static_cast<uint64_t>(kDim)};
+  table_config.table_id = kTableId;
+  optimizer.Init({"table"}, table_config, engine.get());
+  const AdaGradKeys tags = MakeAdaGradKeys(kTableId);
+
+  std::unordered_map<uint64_t, AdaGradRow> rows;
+  for (uint64_t key = 0; key < 2; ++key) {
+    AdaGradRow row;
+    row.param.assign(static_cast<size_t>(kDim), 1.0f + static_cast<float>(key));
+    row.accum.assign(static_cast<size_t>(kDim), 0.5f);
+    rows.emplace(key, std::move(row));
+  }
+  SeedAdaGradRows(engine.get(), tags, rows);
+
+  std::vector<uint64_t> keys{
+      TaggedKey(0, tags.param), TaggedKey(1, tags.param)};
+  std::vector<float> grads(keys.size() * static_cast<size_t>(kDim), 0.25f);
+  store_ptr->allocations.store(0);
+  optimizer.UpdateFlat("table", keys, grads.data(), 2, kDim, 0);
+  EXPECT_EQ(store_ptr->allocations.load(), 0);
+
+  for (uint64_t key = 0; key < 2; ++key)
+    ApplyReferenceAdaGrad(&rows[key], grads.data() + key * kDim, kDim);
+  ExpectAdaGradRows(rows, engine.get(), tags);
+}
+
+// While a dump holds its handle snapshot the fast path must step aside: the
+// update goes through the COW write-back, the live rows still see it, and the
+// checkpoint keeps the pre-update bytes.
+TEST_F(OptimizerKvTest, AdaGradFlatFallsBackDuringCheckpointDump) {
+  constexpr int64_t kDim      = 8;
+  constexpr uint64_t kTableId = 13;
+  const std::string metadata  = R"({"run_id":"adagrad-retention"})";
+  BaseKVConfig config         = DramConfig(16, kDim, "retention-adagrad");
+  auto store      = std::make_unique<BlockingDramValueStore>(config);
+  auto* store_ptr = store.get();
+  auto engine     = std::make_unique<CountingComposite>(
+      std::make_unique<DramUnorderedMapIndex>(config),
+      std::move(store),
+      /*num_threads=*/2,
+      /*read_epochs=*/false,
+      /*retired_rows_limit=*/65536,
+      /*value_size_hint=*/static_cast<size_t>(kDim) * sizeof(float));
+
+  AdaGrad optimizer(kLearningRate, kEpsilon);
+  EmbeddingTableConfig table_config{16, static_cast<uint64_t>(kDim)};
+  table_config.table_id = kTableId;
+  optimizer.Init({"table"}, table_config, engine.get());
+  const AdaGradKeys tags = MakeAdaGradKeys(kTableId);
+
+  std::unordered_map<uint64_t, AdaGradRow> initial;
+  for (uint64_t key = 0; key < 4; ++key) {
+    AdaGradRow row;
+    row.param.assign(static_cast<size_t>(kDim), 1.0f + static_cast<float>(key));
+    row.accum.assign(static_cast<size_t>(kDim), 0.0f);
+    initial.emplace(key, std::move(row));
+  }
+  SeedAdaGradRows(engine.get(), tags, initial);
+
+  const std::filesystem::path checkpoint = root_ / "adagrad-retention.ckpt";
+  store_ptr->BlockNextRead();
+  std::atomic<bool> saved{false};
+  std::thread dump([&] {
+    saved.store(engine->SaveCheckpoint(checkpoint.string(), metadata));
+  });
+  store_ptr->WaitForRead();
+
+  std::vector<uint64_t> keys{TaggedKey(0, tags.param)};
+  std::vector<float> grads(static_cast<size_t>(kDim), 2.0f);
+  optimizer.UpdateFlat("table", keys, grads.data(), 1, kDim, 0);
+  EXPECT_EQ(engine->adagrad_calls, 1);
+  EXPECT_EQ(engine->adagrad_in_place, 0);
+
+  auto updated = initial;
+  ApplyReferenceAdaGrad(&updated[0], grads.data(), kDim);
+  ExpectAdaGradRows(updated, engine.get(), tags);
+
+  store_ptr->Release();
+  dump.join();
+  ASSERT_TRUE(saved.load());
+
+  auto restored =
+      MakeEngine(DramConfig(16, kDim, "retention-adagrad-restored"));
+  ASSERT_TRUE(restored->LoadCheckpoint(checkpoint.string(), metadata));
+  ExpectAdaGradRows(initial, restored.get(), tags);
+}
+
+// SSD rows are not directly addressable, so the fast path must decline and the
+// BatchPut write-back has to keep persisting both tensors.
+TEST_F(OptimizerKvTest, AdaGradFlatPersistsOnSsd) {
+  std::string reason;
+  if (!test_utils::CanUseIoUring(&reason))
+    GTEST_SKIP() << reason;
+  constexpr int64_t kDim = 8;
+  auto engine =
+      std::make_unique<CountingComposite>(SsdConfig(32, kDim, "ssd-adagrad"));
+  RunAdaGradSequence(engine.get(), kDim, /*row_wise=*/false);
+  EXPECT_EQ(engine->adagrad_calls, 3);
+  EXPECT_EQ(engine->adagrad_in_place, 0);
+}
+
+TEST_F(OptimizerKvTest, RowWiseAdaGradFlatPersistsOnSsd) {
+  std::string reason;
+  if (!test_utils::CanUseIoUring(&reason))
+    GTEST_SKIP() << reason;
+  constexpr int64_t kDim = 8;
+  auto engine =
+      std::make_unique<CountingComposite>(SsdConfig(32, kDim, "ssd-rowwise"));
+  RunAdaGradSequence(engine.get(), kDim, /*row_wise=*/true);
+  EXPECT_EQ(engine->row_wise_calls, 3);
+  EXPECT_EQ(engine->row_wise_in_place, 0);
 }
 
 } // namespace
