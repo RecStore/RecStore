@@ -980,6 +980,8 @@ TEST_F(LocalShmPSClientTest, DefaultServerSpawnsOneWorkerPerReadyQueue) {
   config["cache_ps"].erase("num_threads");
   config["local_shm"].erase("ready_queue_count");
   config["local_shm"].erase("slot_count");
+  // Keep the default 64-slot region well within Docker's 64 MiB /dev/shm.
+  config["local_shm"]["slot_buffer_bytes"] = 4096;
 
   LocalShmParameterServer server;
   server.Init(config);
@@ -1010,10 +1012,12 @@ TEST_F(LocalShmPSClientTest, ExplicitSingleReadyQueueOverrideIsRespected) {
 }
 
 TEST_F(LocalShmPSClientTest, LargeReadFansOutAcrossReadyQueues) {
-  constexpr int64_t kDim        = 128;
-  constexpr int64_t kReadRows   = 50000;
-  constexpr uint32_t kQueues    = 4;
-  constexpr uint32_t kSlotBytes = 8u << 20;
+  constexpr int64_t kDim      = 128;
+  constexpr int64_t kReadRows = 50000;
+  constexpr uint32_t kQueues  = 4;
+  // 8 slots x 2 MiB = 16 MiB stays comfortably inside Docker's 64 MiB /dev/shm
+  // while still fanning 50,000 rows out across all four ready queues.
+  constexpr uint32_t kSlotBytes = 2u << 20;
   auto config                   = MakeLocalShmConfig(
       MakeUniqueRegionName("recstore_local_shm_parallel_read"),
       kQueues,
