@@ -127,6 +127,12 @@ public:
   }
 
   using ValueStore::BatchAllocAndWrite;
+  // Batch publish window: Create links each key into shard.keys as soon as its
+  // slot is reserved, but the entry stays initialized=false until the whole
+  // batch reaches WriteLockedBatch. Engine callers are safe because
+  // KVEngineComposite::BatchPut publishes the index pointers only after this
+  // method returns, while a keyed direct read that races an in-flight batch may
+  // still observe initialized=false and miss until the batch completes.
   std::vector<uint64_t>
   BatchAllocAndWrite(const std::vector<uint64_t>& keys,
                      const std::vector<WriteSpec>& specs) override {
@@ -216,12 +222,46 @@ public:
         }
       } catch (...) {
         // Release shard locks before FreeLocked re-acquires entry->shard.
-        // created_locks stay held so every fresh entry can be rolled back.
         shard_locks.clear();
+        // Fresh entries of this pass are still exclusively locked by
+        // created_locks, so they can be retired without taking value locks.
         for (size_t i : pass_created) {
           Entry* entry = entries[i];
           if (entry && Matches(*entry, items[i].created_handle))
             FreeLocked(*entry);
+          items[i].created_handle = kValueHandleNone;
+        }
+        // Drop this pass's entry locks before locking entries created by
+        // earlier stale retries, so the rollback never inverts lock order.
+        created_locks.clear();
+        // Entries created by an earlier pass are no longer locked here. They
+        // are still unpublished (initialized=false) and owned by this batch, so
+        // re-lock them in canonical pointer order and retire any live handle.
+        std::vector<size_t> leaked;
+        for (size_t i = 0; i < items.size(); ++i)
+          if (items[i].created_handle != kValueHandleNone)
+            leaked.push_back(i);
+        std::vector<Entry*> rollback;
+        rollback.reserve(leaked.size());
+        for (size_t i : leaked) {
+          Entry* entry =
+              entries[i] ? entries[i] : Locate(items[i].created_handle);
+          if (entry)
+            rollback.push_back(entry);
+        }
+        std::sort(rollback.begin(), rollback.end(), std::less<Entry*>{});
+        rollback.erase(
+            std::unique(rollback.begin(), rollback.end()), rollback.end());
+        std::vector<std::unique_lock<ValueMutex>> rollback_locks;
+        rollback_locks.reserve(rollback.size());
+        for (Entry* entry : rollback)
+          rollback_locks.emplace_back(entry->mutex);
+        for (size_t i : leaked) {
+          Entry* entry =
+              entries[i] ? entries[i] : Locate(items[i].created_handle);
+          if (entry && Matches(*entry, items[i].created_handle))
+            FreeLocked(*entry);
+          items[i].created_handle = kValueHandleNone;
         }
         throw;
       }
@@ -342,8 +382,10 @@ public:
     candidates.reserve(order.size());
     for (size_t index : order) {
       Entry* entry = Locate(handles[index]);
-      if (!entry)
+      if (!entry) {
+        batch_write_stale_skips_.fetch_add(1, std::memory_order_relaxed);
         continue;
+      }
       candidates.push_back({entry, handles[index], &specs[index]});
     }
     std::sort(candidates.begin(),
@@ -361,8 +403,10 @@ public:
       locks.emplace_back(candidates[begin].entry->mutex);
       for (size_t i = begin; i < end; ++i) {
         Entry* entry = candidates[i].entry;
-        if (!Matches(*entry, candidates[i].handle))
+        if (!Matches(*entry, candidates[i].handle)) {
+          batch_write_stale_skips_.fetch_add(1, std::memory_order_relaxed);
           continue;
+        }
         ValidateSize(entry->key, candidates[i].spec->size);
         entries.push_back(entry);
         write_specs.push_back(candidates[i].spec);
@@ -371,6 +415,12 @@ public:
       begin = end;
     }
     WriteLockedBatch(entries, write_specs);
+  }
+
+  // Number of stale handles BatchWrite has skipped: a handle whose slot was
+  // never allocated, or one released before its entry lock was acquired.
+  uint64_t batch_write_stale_skips() const {
+    return batch_write_stale_skips_.load(std::memory_order_relaxed);
   }
 
   size_t Read(uint64_t handle, void* out, size_t capacity) override {
@@ -671,7 +721,9 @@ public:
         << " tiered_clock_failures=" << stats.failures
         << " tiered_clock_admission_rejects=" << stats.rejects
         << " tiered_clock_clean_evictions=" << stats.clean_evictions
-        << " tiered_clock_writebacks=" << stats.writebacks;
+        << " tiered_clock_writebacks=" << stats.writebacks
+        << " tiered_clock_batch_write_stale_skips="
+        << batch_write_stale_skips_.load(std::memory_order_relaxed);
     return out.str();
   }
 
@@ -1673,6 +1725,10 @@ private:
   std::unique_ptr<std::atomic<Chunk*>[]> chunks_;
   std::mutex directory_mutex_;
   std::atomic<uint64_t> next_slot_{0}, allocation_shard_{0}, dram_bytes_{0};
+  // Stale handles skipped by BatchWrite (slot never allocated, or released
+  // between Locate and the entry lock). Observability only; writes stay
+  // best-effort like the single-handle Write path.
+  std::atomic<uint64_t> batch_write_stale_skips_{0};
   inline static std::atomic<uint64_t> next_instance_{1};
   const uint64_t instance_ = next_instance_.fetch_add(1);
   mutable std::atomic<uint64_t> heat_accesses_{0}, next_heat_epoch_{1024};
