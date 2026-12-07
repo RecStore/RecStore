@@ -44,6 +44,40 @@ std::vector<float> FloatValues(const std::string& value) {
           value.size() / sizeof(float));
 }
 
+// Builds the flat ParameterCompressReader layout Optimizer::Update receives: an
+// item count, the end offset of every item, then the packed
+// ParameterCompressItem records. Each gradient vector also sets that item's
+// dim.
+std::vector<char>
+MakeParameterReaderBuffer(const std::vector<uint64_t>& keys,
+                          const std::vector<std::vector<float>>& grads) {
+  const int size = static_cast<int>(keys.size());
+  std::vector<int> ends(keys.size(), 0);
+  int item_bytes = 0;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    item_bytes += static_cast<int>(sizeof(ParameterCompressItem)) +
+                  static_cast<int>(grads[i].size() * sizeof(float));
+    ends[i] = item_bytes;
+  }
+  const size_t header = sizeof(int) + keys.size() * sizeof(int);
+  std::vector<char> buffer(header + static_cast<size_t>(item_bytes), 0);
+  std::memcpy(buffer.data(), &size, sizeof(int));
+  if (!ends.empty())
+    std::memcpy(
+        buffer.data() + sizeof(int), ends.data(), ends.size() * sizeof(int));
+  char* cursor = buffer.data() + header;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    auto* item = reinterpret_cast<ParameterCompressItem*>(cursor);
+    item->key  = keys[i];
+    item->dim  = static_cast<int>(grads[i].size());
+    if (!grads[i].empty())
+      std::memcpy(
+          item->embedding, grads[i].data(), grads[i].size() * sizeof(float));
+    cursor += sizeof(ParameterCompressItem) + grads[i].size() * sizeof(float);
+  }
+  return buffer;
+}
+
 class CountingComposite : public KVEngineComposite {
 public:
   explicit CountingComposite(const BaseKVConfig& config)
@@ -822,6 +856,86 @@ void RunAdamWWriteStorm(
         step);
   }
   ExpectRowsMatch(expected, engine, tags, dim);
+}
+
+// read_epochs hands value copies to readers, so the composite engine declines
+// the in-place AdamW path and AdamW::UpdateRows takes its own
+// fetch/apply/publish fallback. The fallback must fetch owned copies (BatchGet
+// can reuse per-thread scratch) and accumulate duplicate keys in input order,
+// so every step has to match the reference exactly.
+TEST_F(OptimizerKvTest, AdamWCopiedReadsFallBackToReferenceSteps) {
+  constexpr int64_t kDim = 8;
+  BaseKVConfig config    = DramConfig(32, kDim, "adamw-read-epochs");
+  auto engine            = std::make_unique<CountingComposite>(
+      std::make_unique<DramUnorderedMapIndex>(config),
+      std::make_unique<DramValueStore>(config),
+      /*num_threads=*/2,
+      /*read_epochs=*/true,
+      /*retired_rows_limit=*/65536,
+      /*value_size_hint=*/static_cast<size_t>(kDim) * sizeof(float));
+
+  RunAdamWSequence(engine.get(), kDim);
+  // The fast path was offered every batch and declined each one.
+  EXPECT_EQ(engine->calls, 3);
+}
+
+// The flat reader carries a per-item dim. A short item only updates its own
+// columns (FillReaderGradRows zero-pads the rest); an oversized item used to be
+// silently truncated, so it must be rejected instead.
+TEST_F(OptimizerKvTest, AdaGradUpdateValidatesItemDim) {
+  constexpr int64_t kDim      = 4;
+  constexpr uint64_t kTableId = 21;
+  auto engine = MakeEngine(DramConfig(32, kDim, "adagrad-item-dim"));
+  AdaGrad optimizer(kLearningRate, kEpsilon);
+  EmbeddingTableConfig table_config{32, static_cast<uint64_t>(kDim)};
+  table_config.table_id = kTableId;
+  optimizer.Init({"table"}, table_config, engine.get());
+  const AdaGradKeys tags = MakeAdaGradKeys(kTableId);
+
+  std::unordered_map<uint64_t, AdaGradRow> rows;
+  AdaGradRow row;
+  row.param.assign(static_cast<size_t>(kDim), 1.0f);
+  row.accum.assign(static_cast<size_t>(kDim), 0.0f);
+  rows.emplace(1, row);
+  SeedAdaGradRows(engine.get(), tags, rows);
+
+  // Short item: only the first two columns see a gradient.
+  {
+    const std::vector<float> grad{0.5f, -0.25f};
+    auto buffer = MakeParameterReaderBuffer({TaggedKey(1, tags.param)}, {grad});
+    const auto* reader =
+        reinterpret_cast<const ParameterCompressReader*>(buffer.data());
+    ASSERT_EQ(reader->item_size(), 1);
+    ASSERT_EQ(reader->item(0)->dim, 2);
+    EXPECT_NO_THROW(optimizer.Update("table", reader, 0));
+
+    std::vector<float> padded(grad);
+    padded.resize(static_cast<size_t>(kDim), 0.0f);
+    ApplyReferenceAdaGrad(&rows[1], padded.data(), kDim);
+    ExpectAdaGradRows(rows, engine.get(), tags);
+  }
+
+  // Full-width item is still accepted.
+  {
+    const std::vector<float> grad{0.25f, 0.5f, -0.5f, 1.0f};
+    auto buffer = MakeParameterReaderBuffer({TaggedKey(1, tags.param)}, {grad});
+    const auto* reader =
+        reinterpret_cast<const ParameterCompressReader*>(buffer.data());
+    ASSERT_EQ(reader->item(0)->dim, kDim);
+    EXPECT_NO_THROW(optimizer.Update("table", reader, 0));
+    ApplyReferenceAdaGrad(&rows[1], grad.data(), kDim);
+    ExpectAdaGradRows(rows, engine.get(), tags);
+  }
+
+  // One column past the table width must throw instead of truncating.
+  {
+    const std::vector<float> grad{1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    auto buffer = MakeParameterReaderBuffer({TaggedKey(1, tags.param)}, {grad});
+    const auto* reader =
+        reinterpret_cast<const ParameterCompressReader*>(buffer.data());
+    ASSERT_EQ(reader->item(0)->dim, kDim + 1);
+    EXPECT_THROW(optimizer.Update("table", reader, 0), std::runtime_error);
+  }
 }
 
 TEST_F(OptimizerKvTest, AdamWFlatStaysConsistentUnderConcurrentWrites) {

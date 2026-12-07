@@ -1978,6 +1978,17 @@ private:
     // Every row must already live in a directly addressable value of exactly
     // the row size, otherwise the caller's BatchPut path owns the write. All
     // rows are validated before the first mutation.
+    //
+    // SlotCapacity is the value's stored byte length, not a rounded allocation
+    // budget: BatchGet hands the caller SlotCapacity(handle) / sizeof(float)
+    // floats (see the DirectPtr branch of BatchGet), and the row-wise fallbacks
+    // reject anything that is not exactly embedding_dim. The DRAM allocators
+    // used by the value store record the requested size - PERSIST_LOOP_SLAB,
+    // PERSIST_MEMORY_POOL and CONCURRENT_SLAB_MEMORY_POOL keep it in the slot
+    // header and R2_SLAB/R2ShmMalloc keep it ahead of the jemalloc allocation
+    // because je_malloc_usable_size only reports the rounded size class - so a
+    // mismatch here means the row was written with a different length and the
+    // in-place update must be declined instead of reading past it.
     param_rows.resize(rows);
     acc_rows.resize(rows);
     for (size_t row = 0; row < rows; ++row) {

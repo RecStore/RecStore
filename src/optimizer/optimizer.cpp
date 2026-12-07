@@ -433,6 +433,15 @@ void AdaGrad::Update(
   if (embedding_dim <= 0) {
     throw std::runtime_error("AdaGrad requires a positive embedding dimension");
   }
+  // A short item is zero-padded by FillReaderGradRows and only updates its own
+  // columns; an oversized item would be silently truncated, so reject it.
+  for (int i = 0; i < size; ++i) {
+    const int64_t item_dim = reader->item(i)->dim;
+    if (item_dim < 0 || item_dim > embedding_dim) {
+      throw std::runtime_error(
+          "AdaGrad::Update embedding_dim mismatch for table " + table);
+    }
+  }
   thread_local std::vector<float> padded;
   thread_local std::vector<const float*> grad_rows;
   FillReaderGradRows(reader, embedding_dim, &padded, &grad_rows);
@@ -1003,13 +1012,50 @@ void AdamW::UpdateRows(
     return;
   }
 
+  // The composite engine declines the in-place path when it hands out value
+  // copies (read epochs or a tiered store) instead of rewriting rows in place.
+  // BatchGet can then return pointers into per-thread scratch that the next
+  // BatchGet on this thread reuses, so every tensor has to be copied before the
+  // next fetch. Duplicate keys are grouped and applied in input order to one
+  // row state, matching ApplyAdamWUpdateFlat.
   std::vector<uint64_t> key_vec(keys, keys + num_rows);
-  std::vector<base::ConstArray<float>> params;
-  std::vector<base::ConstArray<float>> first;
-  std::vector<base::ConstArray<float>> second;
-  param_it->second->BatchGet(key_vec, &params, tid);
-  first_it->second->BatchGet(key_vec, &first, tid);
-  second_it->second->BatchGet(key_vec, &second, tid);
+  const KeyGroups groups   = BuildKeyGroups(key_vec);
+  const size_t dim         = static_cast<size_t>(embedding_dim);
+  const size_t group_count = groups.keys.size();
+  const auto params        = FetchOwnedRows(param_it->second, groups.keys, tid);
+  const auto first         = FetchOwnedRows(first_it->second, groups.keys, tid);
+  const auto second = FetchOwnedRows(second_it->second, groups.keys, tid);
+  for (size_t group = 0; group < group_count; ++group) {
+    if ((!params[group].empty() &&
+         static_cast<int64_t>(params[group].size()) != embedding_dim) ||
+        (!first[group].empty() &&
+         static_cast<int64_t>(first[group].size()) != embedding_dim) ||
+        (!second[group].empty() &&
+         static_cast<int64_t>(second[group].size()) != embedding_dim)) {
+      throw std::runtime_error(
+          "AdamW::UpdateFlat embedding_dim mismatch for table " + table);
+    }
+  }
+
+  // Absent rows start from zero, like the fresh allocation the in-place path
+  // publishes for a missing key.
+  std::vector<float> group_params(group_count * dim, 0.0f);
+  std::vector<float> group_moment1(group_count * dim, 0.0f);
+  std::vector<float> group_moment2(group_count * dim, 0.0f);
+  for (size_t group = 0; group < group_count; ++group) {
+    if (!params[group].empty())
+      std::memcpy(group_params.data() + group * dim,
+                  params[group].data(),
+                  dim * sizeof(float));
+    if (!first[group].empty())
+      std::memcpy(group_moment1.data() + group * dim,
+                  first[group].data(),
+                  dim * sizeof(float));
+    if (!second[group].empty())
+      std::memcpy(group_moment2.data() + group * dim,
+                  second[group].data(),
+                  dim * sizeof(float));
+  }
 
   const float decay       = 1.0f - learning_rate_ * weight_decay_;
   const float correction1 = 1.0f / bias1;
@@ -1026,55 +1072,36 @@ void AdamW::UpdateRows(
       epsilon_};
   const AdamWRowUpdateFn row_update = SelectAdamWRowUpdate();
   for (int64_t row = 0; row < num_rows; ++row) {
-    const auto index      = static_cast<size_t>(row);
+    const size_t group    = groups.row_group[static_cast<size_t>(row)];
     const float* row_grad = grads + row * embedding_dim;
-    std::vector<float> param(static_cast<size_t>(embedding_dim), 0.0f);
-    std::vector<float> moment1(static_cast<size_t>(embedding_dim), 0.0f);
-    std::vector<float> moment2(static_cast<size_t>(embedding_dim), 0.0f);
-    if (params[index].Size() != 0) {
-      if (params[index].Size() != embedding_dim) {
-        throw std::runtime_error(
-            "AdamW parameter dimension mismatch for table " + table);
-      }
-      std::copy(params[index].Data(),
-                params[index].Data() + embedding_dim,
-                param.begin());
-    }
-    if (first[index].Size() != 0) {
-      if (first[index].Size() != embedding_dim) {
-        throw std::runtime_error(
-            "AdamW first moment dimension mismatch for table " + table);
-      }
-      std::copy(first[index].Data(),
-                first[index].Data() + embedding_dim,
-                moment1.begin());
-    }
-    if (second[index].Size() != 0) {
-      if (second[index].Size() != embedding_dim) {
-        throw std::runtime_error(
-            "AdamW second moment dimension mismatch for table " + table);
-      }
-      std::copy(second[index].Data(),
-                second[index].Data() + embedding_dim,
-                moment2.begin());
-    }
-    row_update(row_grad,
-               param.data(),
-               moment1.data(),
-               moment2.data(),
-               embedding_dim,
-               row_params);
-    const std::string param_value(reinterpret_cast<const char*>(param.data()),
-                                  param.size() * sizeof(float));
-    const std::string first_value(reinterpret_cast<const char*>(moment1.data()),
-                                  moment1.size() * sizeof(float));
-    const std::string second_value(
-        reinterpret_cast<const char*>(moment2.data()),
-        moment2.size() * sizeof(float));
-    param_it->second->Put(keys[index], param_value, tid);
-    first_it->second->Put(keys[index], first_value, tid);
-    second_it->second->Put(keys[index], second_value, tid);
+    float* param          = group_params.data() + group * dim;
+    float* moment1        = group_moment1.data() + group * dim;
+    float* moment2        = group_moment2.data() + group * dim;
+    row_update(row_grad, param, moment1, moment2, embedding_dim, row_params);
   }
+
+  // One write per tensor for all groups: a repeated key publishes its final
+  // state once, and the engine keeps the batched writeback.
+  std::vector<base::ConstArray<float>> updated_params;
+  std::vector<base::ConstArray<float>> updated_first;
+  std::vector<base::ConstArray<float>> updated_second;
+  updated_params.reserve(group_count);
+  updated_first.reserve(group_count);
+  updated_second.reserve(group_count);
+  for (size_t group = 0; group < group_count; ++group) {
+    updated_params.emplace_back(
+        group_params.data() + group * dim, static_cast<int>(dim));
+    updated_first.emplace_back(
+        group_moment1.data() + group * dim, static_cast<int>(dim));
+    updated_second.emplace_back(
+        group_moment2.data() + group * dim, static_cast<int>(dim));
+  }
+  if (group_count > 0) {
+    param_it->second->BatchPut(groups.keys, &updated_params, tid);
+    first_it->second->BatchPut(groups.keys, &updated_first, tid);
+    second_it->second->BatchPut(groups.keys, &updated_second, tid);
+  }
+
   const std::string next_step(
       reinterpret_cast<const char*>(&step), sizeof(float));
   step_it->second->Put(AdamW::kStepKey, next_step, tid);

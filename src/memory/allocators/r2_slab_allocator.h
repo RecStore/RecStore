@@ -12,6 +12,9 @@
 namespace base {
 class R2alloc : public MallocApi {
 public:
+  // Bytes prepended to every allocation to record the requested size.
+  static constexpr int kSizeHeaderBytes = 8;
+
   // filename: 文件名, 内存大小
   ~R2alloc() override { LOG(INFO) << "~R2alloc() called"; }
   R2alloc(const std::string& filename,
@@ -48,15 +51,25 @@ public:
 
   int64 DataBaseOffset() const { return 0; }
   char* BackingData() const override { return data_; }
+
   int64 BackingSize() const override { return memory_size_; }
 
   char* New(int memory_size) {
+    if (memory_size < 0) {
+      return nullptr;
+    }
     r2::Allocator* alloc = R2AllocMaster.get_thread_allocator();
     if (!alloc) {
       return nullptr;
     }
-    void* p = alloc->alloc(memory_size);
-    return static_cast<char*>(p);
+    const uint32_t request = static_cast<uint32_t>(kSizeHeaderBytes) +
+                             static_cast<uint32_t>(memory_size);
+    char* base = static_cast<char*>(alloc->alloc(request));
+    if (base == nullptr) {
+      return nullptr;
+    }
+    *reinterpret_cast<int64*>(base) = memory_size;
+    return base + kSizeHeaderBytes;
   }
 
   bool Free(void* memory_data) {
@@ -65,7 +78,7 @@ public:
     r2::Allocator* alloc = R2AllocMaster.get_thread_allocator();
     if (!alloc)
       return false;
-    alloc->dealloc(memory_data);
+    alloc->dealloc(static_cast<char*>(memory_data) - kSizeHeaderBytes);
     return true;
   }
 
@@ -105,6 +118,9 @@ public:
   }
 
   int GetMallocSize(int64 offset) const {
+    if (offset < kSizeHeaderBytes) {
+      return -1;
+    }
     char* data = GetMallocData(offset);
     if (data == NULL)
       return -1;
@@ -121,9 +137,16 @@ public:
     return offset;
   }
 
+  // jemalloc only exposes the usable size of an allocation, which it rounds up
+  // to the next size class, so the requested size is kept in an 8-byte header.
+  // Value lengths must be exact: KVEngine reads use SlotCapacity as the number
+  // of bytes to copy, and the optimizer paths compare it against the row size.
   int GetMallocSize(const char* data) const {
-    int malloc_size = static_cast<int>(je_malloc_usable_size((void*)data));
-    return malloc_size;
+    if (data == nullptr) {
+      return -1;
+    }
+    return static_cast<int>(
+        *reinterpret_cast<const int64*>(data - kSizeHeaderBytes));
   }
 
   void AddMallocs4Recovery(int64_t shm_offset) {
