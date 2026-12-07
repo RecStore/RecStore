@@ -97,7 +97,10 @@ void local_update_flat_torch(const std::string& table_name,
   // It also requires a single-threaded step: a cache fill that runs between
   // EmbUpdateCached and ApplySgdUpdateBestEffortGpuCache can read the already
   // updated PS row and then receive this increment again (double update).
-  // Continuous mode keeps per-key invalidation for that reason.
+  // Continuous mode keeps per-key invalidation for that reason. Lookahead
+  // prefetch (prefetch_depth > 0) is likewise unsafe: it reads pre-update PS
+  // rows and later replaces resident rows with them, which write-through never
+  // invalidates.
   bool write_through = false;
 #ifdef RECSTORE_ENABLE_GPU_CACHE
   write_through =
@@ -163,12 +166,7 @@ bool warmup_local_lookup_flat_cuda_region_torch() {
 }
 
 void set_local_update_flat_gpu_cache_write_through_torch(bool enabled) {
-#ifdef RECSTORE_ENABLE_GPU_CACHE
-  g_local_update_write_through.store(enabled, std::memory_order_relaxed);
-#else
-  TORCH_CHECK(!enabled,
-              "local_update_flat write-through requires a GPU cache build");
-#endif
+  SetLocalUpdateFlatGpuCacheWriteThrough(enabled);
 }
 
 bool is_local_update_flat_gpu_cache_write_through_torch() {
@@ -176,6 +174,15 @@ bool is_local_update_flat_gpu_cache_write_through_torch() {
 }
 
 } // namespace
+
+void SetLocalUpdateFlatGpuCacheWriteThrough(bool enabled) {
+#ifdef RECSTORE_ENABLE_GPU_CACHE
+  g_local_update_write_through.store(enabled, std::memory_order_relaxed);
+#else
+  TORCH_CHECK(!enabled,
+              "local_update_flat write-through requires a GPU cache build");
+#endif
+}
 
 void RegisterFlatOps(torch::Library& m) {
   m.def("local_lookup_flat", local_lookup_flat_torch);

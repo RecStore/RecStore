@@ -279,24 +279,47 @@ def _enable_native_gpu_cache_write_through(
     read the already-updated PS value and then receive the same increment
     again. Continuous mode overlaps steps with background prefetch fills, so it
     keeps per-key invalidation instead.
+
+    Lookahead prefetch (``prefetch_depth > 0``) breaks the same invariant in a
+    different way. It reads the pre-update PS rows for step ``t + d`` before
+    step ``t`` applies its update, and ``_prefill_gpu_cache_from_fused_prefetch``
+    then unconditionally replaces the resident rows with that older snapshot.
+    Write-through never invalidates, so the cache would stay permanently behind
+    the PS. It therefore requires ``read_mode == "direct"`` or no lookahead.
     """
-    if not cfg.enable_native_gpu_cache or int(world_size) != 1:
+    setter = getattr(
+        client, "set_local_update_flat_gpu_cache_write_through", None
+    )
+
+    def keep_per_key_invalidation() -> bool:
+        # The flat-update write-through flag is process-global, so a previous
+        # run in this process must not leave it enabled for a run that keeps
+        # per-key invalidation.
+        if callable(setter):
+            setter(False)
         return False
+
+    if not cfg.enable_native_gpu_cache or int(world_size) != 1:
+        return keep_per_key_invalidation()
     if continuous_mode:
         print(
             "[rs_demo] native GPU cache write-through disabled under --continuous "
             "(background fills can race the write-through update); keeping per-key invalidation"
         )
-        return False
+        return keep_per_key_invalidation()
+    if cfg.read_mode.strip().lower() != "direct" and int(cfg.prefetch_depth) > 0:
+        print(
+            "[rs_demo] native GPU cache write-through disabled under prefetch_depth > 0 "
+            "(lookahead prefill can overwrite resident rows with pre-update PS snapshots); "
+            "keeping per-key invalidation"
+        )
+        return keep_per_key_invalidation()
     if type(sparse_optimizer) is not recstore.SparseSGD:
-        return False
+        return keep_per_key_invalidation()
     if not cfg.recstore_enable_fusion:
-        return False
+        return keep_per_key_invalidation()
     if not client.is_shared_local_shm_table():
-        return False
-    setter = getattr(
-        client, "set_local_update_flat_gpu_cache_write_through", None
-    )
+        return keep_per_key_invalidation()
     if not callable(setter):
         raise RuntimeError(
             "--enable-native-gpu-cache write-through requires a "

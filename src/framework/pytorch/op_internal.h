@@ -98,5 +98,10 @@ std::tuple<torch::Tensor, torch::Tensor> CachedReadTorch(
     bool local    = false,
     bool no_evict = false);
 
+// Process-global opt-in for replaying local flat SGD updates on resident GPU
+// cache rows. Exposed so disabling the cache can clear it, since a stale
+// `true` would otherwise leak into a later run in the same process.
+void SetLocalUpdateFlatGpuCacheWriteThrough(bool enabled);
+
 } // namespace framework
 } // namespace recstore
