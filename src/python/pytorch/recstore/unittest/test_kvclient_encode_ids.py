@@ -7,6 +7,20 @@ import torch
 from ..KVClient import RecStoreClient, _KEY_TAG_SHIFT
 
 
+class _FixedTagOps:
+    """Minimal backend stub that returns one tag for every table."""
+
+    def __init__(self, tag: int):
+        self.tag = tag
+        self.init_calls = []
+
+    def init_embedding_table(
+        self, name, num_embeddings, embedding_dim, table_id=0
+    ) -> int:
+        self.init_calls.append((name, int(table_id)))
+        return int(self.tag)
+
+
 class TestEncodeIds(unittest.TestCase):
     def setUp(self) -> None:
         RecStoreClient._instance = None
@@ -79,6 +93,89 @@ class TestEncodeIds(unittest.TestCase):
             )
             with self.assertRaisesRegex(RuntimeError, "already carry tag"):
                 self.client._encode_ids("t1", foreign)
+
+    def test_registration_rejects_tag_outside_eight_bit_space(self) -> None:
+        self.client.ops = _FixedTagOps(tag=1 << 8)
+        with self.assertRaisesRegex(ValueError, "8-bit key tag range"):
+            self.client.init_embedding_table("late", 8, 4)
+        self.assertNotIn("late", self.client._tensor_meta)
+
+        self.client.ops = _FixedTagOps(tag=-1)
+        with self.assertRaisesRegex(RuntimeError, "Failed to initialize"):
+            self.client.register_tensor_meta(
+                "late", (8, 4), torch.float32, initialize_backend=True
+            )
+
+    def test_registration_rejects_table_ids_outside_tag_space(self) -> None:
+        ops = _FixedTagOps(tag=0)
+        self.client.ops = ops
+        with self.assertRaisesRegex(ValueError, "table_id must be in"):
+            self.client.init_embedding_table("t2", 8, 4, table_id=1 << 8)
+        with self.assertRaisesRegex(ValueError, "backend_table_id"):
+            self.client.register_tensor_meta(
+                "t2",
+                (8, 4),
+                torch.float32,
+                initialize_backend=True,
+                backend_table_id=1 << 8,
+            )
+        self.assertEqual(ops.init_calls, [])
+
+    def test_registration_rejects_distinct_tables_sharing_a_tag(self) -> None:
+        self.client.ops = _FixedTagOps(tag=7)
+        self.client.register_tensor_meta(
+            "a", (8, 4), torch.float32, initialize_backend=True
+        )
+        with self.assertRaisesRegex(ValueError, "alias across tables"):
+            self.client.register_tensor_meta(
+                "b", (8, 4), torch.float32, initialize_backend=True
+            )
+        self.assertEqual(
+            self.client.get_embedding_table_namespace("a"), (0, 7)
+        )
+        self.assertNotIn("b", self.client._tensor_meta)
+
+    def test_cpu_rejects_raw_ids_outside_56_bit_space(self) -> None:
+        self.client._tensor_meta["t0"] = {
+            "tag": 0,
+            "shape": (8, 4),
+            "dtype": torch.float32,
+        }
+        for ids in (
+            torch.tensor([1 << _KEY_TAG_SHIFT], dtype=torch.int64),
+            torch.tensor([-1], dtype=torch.int64),
+        ):
+            with self.subTest(ids=ids.tolist()):
+                with self.assertRaisesRegex(ValueError, "56-bit key space"):
+                    self.client._encode_ids("t0", ids)
+
+    def test_init_data_rejects_rows_outside_56_bit_space(self) -> None:
+        self.client.ops = _FixedTagOps(tag=0)
+        with self.assertRaisesRegex(ValueError, "56-bit raw row space"):
+            self.client.init_data(
+                "dense",
+                (4, 2),
+                torch.float32,
+                base_offset=(1 << _KEY_TAG_SHIFT) - 2,
+            )
+        with self.assertRaisesRegex(ValueError, "56-bit raw row space"):
+            self.client.init_data("dense", (4, 2), torch.float32, base_offset=-1)
+        self.assertNotIn("dense", self.client._tensor_meta)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_cuda_untagged_table_stays_readback_free(self) -> None:
+        self.client._tensor_meta["t0"] = {
+            "tag": 0,
+            "shape": (8, 4),
+            "dtype": torch.float32,
+        }
+        ids = torch.tensor([0, 1, 3], dtype=torch.int64, device="cuda")
+        with mock.patch.object(
+            torch.Tensor,
+            "item",
+            side_effect=AssertionError("untagged encoding must not read a scalar"),
+        ):
+            self.assertIs(self.client._encode_ids("t0", ids), ids)
 
 
 if __name__ == "__main__":

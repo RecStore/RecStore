@@ -479,8 +479,12 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         """Cheap CPU-only fingerprint of a KJT's underlying values tensor.
 
         No device readback happens: ``data_ptr``, ``_version`` and ``numel`` are
-        host-side metadata. An in-place mutation bumps ``_version``; a different
-        tensor changes ``data_ptr``/``numel``/device.
+        host-side metadata. Standard in-place mutations (``copy_``, indexing
+        writes, optimizer kernels) bump ``_version``; a different tensor changes
+        ``data_ptr``/``numel``/device. A custom extension that rewrites the
+        buffer behind ``data_ptr`` without bumping ``_version`` is outside this
+        fast-path check, so the prepared slot would still be treated as owned by
+        that (mutated) KJT.
         """
         values = features.values()
         return (
@@ -550,6 +554,12 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         5. Otherwise do one scalar readback on the compute device. Stale
            same-shape slots therefore raise by default; set
            ``RECSTORE_VALIDATE_PREFETCH_SLOTS=0`` to opt out explicitly.
+
+        Step 3 is a deliberate trade-off: ``features_ref() is features`` plus
+        ``values()._version`` catches the standard in-place mutations
+        (``copy_`` and friends), while a custom extension that rewrites the
+        values buffer through ``data_ptr`` without bumping ``_version`` is
+        outside this zero-sync check and still matches.
         """
         inv = self._fused_inverse
         if inv is None:
@@ -706,6 +716,15 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         ``batch_token`` is the CPU-side identity token of the source KJT, usually
         attached automatically by ``prepare_fused_prefetch``. It lets the
         consumer prove slot ownership without a device readback.
+
+        Performance: the standard ``prepare_fused_prefetch`` ->
+        ``issue_prepared_fused_prefetch`` path records that token, so the
+        consumer stays zero-sync. A caller that uses this method directly,
+        without a prepared token and without ``fused_ids_cpu``, makes the
+        default ``RECSTORE_VALIDATE_PREFETCH_SLOTS=1`` check fall back to one
+        scalar CUDA readback per step. Pass ``fused_ids_cpu``, supply
+        ``batch_token``, or set ``RECSTORE_VALIDATE_PREFETCH_SLOTS=0`` to opt
+        out of that readback.
         """
         self._clear_per_feature_prefetch_state()
         if batch_token is None and isinstance(fused_ids_cpu, torch.Tensor) and isinstance(

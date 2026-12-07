@@ -6,7 +6,10 @@ from typing import Optional, Tuple, List, Dict, Any, Callable
 
 from .telemetry import emit as _telemetry_emit
 
-_KEY_TAG_SHIFT = 56
+_KEY_TAG_BITS = 8
+_KEY_TAG_SHIFT = 64 - _KEY_TAG_BITS
+_MAX_KEY_TAG = (1 << _KEY_TAG_BITS) - 1
+_MAX_KEY_ID = (1 << _KEY_TAG_SHIFT) - 1
 _LOCAL_FAST_PATH_BACKENDS = {"local_shm", "hierkv"}
 _TRUTHY_ENV_VALUES = ("1", "true", "TRUE", "yes", "YES")
 
@@ -120,8 +123,16 @@ class RecStoreClient:
     ):
         """Register metadata; an explicit backend ID requires backend registration."""
         if backend_table_id is not None:
-            if not isinstance(backend_table_id, int) or isinstance(backend_table_id, bool) or backend_table_id < 0:
-                raise ValueError("backend_table_id must be a non-negative integer")
+            if (
+                not isinstance(backend_table_id, int)
+                or isinstance(backend_table_id, bool)
+                or not 0 <= backend_table_id <= _MAX_KEY_TAG
+            ):
+                raise ValueError(
+                    "backend_table_id must be an integer in "
+                    f"[0, {_MAX_KEY_TAG}]; every table consumes at least one "
+                    "tag in the 8-bit key tag space"
+                )
             if not initialize_backend:
                 raise ValueError("backend_table_id requires initialize_backend=True")
         if name in self._tensor_meta:
@@ -175,8 +186,11 @@ class RecStoreClient:
             table_id = (meta["table_id"] if meta and meta.get("backend_initialized")
                         else self._next_table_id)
         table_id = int(table_id)
-        if table_id < 0:
-            raise ValueError("table_id must be non-negative")
+        if not 0 <= table_id <= _MAX_KEY_TAG:
+            raise ValueError(
+                f"table_id must be in [0, {_MAX_KEY_TAG}]; every table consumes "
+                "at least one tag in the 8-bit key tag space"
+            )
         if meta and (meta["shape"] != (int(num_embeddings), int(embedding_dim))
                 or (meta.get("backend_initialized") and meta["table_id"] != table_id)):
             raise ValueError(f"Cannot change registered backend namespace for '{table_name}'")
@@ -191,13 +205,44 @@ class RecStoreClient:
         )
         if tag < 0:
             return -1
+        if not 0 <= tag <= _MAX_KEY_TAG:
+            raise ValueError(
+                f"Backend assigned tag {tag} to '{table_name}', outside the "
+                f"8-bit key tag range [0, {_MAX_KEY_TAG}]"
+            )
         if meta and meta.get("backend_initialized") and meta["tag"] != tag:
             raise ValueError(f"Backend changed the registered parameter tag for '{table_name}'")
+        self._reject_shared_table_tag(table_name, table_id, tag)
         if table_name in self._tensor_meta:
             self._tensor_meta[table_name]["tag"] = tag
             self._tensor_meta[table_name]["table_id"] = table_id
             self._tensor_meta[table_name]["backend_initialized"] = True
         return tag
+
+    def _reject_shared_table_tag(
+        self, table_name: str, table_id: int, tag: int
+    ) -> None:
+        """Reject two distinct tables resolving to one nonzero key tag.
+
+        Registered IDs reserve the top 8 bits for the tag, so tables with the
+        same tag share one key space and a lookup aimed at one table would
+        silently read the other table's rows. Same-tag aliases of the same
+        ``table_id`` are allowed because they name the same backend table.
+        This runs once at registration, never on the lookup path.
+        """
+        if tag == 0:
+            return
+        for other_name, other_meta in self._tensor_meta.items():
+            if other_name == table_name or not other_meta.get("backend_initialized"):
+                continue
+            if (
+                int(other_meta.get("tag", 0) or 0) == tag
+                and int(other_meta.get("table_id", 0)) != table_id
+            ):
+                raise ValueError(
+                    f"Tables '{other_name}' and '{table_name}' both resolve to "
+                    f"key tag {tag}; their IDs would alias across tables"
+                )
 
     def get_embedding_table_namespace(self, name: str) -> Tuple[int, int]:
         """Return the registered backend table ID and its parameter tag."""
@@ -259,6 +304,17 @@ class RecStoreClient:
                     f"Cannot backfill '{name}' with a mask: it is already "
                     "registered, and this path only writes a new table"
                 )
+
+        # Dense initialization writes raw rows base_offset .. base_offset+rows-1.
+        # Rows past the 56-bit field would be truncated into another table's key
+        # space by the backend, so reject them once here.
+        first_row = int(base_offset)
+        row_end = first_row + int(shape[0])
+        if first_row < 0 or row_end > _MAX_KEY_ID + 1:
+            raise ValueError(
+                f"init_data rows [{first_row}, {row_end}) for '{name}' do not "
+                f"fit the 56-bit raw row space [0, {_MAX_KEY_ID}]"
+            )
 
         if name in self._tensor_meta and backend_table_id is None:
             print(f"Tensor '{name}' already exists. Skipping initialization.")
@@ -521,17 +577,29 @@ class RecStoreClient:
         return ids
 
     def _encode_ids(self, name: str, ids: torch.Tensor) -> torch.Tensor:
-        """OR the table's tag bits into ``ids``.
+        """OR the table's tag into the top byte of ``ids``.
 
-        CUDA fast path precondition: raw IDs must carry tag 0 or already carry
-        this table's tag. ``ids.bitwise_or(tag_bits)`` is idempotent for both
-        and stays fully asynchronous, so it cannot detect foreign tags. Set
-        ``RECSTORE_VALIDATE_KEY_TAGS=1`` when callers may pass IDs tagged for a
-        different table. CPU tensors always run the strict check.
+        The tag keeps tables in separate key spaces, so an ID that already
+        carries a foreign tag must not reach the backend: the OR would build a
+        key that belongs to neither table. CUDA fast path precondition: raw IDs
+        carry tag 0 or already carry this table's tag. ``ids.bitwise_or(tag_bits)``
+        is idempotent for both and stays fully asynchronous, so it cannot detect
+        foreign tags. Set ``RECSTORE_VALIDATE_KEY_TAGS=1`` when callers may pass
+        IDs tagged for a different table. CPU tensors always run the strict
+        check, including the 56-bit raw row bound, without touching a device.
         """
         meta = self._tensor_meta.get(name)
         tag = int(meta.get("tag", 0) or 0) if meta else 0
-        if tag == 0 or ids.numel() == 0:
+        if ids.numel() == 0:
+            return ids
+        if tag == 0:
+            # Nothing to encode, but a raw row index wider than 56 bits would be
+            # truncated into another row's key. CPU check is free of device
+            # synchronization; CUDA only reads back when validation is requested.
+            if ids.device.type == "cpu" or _env_flag_enabled(
+                "RECSTORE_VALIDATE_KEY_TAGS"
+            ):
+                self._reject_out_of_range_raw_ids(name, ids)
             return ids
         encode_start = time.perf_counter()
         tag_bits = tag << _KEY_TAG_SHIFT
@@ -563,6 +631,19 @@ class RecStoreClient:
             "sparse_encode_ids_ms", (time.perf_counter() - encode_start) * 1e3
         )
         return encoded
+
+    @staticmethod
+    def _reject_out_of_range_raw_ids(name: str, ids: torch.Tensor) -> None:
+        """Reject row IDs that do not fit the 56-bit untagged field."""
+        low, high = torch.aminmax(ids)
+        low = int(low)
+        high = int(high)
+        if low < 0 or high > _MAX_KEY_ID:
+            raise ValueError(
+                f"ids for '{name}' must be raw row IDs in [0, {_MAX_KEY_ID}]; "
+                f"got [{low}, {high}]. Strip table tags and keep rows inside "
+                "the 56-bit key space."
+            )
 
     def _reject_gpu_cache_reserved_ids(self, ids: torch.Tensor) -> None:
         if ids.numel() == 0:
