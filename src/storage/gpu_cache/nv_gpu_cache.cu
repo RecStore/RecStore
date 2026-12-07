@@ -269,10 +269,16 @@ __global__ void update_kernel_overflow_ignore(ref_counter_type* global_counter,
 // Kernel to read from cache
 // Also update locality information for touched slot
 //
-// Serialization invariant: every launch goes through gpu::WithCache, which
-// holds g_mu and chains cudaStreamWaitEvent on the previous cache operation,
-// so no replace/insert/update/sgd kernel can run on the GPU concurrently with
-// this one. The set is therefore read-only here and the per-set warp lock is
+// Serialization invariant: get_kernel requires host-side serialization of all
+// cache operations on a given cache instance, so that no replace/insert/update/
+// sgd launch can overlap it. framework/cache enforces this because every launch
+// goes through gpu::WithCache, which holds g_mu and chains cudaStreamWaitEvent
+// on the previous cache operation. recstore::GpuCache (framework/frugal) holds
+// its own instance mutex and relies on default-stream ordering. Direct callers
+// of nv_gpu_cache must provide that serialization themselves and must not
+// overlap Query with Replace/Insert/Update.
+//
+// Given the invariant, the set is read-only here and the per-set warp lock is
 // not needed. The only write is slot_counter[found_offset], which every warp
 // fills with the same global counter value read inside this kernel.
 template <typename key_type, typename ref_counter_type, typename atomic_ref_counter_type,
@@ -416,12 +422,18 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
 // Kernel to read from cache
 // Also update locality information for touched slot
 //
-// Serialization invariant: every launch goes through gpu::WithCache, which
-// holds g_mu and chains cudaStreamWaitEvent on the previous cache operation,
-// so no replace/insert/update/sgd kernel can run on the GPU concurrently with
-// this one. The set is read-only here, so the per-set warp lock is not needed;
-// the only write is slot_counter[found_offset], which every warp fills with
-// the same global counter value read inside this kernel.
+// Serialization invariant: get_kernel requires host-side serialization of all
+// cache operations on a given cache instance, so that no replace/insert/update/
+// sgd launch can overlap it. framework/cache enforces this because every launch
+// goes through gpu::WithCache, which holds g_mu and chains cudaStreamWaitEvent
+// on the previous cache operation. recstore::GpuCache (framework/frugal) holds
+// its own instance mutex and relies on default-stream ordering. Direct callers
+// of nv_gpu_cache must provide that serialization themselves and must not
+// overlap Query with Replace/Insert/Update.
+//
+// Given the invariant, the set is read-only here and the per-set warp lock is
+// not needed. The only write is slot_counter[found_offset], which every warp
+// fills with the same global counter value read inside this kernel.
 template <typename key_type, typename ref_counter_type, typename slabset, typename set_hasher,
           typename slab_hasher, key_type empty_key, int set_associativity, int warp_size>
 __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_values,
@@ -1448,6 +1460,10 @@ __global__ void update_kernel(const key_type* d_keys, const size_t len, const fl
 // Mirrors update_kernel, but instead of overwriting the value it applies the
 // gradient.  Missing keys are silently skipped: best-effort semantics, no
 // insertion, no host-side missing report (thus no device synchronization).
+// Each row is updated as val -= lr * grad under the per-set warp mutex.
+// Duplicate keys are applied once per row in input order; this kernel does not
+// aggregate them. SparseSGD aggregates duplicates before the update, so a
+// difference against the PS can only come from reduction/rounding order.
 #ifdef LIBCUDACXX_VERSION
 template <typename key_type, typename slabset, typename set_hasher, typename slab_hasher,
           typename mutex, key_type empty_key, int set_associativity, int warp_size>
