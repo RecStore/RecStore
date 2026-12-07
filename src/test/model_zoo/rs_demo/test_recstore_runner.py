@@ -830,7 +830,8 @@ class TestRecStoreRunner(unittest.TestCase):
         self.assertEqual(client.write_through_flags, [True])
 
         # Multi-rank, non-SGD, remote PS and disabled-cache layouts must not
-        # replay the update on the cache.
+        # replay the update on the cache, and each early return must clear the
+        # process-global flag a previous run may have left set.
         self.assertFalse(
             recstore_runner._enable_native_gpu_cache_write_through(
                 cfg, client, 2, sgd
@@ -847,7 +848,7 @@ class TestRecStoreRunner(unittest.TestCase):
                 cfg, client, 1, sgd
             )
         )
-        self.assertEqual(client.write_through_flags, [True])
+        self.assertEqual(client.write_through_flags, [True, False, False, False])
 
     def test_native_gpu_cache_write_through_is_disabled_under_continuous(
         self,
@@ -864,7 +865,7 @@ class TestRecStoreRunner(unittest.TestCase):
                 cfg, client, 1, sgd, True
             )
         )
-        self.assertEqual(client.write_through_flags, [])
+        self.assertEqual(client.write_through_flags, [False])
 
         # The same single-rank local_shm SGD setup still enables it otherwise.
         self.assertTrue(
@@ -872,7 +873,84 @@ class TestRecStoreRunner(unittest.TestCase):
                 cfg, client, 1, sgd, False
             )
         )
-        self.assertEqual(client.write_through_flags, [True])
+        self.assertEqual(client.write_through_flags, [False, True])
+
+    def test_native_gpu_cache_write_through_is_disabled_under_lookahead_prefetch(
+        self,
+    ) -> None:
+        sgd = recstore_runner.recstore.SparseSGD([], lr=0.01)
+        client = _FakeRecStoreClient()
+        client._shared_local_shm_table = True
+
+        # A cross-step lookahead reads pre-update PS rows, and the later
+        # prefill replaces resident rows with that older snapshot. Write-through
+        # never invalidates, so the drift would be permanent.
+        prefetch_cfg = RunConfig(
+            backend="recstore",
+            enable_native_gpu_cache=True,
+            read_mode="prefetch",
+            prefetch_depth=1,
+        )
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertFalse(
+                recstore_runner._enable_native_gpu_cache_write_through(
+                    prefetch_cfg, client, 1, sgd
+                )
+            )
+        self.assertIn("prefetch_depth > 0", stdout.getvalue())
+        self.assertEqual(client.write_through_flags, [False])
+
+        # No lookahead means no stale prefill: direct reads and prefetch with
+        # depth 0 still enable write-through.
+        for read_mode in ("direct", "prefetch"):
+            cfg = RunConfig(
+                backend="recstore",
+                enable_native_gpu_cache=True,
+                read_mode=read_mode,
+                prefetch_depth=0,
+            )
+            self.assertTrue(
+                recstore_runner._enable_native_gpu_cache_write_through(
+                    cfg, client, 1, sgd
+                )
+            )
+        self.assertEqual(client.write_through_flags, [False, True, True])
+
+    def test_native_gpu_cache_write_through_resets_flag_across_runs(
+        self,
+    ) -> None:
+        sgd = recstore_runner.recstore.SparseSGD([], lr=0.01)
+        client = _FakeRecStoreClient()
+        client._shared_local_shm_table = True
+
+        direct_cfg = RunConfig(
+            backend="recstore",
+            enable_native_gpu_cache=True,
+            read_mode="direct",
+            prefetch_depth=0,
+        )
+        self.assertTrue(
+            recstore_runner._enable_native_gpu_cache_write_through(
+                direct_cfg, client, 1, sgd
+            )
+        )
+
+        # A later run with lookahead prefetch in the same process must clear
+        # the process-global flag instead of inheriting `true`.
+        prefetch_cfg = RunConfig(
+            backend="recstore",
+            enable_native_gpu_cache=True,
+            read_mode="prefetch",
+            prefetch_depth=2,
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(
+                recstore_runner._enable_native_gpu_cache_write_through(
+                    prefetch_cfg, client, 1, sgd
+                )
+            )
+        self.assertEqual(client.write_through_flags, [True, False])
 
     def test_parse_config_accepts_read_mode_bagpipe_choice(self) -> None:
         cfg = config.parse_config(["--backend", "recstore", "--read-mode", "bagpipe"])

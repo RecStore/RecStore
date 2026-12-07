@@ -803,7 +803,11 @@ class RecStoreClient:
         ``EmbUpdateCached`` and ``ApplySgdUpdateBestEffortGpuCache``, because a
         fill that reads the post-update PS row would then receive the same
         increment a second time. Continuous mode overlaps steps with background
-        fills and must keep per-key invalidation.
+        fills and must keep per-key invalidation. The same applies to lookahead
+        prefetch: with ``prefetch_depth > 0`` and a non-``direct`` read mode, the
+        prefilled rows are pre-update snapshots that replace resident rows, and
+        write-through never invalidates them. Only ``read_mode == "direct"`` or
+        ``prefetch_depth == 0`` is safe.
         """
         setter = getattr(
             self.ops, "set_local_update_flat_gpu_cache_write_through", None

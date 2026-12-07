@@ -37,6 +37,9 @@ bool enable_gpu_cache_torch(int64_t capacity, int64_t embedding_dim) {
 }
 
 void disable_gpu_cache_torch() {
+  // Write-through is a process-global opt-in owned by the cache; drop it with
+  // the cache so a later run cannot inherit a stale `true`.
+  SetLocalUpdateFlatGpuCacheWriteThrough(false);
 #ifdef RECSTORE_ENABLE_GPU_CACHE
   torch_cache::DisableGpuCache();
 #endif

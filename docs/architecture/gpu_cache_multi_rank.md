@@ -65,6 +65,13 @@ relies on the cache row and the PS row starting equal.
   `ApplySgdUpdateBestEffortGpuCache`; a fill that reads the already updated PS
   row would then receive the same increment twice. Continuous mode keeps
   per-key invalidation for that reason.
+- **Prefetch and write-through.** Write-through also requires no cross-step
+  lookahead prefetch: `read_mode == "direct"` or `prefetch_depth == 0`.
+  Lookahead reads the pre-update PS rows for step `t + d` before step `t`
+  applies its update, and the later prefill replaces resident rows with that
+  older snapshot. Because write-through never invalidates, the cache would stay
+  permanently behind the PS. `--read-mode prefetch` with `prefetch_depth > 0`
+  therefore keeps per-key invalidation, and so does the `--continuous` mode.
 - **Duplicate keys.** `sgd_update_kernel` applies `value -= lr * grad` once per
   input row under the per-set warp mutex; it does not aggregate duplicates.
   `SparseSGD` aggregates duplicate keys before the update, so a difference
