@@ -28,15 +28,14 @@ constexpr size_t kNumCacheLine =
 constexpr size_t kCuckooThreshold = 16;
 // constexpr size_t kCuckooThreshold = 32;
 
-// The directory header lives at the first page of the index region: page 1 for
-// IOURING (whose backend always starts a new file at page 1) and the configured
-// page_id_offset for backends that honour it. Keeping it at a fixed page makes
-// the index self-describing across process restarts without changing the
+// The root pointer page is the first page of the index region: page 1 for
+// IOURING (whose backend starts a fresh file at page 1) and page_id_offset for
+// backends that honour it. It only stores the page id of the real
+// DirectoryHeader, so the header itself can move on directory expansion exactly
+// like main/#433. Keeping the root at a fixed page makes the index
+// self-describing across restarts without changing the
 // DirectoryHeader/DirectoryPage/Segment layouts.
-constexpr PageID_t kRootDirectoryPageId = 1;
-// 2^17 = 131072 entries fit in the 510 available directory pages (261120
-// entries); doubling once more would need 512 pages.
-constexpr size_t kMaxDirectoryDepth = 17;
+constexpr PageID_t kRootPageId = 1;
 
 struct Segment {
   static const size_t kNumSlot   = (PAGE_SIZE - sizeof(size_t)) / sizeof(Pair);
@@ -90,12 +89,17 @@ struct DirectoryHeader {
   // Largest usable power-of-two directory depth. Each expansion doubles the
   // capacity, so depth 18 would need 512 directory pages and overflow
   // kMaxDirectoryPages. The real ceiling is therefore depth 17: 131072
+<<<<<<< HEAD
   // segments x 255 slots ~= 33.4M keys. The 510 x 512 = 261120-segment array
   // limit cannot be reached through doubling.
+=======
+  // segments x 255 slots ~= 33.4M keys.
+>>>>>>> bf3442058 (fix(cceh): root-pointer header page, opt-in recovery, batched BatchPutWithOld)
   static constexpr size_t kMaxDepth = 17;
   static bool CanExpand(size_t depth, size_t max_depth = kMaxDepth) {
     return depth < max_depth;
   }
+<<<<<<< HEAD
   // The reachable directory never uses more than 256 pages (depth 17), so the
   // last two pointer slots are free for a recovery tag. The struct layout and
   // all real pointer slots stay byte-identical to the original format.
@@ -103,6 +107,8 @@ struct DirectoryHeader {
   static constexpr size_t kRecoveryMagicSlot = kMaxDirectoryPages - 1;
   static constexpr PageID_t kFormatVersion   = 1;
   static constexpr PageID_t kRecoveryMagic = 0x4343454852454331ULL; // CCEHREC1
+=======
+>>>>>>> bf3442058 (fix(cceh): root-pointer header page, opt-in recovery, batched BatchPutWithOld)
 
   size_t depth;
   size_t capacity;
@@ -128,6 +134,22 @@ struct DirectoryHeader {
   }
 };
 
+// The fixed root pointer page. It is written only after the header it points
+// at and every directory page it references are on disk, so a crash before
+// this write leaves the previous directory fully readable.
+struct RootPage {
+  static constexpr uint64_t kMagic         = 0x43434548524f4f54ULL; // CCEHROOT
+  static constexpr PageID_t kFormatVersion = 1;
+
+  uint64_t magic;
+  uint64_t format_version;
+  PageID_t root_header_page_id;
+
+  char padding[PAGE_SIZE - sizeof(uint64_t) * 2 - sizeof(PageID_t)];
+};
+
+static_assert(sizeof(RootPage) == PAGE_SIZE, "RootPage must fit one page");
+
 class CCEH : public Index {
 public:
   CCEH(const BaseKVConfig& config);
@@ -146,6 +168,10 @@ public:
   void BatchPut(base::ConstArray<Key_t> keys,
                 Value_t* pointers,
                 unsigned tid) override;
+  void BatchPutWithOld(base::ConstArray<Key_t> keys,
+                       Value_t* pointers,
+                       Value_t* old_pointers,
+                       unsigned tid) override;
   void BatchGet(base::ConstArray<Key_t> keys,
                 Value_t* pointers,
                 unsigned tid) override;
@@ -196,17 +222,23 @@ private:
   PageID_t
   lookupSegmentLocked(const Key_t& key, size_t& x, size_t& depth) const;
 
-  // Caller holds dir_mutex exclusively. The header lives at a fixed page, so
-  // it is serialised from the cache and written through once.
+  // Caller holds dir_mutex exclusively. The header lives on an allocated page,
+  // so serialising it never overwrites the root pointer page; the root page is
+  // only rewritten after the new header is durable.
+  void writeDirectoryHeaderAtLocked(PageID_t header_page_id);
   void persistDirectoryHeaderLocked();
+  void persistRootPageLocked();
   void writeDirectoryPageRangeLocked(size_t begin, size_t end);
   void writeDirectoryPagesLocked();
   void normalSplitLocked(
       size_t x, size_t local_depth, PageID_t first, PageID_t second);
   void expandDirectoryLocked(size_t x, PageID_t first, PageID_t second);
 
+  void writeDirectoryHeaderAtAsyncLocked(
+      coroutine<void>::push_type& sink, int index, PageID_t header_page_id);
   void persistDirectoryHeaderAsyncLocked(coroutine<void>::push_type& sink,
                                          int index);
+  void persistRootPageAsyncLocked(coroutine<void>::push_type& sink, int index);
   void writeDirectoryPageRangeAsyncLocked(
       coroutine<void>::push_type& sink, int index, size_t begin, size_t end);
   void normalSplitAsyncLocked(
@@ -223,7 +255,16 @@ private:
       PageID_t first,
       PageID_t second);
 
-  PageID_t dir_header_page_id = kRootDirectoryPageId;
+  // Shared QD=256 batched read/modify/write engine behind BatchPut and
+  // BatchPutWithOld. Passing old_pointers == nullptr collapses duplicate keys
+  // and skips change tracking.
+  void BatchPutImpl(base::ConstArray<Key_t> keys,
+                    Value_t* pointers,
+                    Value_t* old_pointers,
+                    unsigned tid);
+
+  PageID_t dir_header_page_id = INVALID_PAGE;
+  PageID_t root_page_id       = kRootPageId;
   DirectoryCache dir_cache_;
   mutable std::shared_mutex dir_mutex;
   mutable std::mutex segment_locks_mutex;

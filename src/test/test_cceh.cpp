@@ -5,8 +5,11 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -20,6 +23,80 @@ std::string GetWrapperIndexTestFilePath() {
   const std::filesystem::path dir =
       std::filesystem::current_path() / "test_cceh_data";
   return (dir / "test_cceh_wrapper.db").string();
+}
+
+std::string UniqueTestFilePath(const std::string& tag) {
+  const std::filesystem::path dir =
+      std::filesystem::current_path() / "test_cceh_data";
+  return (dir / ("test_cceh_" + tag + ".db")).string();
+}
+
+BaseKVConfig MakeConfig(const std::string& path, bool recover = false) {
+  BaseKVConfig cfg{
+      0,
+      {{"io_backend_type", "IOURING"},
+       {"page_id_offset", 0},
+       {"queue_cnt", 512},
+       {"file_path", path}}};
+  if (recover)
+    cfg.json_config_["recover_index"] = true;
+  return cfg;
+}
+
+// Reads the fixed root pointer page (page 1) straight from the file.
+RootPage ReadRootPage(const std::string& path) {
+  RootPage root{};
+  std::ifstream in(path, std::ios::binary);
+  in.seekg(static_cast<std::streamoff>(kRootPageId) * PAGE_SIZE, std::ios::beg);
+  in.read(reinterpret_cast<char*>(&root), sizeof(root));
+  return root;
+}
+
+DirectoryHeader
+ReadDirectoryHeader(const std::string& path, PageID_t header_page_id) {
+  DirectoryHeader header{};
+  std::ifstream in(path, std::ios::binary);
+  in.seekg(static_cast<std::streamoff>(header_page_id) * PAGE_SIZE,
+           std::ios::beg);
+  in.read(reinterpret_cast<char*>(&header), sizeof(header));
+  return header;
+}
+
+// Applies one BatchPutWithOld and checks every old handle against a model of
+// the sequential Put semantics, then verifies the final values.
+void ExpectBatchPutWithOldMatchesModel(
+    CCEH& index,
+    std::unordered_map<Key_t, Value_t>& model,
+    std::vector<Key_t>& keys,
+    std::vector<Value_t>& values) {
+  ASSERT_EQ(keys.size(), values.size());
+  std::vector<Value_t> old(keys.size(), 0x5eed5eedULL);
+  index.BatchPutWithOld(
+      base::ConstArray<Key_t>(keys.data(), keys.size()),
+      values.data(),
+      old.data(),
+      0);
+
+  for (size_t i = 0; i < keys.size(); ++i) {
+    auto it = model.find(keys[i]);
+    const Value_t expected_old =
+        it == model.end() ? kValueHandleNone : it->second;
+    EXPECT_EQ(old[i], expected_old) << "key=" << keys[i] << " index=" << i;
+    model[keys[i]] = values[i];
+  }
+
+  std::vector<Key_t> unique_keys;
+  std::unordered_set<Key_t> seen;
+  for (Key_t key : keys)
+    if (seen.insert(key).second)
+      unique_keys.push_back(key);
+  std::vector<Value_t> got(unique_keys.size(), 0xdeadbeefULL);
+  index.BatchGet(
+      base::ConstArray<Key_t>(unique_keys.data(), unique_keys.size()),
+      got.data(),
+      0);
+  for (size_t i = 0; i < unique_keys.size(); ++i)
+    EXPECT_EQ(got[i], model[unique_keys[i]]) << "key=" << unique_keys[i];
 }
 } // namespace
 
@@ -46,12 +123,7 @@ constexpr int kConcurrentBatchThreads = 16;
 constexpr int kConcurrentBatchKeys    = 400;
 constexpr int kConcurrentBatchSize    = 100;
 
-BaseKVConfig config{
-    0,
-    {{"io_backend_type", "IOURING"},
-     {"page_id_offset", 0},
-     {"queue_cnt", 512},
-     {"file_path", GetDirectIOTestFilePath()}}};
+BaseKVConfig config = MakeConfig(GetDirectIOTestFilePath());
 
 class CCEHTest : public ::testing::Test {
 protected:
@@ -312,6 +384,10 @@ TEST_F(CCEHTest, BatchPutDuplicateKeysLastWriteWins) {
 }
 
 TEST_F(CCEHTest, ReopenRecovery) {
+  const std::string path = UniqueTestFilePath("reopen_opt_in");
+  std::filesystem::remove(path);
+  const BaseKVConfig recover_config = MakeConfig(path, true);
+
   std::vector<Key_t> keys(kReopenKeys);
   std::vector<Value_t> values(kReopenKeys);
   for (int i = 0; i < kReopenKeys; ++i) {
@@ -320,7 +396,7 @@ TEST_F(CCEHTest, ReopenRecovery) {
   }
 
   {
-    CCEH cceh(config);
+    CCEH cceh(recover_config);
     for (int start = 0; start < kReopenKeys; start += kBatchSize) {
       const int count = std::min(kBatchSize, kReopenKeys - start);
       cceh.BatchPut(base::ConstArray<Key_t>(keys.data() + start, count),
@@ -329,51 +405,66 @@ TEST_F(CCEHTest, ReopenRecovery) {
     }
   }
 
-  // Reopening must reload the exact directory the previous instance wrote.
-  CCEH reopened(config);
-  std::vector<Value_t> got(kReopenKeys, 0);
-  reopened.BatchGet(
-      base::ConstArray<Key_t>(keys.data(), kReopenKeys), got.data(), 0);
-  int mismatches  = 0;
-  Key_t first_bad = 0;
-  for (int i = 0; i < kReopenKeys; ++i) {
-    if (got[i] != values[i]) {
-      if (mismatches == 0)
-        first_bad = keys[i];
-      ++mismatches;
+  // The workload forces directory doublings, so the header must have migrated
+  // away from the first allocated header page (page 2 on a fresh file). The
+  // fixed root page has to point at the newest one.
+  const RootPage root = ReadRootPage(path);
+  ASSERT_EQ(root.magic, RootPage::kMagic);
+  ASSERT_EQ(root.format_version, RootPage::kFormatVersion);
+  ASSERT_GT(root.root_header_page_id, static_cast<PageID_t>(2));
+  const DirectoryHeader header =
+      ReadDirectoryHeader(path, root.root_header_page_id);
+  ASSERT_GT(header.depth, static_cast<size_t>(1));
+
+  // Reopening with recovery opted in must reload the exact directory the
+  // previous instance wrote.
+  {
+    CCEH reopened(recover_config);
+    std::vector<Value_t> got(kReopenKeys, 0);
+    reopened.BatchGet(
+        base::ConstArray<Key_t>(keys.data(), kReopenKeys), got.data(), 0);
+    int mismatches  = 0;
+    Key_t first_bad = 0;
+    for (int i = 0; i < kReopenKeys; ++i) {
+      if (got[i] != values[i]) {
+        if (mismatches == 0)
+          first_bad = keys[i];
+        ++mismatches;
+      }
+    }
+    EXPECT_EQ(mismatches, 0) << "first mismatching key " << first_bad;
+
+    // The recovered index must stay writable and grow correctly.
+    std::vector<Key_t> extra_keys;
+    std::vector<Value_t> extra_values;
+    for (int i = 0; i < 1000; ++i) {
+      extra_keys.push_back(static_cast<Key_t>(1000000 + i));
+      extra_values.push_back(static_cast<Value_t>(i * 13 + 2));
+    }
+    reopened.BatchPut(
+        base::ConstArray<Key_t>(extra_keys.data(), extra_keys.size()),
+        extra_values.data(),
+        0);
+    for (size_t i = 0; i < extra_keys.size(); ++i) {
+      Value_t value = 0;
+      reopened.Get(extra_keys[i], value, 0);
+      EXPECT_EQ(value, extra_values[i]) << "key " << extra_keys[i];
+    }
+
+    // Reopen once more after the post-recovery writes.
+    CCEH reopened_again(recover_config);
+    for (size_t i = 0; i < extra_keys.size(); i += 97) {
+      Value_t value = 0;
+      reopened_again.Get(extra_keys[i], value, 0);
+      EXPECT_EQ(value, extra_values[i]) << "key " << extra_keys[i];
+    }
+    for (int i = 0; i < kReopenKeys; i += 101) {
+      Value_t value = 0;
+      reopened_again.Get(keys[i], value, 0);
+      EXPECT_EQ(value, values[i]) << "key " << keys[i];
     }
   }
-  EXPECT_EQ(mismatches, 0) << "first mismatching key " << first_bad;
-
-  // The recovered index must stay writable and grow correctly.
-  std::vector<Key_t> extra_keys;
-  std::vector<Value_t> extra_values;
-  for (int i = 0; i < 1000; ++i) {
-    extra_keys.push_back(static_cast<Key_t>(1000000 + i));
-    extra_values.push_back(static_cast<Value_t>(i * 13 + 2));
-  }
-  reopened.BatchPut(
-      base::ConstArray<Key_t>(extra_keys.data(), extra_keys.size()),
-      extra_values.data(),
-      0);
-  for (size_t i = 0; i < extra_keys.size(); ++i) {
-    Value_t value = 0;
-    reopened.Get(extra_keys[i], value, 0);
-    EXPECT_EQ(value, extra_values[i]) << "key " << extra_keys[i];
-  }
-
-  // Reopen once more after the post-recovery writes.
-  CCEH reopened_again(config);
-  for (size_t i = 0; i < extra_keys.size(); i += 97) {
-    Value_t value = 0;
-    reopened_again.Get(extra_keys[i], value, 0);
-    EXPECT_EQ(value, extra_values[i]) << "key " << extra_keys[i];
-  }
-  for (int i = 0; i < kReopenKeys; i += 101) {
-    Value_t value = 0;
-    reopened_again.Get(keys[i], value, 0);
-    EXPECT_EQ(value, values[i]) << "key " << keys[i];
-  }
+  std::filesystem::remove(path);
 }
 
 TEST_F(CCEHTest, ConcurrentBatchAndSingleOps) {
@@ -463,4 +554,252 @@ TEST_F(CCEHTest, ConcurrentBatchAndSingleOps) {
     }
   }
   EXPECT_EQ(mismatches, 0) << "first mismatching key " << first_bad;
+}
+
+TEST_F(CCEHTest, ReopenWithoutOptInStartsEmpty) {
+  const std::string path = UniqueTestFilePath("reopen_default_off");
+  std::filesystem::remove(path);
+  const BaseKVConfig fresh_config = MakeConfig(path);
+
+  std::vector<Key_t> keys(kReopenKeys);
+  std::vector<Value_t> values(kReopenKeys);
+  for (int i = 0; i < kReopenKeys; ++i) {
+    keys[i]   = static_cast<Key_t>(i * 7 + 1);
+    values[i] = keys[i] * 3 + 5;
+  }
+  {
+    CCEH cceh(fresh_config);
+    for (int start = 0; start < kReopenKeys; start += kBatchSize) {
+      const int count = std::min(kBatchSize, kReopenKeys - start);
+      cceh.BatchPut(base::ConstArray<Key_t>(keys.data() + start, count),
+                    values.data() + start,
+                    0);
+    }
+  }
+
+  // Default reopen matches main's open-creates-fresh-index semantics: the old
+  // rows must not be resurrected behind KVEngineComposite's checkpoint tracker.
+  CCEH reopened(fresh_config);
+  std::vector<Value_t> got(kReopenKeys, 0xdeadbeefULL);
+  reopened.BatchGet(
+      base::ConstArray<Key_t>(keys.data(), kReopenKeys), got.data(), 0);
+  for (int i = 0; i < kReopenKeys; ++i)
+    EXPECT_EQ(got[i], kValueHandleNone) << "key " << keys[i];
+
+  // The fresh directory must still accept writes and reads.
+  const Key_t new_key = 0xabcdefULL;
+  reopened.Put(new_key, 4242, 0);
+  Value_t value = 0;
+  reopened.Get(new_key, value, 0);
+  EXPECT_EQ(value, static_cast<Value_t>(4242));
+  std::filesystem::remove(path);
+}
+
+TEST_F(CCEHTest, ReopenRecoveryViaEnvironmentOverride) {
+  const std::string path = UniqueTestFilePath("reopen_env");
+  std::filesystem::remove(path);
+  const BaseKVConfig fresh_config = MakeConfig(path);
+
+  std::vector<Key_t> keys(kReopenKeys);
+  std::vector<Value_t> values(kReopenKeys);
+  for (int i = 0; i < kReopenKeys; ++i) {
+    keys[i]   = static_cast<Key_t>(i * 11 + 9);
+    values[i] = keys[i] * 13 + 7;
+  }
+  {
+    CCEH cceh(fresh_config);
+    for (int start = 0; start < kReopenKeys; start += kBatchSize) {
+      const int count = std::min(kBatchSize, kReopenKeys - start);
+      cceh.BatchPut(base::ConstArray<Key_t>(keys.data() + start, count),
+                    values.data() + start,
+                    0);
+    }
+  }
+
+  ASSERT_EQ(setenv("RECSTORE_CCEH_RECOVER", "1", 1), 0);
+  {
+    CCEH recovered(fresh_config);
+    unsetenv("RECSTORE_CCEH_RECOVER");
+    std::vector<Value_t> got(kReopenKeys, 0);
+    recovered.BatchGet(
+        base::ConstArray<Key_t>(keys.data(), kReopenKeys), got.data(), 0);
+    int mismatches = 0;
+    for (int i = 0; i < kReopenKeys; ++i)
+      mismatches += got[i] == values[i] ? 0 : 1;
+    EXPECT_EQ(mismatches, 0);
+  }
+
+  // The environment flag can also force recovery off over a JSON opt-in.
+  ASSERT_EQ(setenv("RECSTORE_CCEH_RECOVER", "0", 1), 0);
+  {
+    BaseKVConfig opt_in                  = fresh_config;
+    opt_in.json_config_["recover_index"] = true;
+    CCEH fresh(opt_in);
+    unsetenv("RECSTORE_CCEH_RECOVER");
+    Value_t value = 0;
+    fresh.Get(keys[0], value, 0);
+    EXPECT_EQ(value, kValueHandleNone);
+  }
+  std::filesystem::remove(path);
+}
+
+TEST_F(CCEHTest, BatchPutWithOldFreshInsertsReturnNone) {
+  CCEH cceh(config);
+  std::unordered_map<Key_t, Value_t> model;
+
+  std::vector<Key_t> keys(1000);
+  std::vector<Value_t> values(1000);
+  for (int i = 0; i < 1000; ++i) {
+    keys[i]   = static_cast<Key_t>(i + 1);
+    values[i] = static_cast<Value_t>(i) * 17 + 3;
+  }
+  ExpectBatchPutWithOldMatchesModel(cceh, model, keys, values);
+}
+
+TEST_F(CCEHTest, BatchPutWithOldOverwritesReturnPriorHandle) {
+  CCEH cceh(config);
+  std::unordered_map<Key_t, Value_t> model;
+
+  std::vector<Key_t> keys(1000);
+  std::vector<Value_t> first(1000);
+  std::vector<Value_t> second(1000);
+  for (int i = 0; i < 1000; ++i) {
+    keys[i]   = static_cast<Key_t>(i * 3 + 11);
+    first[i]  = static_cast<Value_t>(i) * 5 + 1;
+    second[i] = static_cast<Value_t>(i) * 7 + 2;
+  }
+  ExpectBatchPutWithOldMatchesModel(cceh, model, keys, first);
+  ExpectBatchPutWithOldMatchesModel(cceh, model, keys, second);
+}
+
+TEST_F(CCEHTest, BatchPutWithOldMixedFreshAndOverwrite) {
+  CCEH cceh(config);
+  std::unordered_map<Key_t, Value_t> model;
+
+  std::vector<Key_t> seeded_keys;
+  std::vector<Value_t> seeded_values;
+  for (int i = 0; i < 600; ++i) {
+    seeded_keys.push_back(static_cast<Key_t>(i * 2));
+    seeded_values.push_back(static_cast<Value_t>(100000 + i));
+  }
+  ExpectBatchPutWithOldMatchesModel(cceh, model, seeded_keys, seeded_values);
+
+  std::vector<Key_t> mixed_keys;
+  std::vector<Value_t> mixed_values;
+  for (int i = 0; i < 600; ++i) {
+    mixed_keys.push_back(static_cast<Key_t>(i * 2)); // overwrite
+    mixed_values.push_back(static_cast<Value_t>(200000 + i));
+    mixed_keys.push_back(static_cast<Key_t>(i * 2 + 1)); // fresh
+    mixed_values.push_back(static_cast<Value_t>(300000 + i));
+  }
+  ExpectBatchPutWithOldMatchesModel(cceh, model, mixed_keys, mixed_values);
+}
+
+TEST_F(CCEHTest, BatchPutWithOldDuplicateKeysMatchSequentialPut) {
+  CCEH cceh(config);
+  std::unordered_map<Key_t, Value_t> model;
+
+  // Fresh keys appearing twice and three times in one batch: the old handle of
+  // each occurrence is the value written by the previous occurrence.
+  std::vector<Key_t> fresh_keys;
+  std::vector<Value_t> fresh_values;
+  for (int i = 0; i < 200; ++i) {
+    const Key_t key = static_cast<Key_t>(5000 + i);
+    fresh_keys.push_back(key);
+    fresh_values.push_back(static_cast<Value_t>(i) + 1);
+    fresh_keys.push_back(key);
+    fresh_values.push_back(static_cast<Value_t>(i) + 1001);
+    if (i % 3 == 0) {
+      fresh_keys.push_back(key);
+      fresh_values.push_back(static_cast<Value_t>(i) + 2001);
+    }
+  }
+  ExpectBatchPutWithOldMatchesModel(cceh, model, fresh_keys, fresh_values);
+
+  // Pre-existing keys duplicated 2x and 3x in one batch.
+  std::vector<Key_t> seed_keys     = {9001, 9002, 9003};
+  std::vector<Value_t> seed_values = {11, 22, 33};
+  ExpectBatchPutWithOldMatchesModel(cceh, model, seed_keys, seed_values);
+
+  std::vector<Key_t> dup_keys;
+  std::vector<Value_t> dup_values;
+  for (size_t i = 0; i < seed_keys.size(); ++i) {
+    dup_keys.push_back(seed_keys[i]);
+    dup_values.push_back(static_cast<Value_t>(100 + i));
+    dup_keys.push_back(seed_keys[i]);
+    dup_values.push_back(static_cast<Value_t>(200 + i));
+    if (i != 1) {
+      dup_keys.push_back(seed_keys[i]);
+      dup_values.push_back(static_cast<Value_t>(300 + i));
+    }
+  }
+  ExpectBatchPutWithOldMatchesModel(cceh, model, dup_keys, dup_values);
+
+  // Mixed duplicates: fresh key repeated 3x inside an otherwise overwrite
+  // batch.
+  std::vector<Key_t> mixed_keys;
+  std::vector<Value_t> mixed_values;
+  for (size_t i = 0; i < seed_keys.size(); ++i) {
+    mixed_keys.push_back(seed_keys[i]);
+    mixed_values.push_back(static_cast<Value_t>(400 + i));
+    if (i == 0) {
+      for (int r = 0; r < 3; ++r) {
+        mixed_keys.push_back(7777);
+        mixed_values.push_back(static_cast<Value_t>(500 + r));
+      }
+    }
+  }
+  ExpectBatchPutWithOldMatchesModel(cceh, model, mixed_keys, mixed_values);
+}
+
+TEST_F(CCEHTest, BatchPutWithOldLargeBatchAcrossSplitsAndDoubling) {
+  const std::string path = UniqueTestFilePath("batch_with_old_large");
+  std::filesystem::remove(path);
+  const BaseKVConfig large_config = MakeConfig(path, true);
+
+  {
+    CCEH cceh(large_config);
+    std::unordered_map<Key_t, Value_t> model;
+
+    // One 6000-key batch starts from depth 1, so splits and several directory
+    // doublings happen while the batch is in flight.
+    std::vector<Key_t> keys(6000);
+    std::vector<Value_t> values(6000);
+    for (int i = 0; i < 6000; ++i) {
+      keys[i]   = static_cast<Key_t>(i);
+      values[i] = static_cast<Value_t>(i) * 19 + 1;
+    }
+    ExpectBatchPutWithOldMatchesModel(cceh, model, keys, values);
+    const RootPage root = ReadRootPage(path);
+    ASSERT_EQ(root.magic, RootPage::kMagic);
+    ASSERT_GT(root.root_header_page_id, static_cast<PageID_t>(2));
+
+    // A second batch mixes overwrites of the same keys with fresh keys and
+    // repeats; old handles must still describe the pre-write state.
+    std::vector<Key_t> mixed_keys;
+    std::vector<Value_t> mixed_values;
+    for (int i = 0; i < 6000; ++i) {
+      mixed_keys.push_back(static_cast<Key_t>(i));
+      mixed_values.push_back(static_cast<Value_t>(i) * 23 + 2);
+      if (i % 2 == 0) {
+        mixed_keys.push_back(static_cast<Key_t>(1000000 + i));
+        mixed_values.push_back(static_cast<Value_t>(i) + 7);
+      }
+      if (i % 5 == 0) {
+        mixed_keys.push_back(static_cast<Key_t>(i));
+        mixed_values.push_back(static_cast<Value_t>(i) * 29 + 3);
+      }
+    }
+    ExpectBatchPutWithOldMatchesModel(cceh, model, mixed_keys, mixed_values);
+  }
+
+  CCEH reopened(large_config);
+  Value_t value = 0;
+  reopened.Get(static_cast<Key_t>(0), value, 0);
+  EXPECT_EQ(value, static_cast<Value_t>(0) * 29 + 3);
+  reopened.Get(static_cast<Key_t>(1), value, 0);
+  EXPECT_EQ(value, static_cast<Value_t>(1) * 23 + 2);
+  reopened.Get(static_cast<Key_t>(1000000), value, 0);
+  EXPECT_EQ(value, static_cast<Value_t>(0) + 7);
+  std::filesystem::remove(path);
 }

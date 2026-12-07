@@ -90,6 +90,9 @@ SSD 索引创建 `IOBackend` 前的配置映射：
 | `index.io.type` | `io_backend_type`（默认 `IOURING`） |
 | `index.io.queue_depth` | `queue_cnt` |
 | `index.io.base_offset_bytes / PAGE_SIZE` | `page_id_offset` |
+| `index.recover` | `recover_index` |
+
+`index.recover` 默认 `false`：每次打开都新建空目录，与主干的 open-creates-fresh 语义一致，`KVEngineComposite` 的 checkpoint 追踪器因此不会漏键。设为 `true` 时（仅 IOURING 生效），打开会读取固定根指针页并恢复已有目录；环境变量 `RECSTORE_CCEH_RECOVER=0/1` 可覆盖该开关。文件为空或根页 magic/版本不匹配时仍回退到空目录。
 
 实践上 SSD 索引常与 `SSD_VALUE_STORE` 联调（见 `test_kvengine` 笛卡尔用例对 SSD 组合的 skip 规则）；DRAM 索引与三种 value store 均可组合。
 

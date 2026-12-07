@@ -258,7 +258,10 @@ if(TARGET hps_backend_support)
     list(APPEND RECSTORE_KVENGINE_TEST_DEFS RECSTORE_TEST_ENABLE_HPS_ENGINE)
 endif()
 
-add_executable(test_kvengine test_kvengine.cpp)
+add_executable(test_kvengine
+    test_kvengine.cpp
+    ${PROJECT_SOURCE_DIR}/src/storage/index/ssd/CCEH.cpp
+)
 target_compile_definitions(test_kvengine PRIVATE ${RECSTORE_KVENGINE_TEST_DEFS})
 target_link_libraries(test_kvengine PUBLIC
     extendible_hash

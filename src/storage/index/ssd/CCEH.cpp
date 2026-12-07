@@ -8,6 +8,7 @@
 #include <iostream>
 #include <random>
 #include <stdio.h>
+#include <string>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -108,6 +109,39 @@ struct PageKeyGroup {
   PageID_t page_id;
   std::vector<size_t> key_indices;
 };
+
+// One pending assignment. out_index is the position in the caller's arrays, so
+// BatchPutWithOld can report the exact old value that a sequential Put at that
+// position would have returned.
+struct PendingPut {
+  Key_t key;
+  Value_t value;
+  size_t out_index;
+};
+
+// Recovery is opt-in (DEFAULT OFF). main's open always starts a fresh index,
+// and silently reloading an existing file desynchronises KVEngineComposite's
+// checkpoint tracker, which starts empty when the engine is constructed.
+// RECSTORE_CCEH_RECOVER overrides the JSON switch, using the repo convention
+// that any value except "0"/"false"/"off" enables the flag.
+bool RecoverIndexRequested(const BaseKVConfig& config) {
+  bool enabled  = false;
+  const auto& j = config.json_config_;
+  if (j.contains("recover_index") && j.at("recover_index").is_boolean())
+    enabled = j.at("recover_index").get<bool>();
+  else if (j.contains("index") && j.at("index").is_object() &&
+           j.at("index").contains("recover") &&
+           j.at("index").at("recover").is_boolean())
+    enabled = j.at("index").at("recover").get<bool>();
+
+  const char* env = std::getenv("RECSTORE_CCEH_RECOVER");
+  if (env != nullptr && env[0] != '\0') {
+    const std::string value(env);
+    enabled = !(value == "0" || value == "false" || value == "FALSE" ||
+                value == "off" || value == "OFF");
+  }
+  return enabled;
+}
 
 } // namespace
 
@@ -370,21 +404,21 @@ CCEH::CCEH(const BaseKVConfig& config) : Index(config) {
   }
 
   // IOURING always starts a new file at page 1 and derives the next free page
-  // from the file size on reopen. Backends that honour page_id_offset (SPDK)
-  // start their index region there.
-  dir_header_page_id =
-      io_backend_type == "IOURING"
-          ? kRootDirectoryPageId
-          : io_backend->GetNextPageID();
+  // from the file size on reopen. Backends that honour page_id_offset start
+  // their index region there.
+  const bool iouring = io_backend_type == "IOURING";
+  root_page_id       = iouring ? kRootPageId : io_backend->GetNextPageID();
 
   const size_t queue_depth = config.json_config_.value("queue_cnt", 512);
   batch_window_ = std::max<size_t>(1, std::min<size_t>(queue_depth / 2, 256));
 
   // Reopening an index file written by this version reloads the directory into
-  // DRAM. Files without the recovery tag (including pre-cache CCEH files, whose
-  // root was never persisted) fall back to the historical reset-to-empty
-  // behaviour instead of trusting a stale header.
-  if (!loadDirectoryCache())
+  // DRAM only when explicitly requested. By default the open creates a fresh
+  // empty index, matching main. Recovery is driven by the fixed root page and
+  // only applies to IOURING; files without a valid root page fall back to a
+  // fresh directory instead of trusting a stale header.
+  const bool recover = iouring && RecoverIndexRequested(config);
+  if (!recover || !loadDirectoryCache())
     initCCEH(2);
   crashed = false;
 }
@@ -405,8 +439,9 @@ CCEH::lookupSegmentLocked(const Key_t& key, size_t& x, size_t& depth) const {
   return dir_cache_.segments[x];
 }
 
-void CCEH::persistDirectoryHeaderLocked() {
-  CHECK_LT(dir_cache_.page_count, DirectoryHeader::kFormatVersionSlot);
+void CCEH::writeDirectoryHeaderAtLocked(PageID_t header_page_id) {
+  CHECK_LE(dir_cache_.page_count, DirectoryHeader::kMaxDirectoryPages);
+  CHECK_LE(dir_cache_.depth, DirectoryHeader::kMaxDepth);
   char* buffer = io_backend->AllocateBuffer();
   std::memset(buffer, 0, PAGE_SIZE);
   auto* header     = reinterpret_cast<DirectoryHeader*>(buffer);
@@ -414,11 +449,22 @@ void CCEH::persistDirectoryHeaderLocked() {
   header->capacity = dir_cache_.capacity;
   for (size_t i = 0; i < dir_cache_.page_count; ++i)
     header->dir_pages[i] = dir_cache_.dir_page_ids[i];
-  header->dir_pages[DirectoryHeader::kFormatVersionSlot] =
-      DirectoryHeader::kFormatVersion;
-  header->dir_pages[DirectoryHeader::kRecoveryMagicSlot] =
-      DirectoryHeader::kRecoveryMagic;
-  io_backend->WritePage(dir_header_page_id, buffer);
+  io_backend->WritePage(header_page_id, buffer);
+  io_backend->FreeBuffer(buffer);
+}
+
+void CCEH::persistDirectoryHeaderLocked() {
+  writeDirectoryHeaderAtLocked(dir_header_page_id);
+}
+
+void CCEH::persistRootPageLocked() {
+  char* buffer = io_backend->AllocateBuffer();
+  std::memset(buffer, 0, PAGE_SIZE);
+  auto* root                = reinterpret_cast<RootPage*>(buffer);
+  root->magic               = RootPage::kMagic;
+  root->format_version      = RootPage::kFormatVersion;
+  root->root_header_page_id = dir_header_page_id;
+  io_backend->WritePage(root_page_id, buffer);
   io_backend->FreeBuffer(buffer);
 }
 
@@ -482,6 +528,12 @@ void CCEH::normalSplitLocked(
 void CCEH::expandDirectoryLocked(size_t x, PageID_t first, PageID_t second) {
   const size_t new_depth    = dir_cache_.depth + 1;
   const size_t new_capacity = size_t(1) << new_depth;
+  CHECK_LE(new_depth, DirectoryHeader::kMaxDepth);
+
+  // The header moves to a freshly allocated page, like main/#433. The root
+  // pointer page is rewritten last, so it is the only page that switches the
+  // visible directory.
+  const PageID_t new_header_page_id = allocatePageLocked();
   const size_t new_page_count =
       (new_capacity + DirectoryPage::kNumPointers - 1) /
       DirectoryPage::kNumPointers;
@@ -501,8 +553,8 @@ void CCEH::expandDirectoryLocked(size_t x, PageID_t first, PageID_t second) {
       new_segments[i] = dir_cache_.segments[old_i];
   }
 
-  // New pages are written before the header switches to them, so a crash
-  // before the header write leaves the old directory fully intact.
+  // New pages are written before the root switches to them, so a crash before
+  // the root write leaves the old directory fully intact.
   std::vector<IOEntry> entries;
   std::vector<char*> buffers;
   entries.reserve(new_page_count);
@@ -524,12 +576,15 @@ void CCEH::expandDirectoryLocked(size_t x, PageID_t first, PageID_t second) {
   dir_cache_.page_count = new_page_count;
   dir_cache_.dir_page_ids.swap(new_dir_page_ids);
   dir_cache_.segments.swap(new_segments);
-  persistDirectoryHeaderLocked();
+  writeDirectoryHeaderAtLocked(new_header_page_id);
+  dir_header_page_id = new_header_page_id;
+  persistRootPageLocked();
 }
 
-void CCEH::persistDirectoryHeaderAsyncLocked(coroutine<void>::push_type& sink,
-                                             int index) {
-  CHECK_LT(dir_cache_.page_count, DirectoryHeader::kFormatVersionSlot);
+void CCEH::writeDirectoryHeaderAtAsyncLocked(
+    coroutine<void>::push_type& sink, int index, PageID_t header_page_id) {
+  CHECK_LE(dir_cache_.page_count, DirectoryHeader::kMaxDirectoryPages);
+  CHECK_LE(dir_cache_.depth, DirectoryHeader::kMaxDepth);
   char* buffer = io_backend->AllocateBuffer();
   std::memset(buffer, 0, PAGE_SIZE);
   auto* header     = reinterpret_cast<DirectoryHeader*>(buffer);
@@ -537,11 +592,24 @@ void CCEH::persistDirectoryHeaderAsyncLocked(coroutine<void>::push_type& sink,
   header->capacity = dir_cache_.capacity;
   for (size_t i = 0; i < dir_cache_.page_count; ++i)
     header->dir_pages[i] = dir_cache_.dir_page_ids[i];
-  header->dir_pages[DirectoryHeader::kFormatVersionSlot] =
-      DirectoryHeader::kFormatVersion;
-  header->dir_pages[DirectoryHeader::kRecoveryMagicSlot] =
-      DirectoryHeader::kRecoveryMagic;
-  io_backend->WritePage(sink, index, dir_header_page_id, buffer);
+  io_backend->WritePage(sink, index, header_page_id, buffer);
+  io_backend->FreeBuffer(buffer);
+}
+
+void CCEH::persistDirectoryHeaderAsyncLocked(coroutine<void>::push_type& sink,
+                                             int index) {
+  writeDirectoryHeaderAtAsyncLocked(sink, index, dir_header_page_id);
+}
+
+void CCEH::persistRootPageAsyncLocked(coroutine<void>::push_type& sink,
+                                      int index) {
+  char* buffer = io_backend->AllocateBuffer();
+  std::memset(buffer, 0, PAGE_SIZE);
+  auto* root                = reinterpret_cast<RootPage*>(buffer);
+  root->magic               = RootPage::kMagic;
+  root->format_version      = RootPage::kFormatVersion;
+  root->root_header_page_id = dir_header_page_id;
+  io_backend->WritePage(sink, index, root_page_id, buffer);
   io_backend->FreeBuffer(buffer);
 }
 
@@ -599,6 +667,9 @@ void CCEH::expandDirectoryAsyncLocked(
     PageID_t second) {
   const size_t new_depth    = dir_cache_.depth + 1;
   const size_t new_capacity = size_t(1) << new_depth;
+  CHECK_LE(new_depth, DirectoryHeader::kMaxDepth);
+
+  const PageID_t new_header_page_id = io_backend->AllocatePage(sink, index);
   const size_t new_page_count =
       (new_capacity + DirectoryPage::kNumPointers - 1) /
       DirectoryPage::kNumPointers;
@@ -632,28 +703,38 @@ void CCEH::expandDirectoryAsyncLocked(
   dir_cache_.page_count = new_page_count;
   dir_cache_.dir_page_ids.swap(new_dir_page_ids);
   dir_cache_.segments.swap(new_segments);
-  persistDirectoryHeaderAsyncLocked(sink, index);
+  writeDirectoryHeaderAtAsyncLocked(sink, index, new_header_page_id);
+  dir_header_page_id = new_header_page_id;
+  persistRootPageAsyncLocked(sink, index);
 }
 
 bool CCEH::loadDirectoryCache() {
   const PageID_t next_page_id = io_backend->GetNextPageID();
-  if (next_page_id <= dir_header_page_id)
+  // At least the root page and one header page must already exist.
+  if (next_page_id <= root_page_id + 1)
     return false;
 
-  auto* header = (DirectoryHeader*)io_backend->GetPage(dir_header_page_id);
+  auto* root                    = (RootPage*)io_backend->GetPage(root_page_id);
+  const PageID_t header_page_id = root->root_header_page_id;
+  const bool root_valid =
+      root->magic == RootPage::kMagic &&
+      root->format_version == RootPage::kFormatVersion && header_page_id != 0 &&
+      header_page_id != INVALID_PAGE && header_page_id != root_page_id &&
+      header_page_id < next_page_id;
+  io_backend->Unpin(root_page_id, root, false);
+  if (!root_valid)
+    return false;
+
+  auto* header = (DirectoryHeader*)io_backend->GetPage(header_page_id);
   bool valid =
-      header->dir_pages[DirectoryHeader::kRecoveryMagicSlot] ==
-          DirectoryHeader::kRecoveryMagic &&
-      header->dir_pages[DirectoryHeader::kFormatVersionSlot] ==
-          DirectoryHeader::kFormatVersion &&
-      header->depth >= 1 && header->depth <= kMaxDirectoryDepth;
+      header->depth >= 1 && header->depth <= DirectoryHeader::kMaxDepth;
   const size_t capacity = valid ? (size_t(1) << header->depth) : 0;
   const size_t page_count =
       valid ? (capacity + DirectoryPage::kNumPointers - 1) /
                   DirectoryPage::kNumPointers
             : 0;
   valid = valid && header->capacity == capacity && page_count > 0 &&
-          page_count < DirectoryHeader::kFormatVersionSlot;
+          page_count <= DirectoryHeader::kMaxDirectoryPages;
 
   DirectoryCache loaded;
   loaded.depth      = header->depth;
@@ -666,7 +747,7 @@ bool CCEH::loadDirectoryCache() {
     loaded.dir_page_ids[page] = id;
   }
   if (!valid) {
-    io_backend->Unpin(dir_header_page_id, header, false);
+    io_backend->Unpin(header_page_id, header, false);
     return false;
   }
 
@@ -683,7 +764,7 @@ bool CCEH::loadDirectoryCache() {
                 buffer + page * PAGE_SIZE,
                 PAGE_SIZE);
   io_backend->FreeBuffer(buffer);
-  io_backend->Unpin(dir_header_page_id, header, false);
+  io_backend->Unpin(header_page_id, header, false);
 
   for (size_t i = 0; i < capacity; ++i) {
     const PageID_t id = loaded.segments[i];
@@ -691,17 +772,19 @@ bool CCEH::loadDirectoryCache() {
       return false;
   }
 
-  dir_cache_ = std::move(loaded);
+  dir_header_page_id = header_page_id;
+  dir_cache_         = std::move(loaded);
   return true;
 }
 
 void CCEH::initCCEH(size_t initCap) {
   crashed = true;
   std::unique_lock<std::shared_mutex> dir_wr_lock(dir_mutex);
-  // Keep allocations above the header page even for a brand new file, whose
-  // backend starts its allocator at that page.
-  if (io_backend->GetNextPageID() <= dir_header_page_id)
-    io_backend->SetNextPageID(dir_header_page_id + 1);
+  // Reserve the fixed root page even for a brand new file, whose backend
+  // starts its allocator at that page.
+  if (io_backend->GetNextPageID() <= root_page_id)
+    io_backend->SetNextPageID(root_page_id + 1);
+  dir_header_page_id = allocatePageLocked();
 
   dir_cache_.clear();
   dir_cache_.depth    = static_cast<size_t>(log2(initCap));
@@ -740,6 +823,7 @@ void CCEH::initCCEH(size_t initCap) {
   for (char* buffer : buffers)
     io_backend->FreeBuffer(buffer);
   persistDirectoryHeaderLocked();
+  persistRootPageLocked();
   crashed = false;
 }
 
@@ -812,12 +896,16 @@ Value_t CCEH::Put(coroutine<void>::push_type& sink,
       continue;
     }
     if (target_local_depth == dir_cache_.depth) {
+<<<<<<< HEAD
       // Refuse an over-cap insert before Split(): the split allocates a segment
       // page the SSD backend cannot free, and returning kValueHandleNone would
       // look like a fresh insert to the caller and quietly drop the row.
       if (!DirectoryHeader::CanExpand(dir_cache_.depth, max_depth_)) {
         const size_t dir_depth    = dir_cache_.depth;
         const size_t dir_capacity = dir_cache_.capacity;
+=======
+      if (!DirectoryHeader::CanExpand(dir_cache_.depth)) {
+>>>>>>> bf3442058 (fix(cceh): root-pointer header page, opt-in recovery, batched BatchPutWithOld)
         io_backend->Unpin(sink, index, target_page_id, target_ptr, false);
         seg_lock.unlock();
         expansion_limit_hits_.fetch_add(1, std::memory_order_relaxed);
@@ -895,12 +983,16 @@ Value_t CCEH::Put(Key_t key, Value_t value, unsigned tid) {
       continue;
     }
     if (target_local_depth == dir_cache_.depth) {
+<<<<<<< HEAD
       // Same refusal as the coroutine path: the split allocates a segment page
       // the SSD backend cannot free, so a refused write must not leave one
       // behind or report success.
       if (!DirectoryHeader::CanExpand(dir_cache_.depth, max_depth_)) {
         const size_t dir_depth    = dir_cache_.depth;
         const size_t dir_capacity = dir_cache_.capacity;
+=======
+      if (!DirectoryHeader::CanExpand(dir_cache_.depth)) {
+>>>>>>> bf3442058 (fix(cceh): root-pointer header page, opt-in recovery, batched BatchPutWithOld)
         io_backend->Unpin(target_page_id, target_ptr, false);
         seg_lock.unlock();
         expansion_limit_hits_.fetch_add(1, std::memory_order_relaxed);
@@ -1016,37 +1108,62 @@ void CCEH::Get(Key_t key, Value_t& value, unsigned tid) {
 
 void CCEH::BatchPut(
     base::ConstArray<Key_t> keys, Value_t* pointers, unsigned tid) {
+  BatchPutImpl(keys, pointers, nullptr, tid);
+}
+
+void CCEH::BatchPutWithOld(base::ConstArray<Key_t> keys,
+                           Value_t* pointers,
+                           Value_t* old_pointers,
+                           unsigned tid) {
+  if (old_pointers == nullptr) {
+    BatchPut(keys, pointers, tid);
+    return;
+  }
+  BatchPutImpl(keys, pointers, old_pointers, tid);
+}
+
+void CCEH::BatchPutImpl(base::ConstArray<Key_t> keys,
+                        Value_t* pointers,
+                        Value_t* old_pointers,
+                        unsigned tid) {
   const size_t key_count = static_cast<size_t>(keys.Size());
   if (key_count == 0)
     return;
 
-  // Collapse duplicates so the last assignment in the batch wins and every
-  // unique key is applied at most once.
-  std::unordered_map<Key_t, size_t> last_position;
-  last_position.reserve(key_count * 2);
-  for (size_t i = 0; i < key_count; ++i)
-    last_position[keys[static_cast<int>(i)]] = i;
-
-  std::vector<std::pair<Key_t, Value_t>> pending;
-  pending.reserve(last_position.size());
-  for (size_t i = 0; i < key_count; ++i) {
-    const Key_t key = keys[static_cast<int>(i)];
-    if (last_position.find(key)->second == i)
-      pending.emplace_back(key, pointers[i]);
+  std::vector<PendingPut> pending;
+  pending.reserve(key_count);
+  if (old_pointers == nullptr) {
+    // Collapse duplicates so the last assignment in the batch wins and every
+    // unique key is applied at most once.
+    std::unordered_map<Key_t, size_t> last_position;
+    last_position.reserve(key_count * 2);
+    for (size_t i = 0; i < key_count; ++i)
+      last_position[keys[static_cast<int>(i)]] = i;
+    for (size_t i = 0; i < key_count; ++i) {
+      const Key_t key = keys[static_cast<int>(i)];
+      if (last_position.find(key)->second == i)
+        pending.push_back({key, pointers[i], i});
+    }
+  } else {
+    // Keep every occurrence in input order: old_pointers[i] must match what a
+    // sequential Put of the prefix ending at i would have returned. Occurrences
+    // of one key share a segment group, so they are applied in order and the
+    // last one still wins.
+    for (size_t i = 0; i < key_count; ++i)
+      pending.push_back({keys[static_cast<int>(i)], pointers[i], i});
   }
 
   ExponentialBackoff backoff;
   for (int attempt = 0; attempt < kMaxBatchRetries && !pending.empty();
        ++attempt) {
     std::unordered_map<PageID_t, std::vector<size_t>> group_map;
-    std::vector<std::pair<Key_t, Value_t>> unresolved;
+    std::vector<PendingPut> unresolved;
     {
       std::shared_lock<std::shared_mutex> dir_rd_lock(dir_mutex);
       for (size_t i = 0; i < pending.size(); ++i) {
-        size_t x     = 0;
-        size_t depth = 0;
-        const PageID_t page_id =
-            lookupSegmentLocked(pending[i].first, x, depth);
+        size_t x               = 0;
+        size_t depth           = 0;
+        const PageID_t page_id = lookupSegmentLocked(pending[i].key, x, depth);
         if (page_id == INVALID_PAGE || page_id == 0)
           unresolved.push_back(pending[i]);
         else
@@ -1064,8 +1181,8 @@ void CCEH::BatchPut(
                 return lhs.page_id < rhs.page_id;
               });
 
-    std::vector<std::pair<Key_t, Value_t>> retry;
-    std::vector<std::pair<Key_t, Value_t>> fallback;
+    std::vector<PendingPut> retry;
+    std::vector<PendingPut> fallback;
     for (size_t begin = 0; begin < groups.size(); begin += batch_window_) {
       const size_t end = std::min(begin + batch_window_, groups.size());
       std::vector<std::unique_lock<std::shared_mutex>> locks;
@@ -1084,7 +1201,7 @@ void CCEH::BatchPut(
             size_t x     = 0;
             size_t depth = 0;
             const PageID_t current =
-                lookupSegmentLocked(pending[index].first, x, depth);
+                lookupSegmentLocked(pending[index].key, x, depth);
             if (current == groups[i].page_id)
               keep.push_back(index);
             else
@@ -1111,15 +1228,16 @@ void CCEH::BatchPut(
           bool full       = false;
           size_t position = 0;
           for (; position < valid[i]->key_indices.size(); ++position) {
-            const size_t index = valid[i]->key_indices[position];
-            Value_t old_value  = kValueHandleNone;
-            if (TryInsertIntoSegment(segment,
-                                     pending[index].first,
-                                     pending[index].second,
-                                     &old_value) == InsertStatus::kFull) {
+            const PendingPut& item = pending[valid[i]->key_indices[position]];
+            Value_t old_value      = kValueHandleNone;
+            if (TryInsertIntoSegment(
+                    segment, item.key, item.value, &old_value) ==
+                InsertStatus::kFull) {
               full = true;
               break;
             }
+            if (old_pointers != nullptr)
+              old_pointers[item.out_index] = old_value;
           }
           if (!full) {
             writes.push_back({valid[i]->page_id, buffer + i * PAGE_SIZE, 1});
@@ -1145,14 +1263,20 @@ void CCEH::BatchPut(
     pending.clear();
     pending.insert(pending.end(), retry.begin(), retry.end());
     pending.insert(pending.end(), unresolved.begin(), unresolved.end());
-    for (const auto& entry : fallback)
-      Put(entry.first, entry.second, tid);
+    for (const auto& entry : fallback) {
+      const Value_t old = Put(entry.key, entry.value, tid);
+      if (old_pointers != nullptr)
+        old_pointers[entry.out_index] = old;
+    }
     if (!pending.empty())
       backoff.wait();
   }
 
-  for (const auto& entry : pending)
-    Put(entry.first, entry.second, tid);
+  for (const auto& entry : pending) {
+    const Value_t old = Put(entry.key, entry.value, tid);
+    if (old_pointers != nullptr)
+      old_pointers[entry.out_index] = old;
+  }
 }
 
 void CCEH::BatchGet(

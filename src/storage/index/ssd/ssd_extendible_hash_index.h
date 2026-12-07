@@ -38,6 +38,13 @@ public:
     impl_->BatchPut(keys, pointers, tid);
   }
 
+  void BatchPutWithOld(base::ConstArray<Key_t> keys,
+                       Value_t* pointers,
+                       Value_t* old_pointers,
+                       unsigned tid) override {
+    impl_->BatchPutWithOld(keys, pointers, old_pointers, tid);
+  }
+
   DeleteStatus Delete(Key_t& key) override { return impl_->Delete(key); }
   bool SupportsDelete() const override { return impl_->SupportsDelete(); }
 
@@ -53,6 +60,11 @@ private:
           io.value("base_offset_bytes", static_cast<uint64_t>(0)) / PAGE_SIZE;
       j["file_path"] = j.at("index").at("path").get<std::string>();
     }
+    // Forward the opt-in index recovery switch from index.recover to the
+    // top-level key CCEH reads. It stays default-off otherwise.
+    if (j.contains("index") && j.at("index").contains("recover") &&
+        j.at("index").at("recover").is_boolean())
+      j["recover_index"] = j.at("index").at("recover").get<bool>();
     return out;
   }
 
