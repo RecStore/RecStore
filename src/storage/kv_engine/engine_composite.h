@@ -1067,17 +1067,26 @@ public:
         tagged_keys[tensor * groups + group] = tag | unique_keys[group];
     }
 
-    // Published slots are mutated in place below, so the guards match
-    // ApplySgdUpdateFlat: wait for the reclaimer, join the read epoch, hold the
-    // online write lock, and bump the generation before touching the handles.
-    // On this path both read_epochs_ and online_store_ are false, which makes
-    // these guards no-ops today; keeping them identical matters if the flat
-    // path is ever widened to a mode that defers retirement.
+    // The four guards match ApplySgdUpdateFlat's publication order; with
+    // read_epochs_ and online_store_ false on this path they are no-ops today,
+    // so the lock below is what serializes writers.
     WaitForRetirementBudget();
     auto read_epoch  = LockReadEpoch();
     auto online_lock = LockOnlineWrite();
     BumpOnlineGeneration();
-    std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
+    // The handles fetched below are mutated in place, so no other writer may
+    // replace them until the writeback ends. Put, BatchPut, BulkLoad and the
+    // flat SGD updates take this lock shared; BatchDelete, LoadCheckpoint,
+    // SnapshotKeys, clear and sibling flat AdamW batches take it exclusive,
+    // and all of them hold it across their whole mutation. Exclusive here
+    // therefore closes the window in which a concurrent Put could retire a
+    // handle that the 1 ms delayed recycle then hands to another key.
+    // Readers (Get, BatchGet) never take it, and SaveCheckpoint holds it only
+    // for its handle snapshot before dumping through retention COW, so a dump
+    // keeps running and only its snapshot phase waits for this batch. The cost
+    // is that writers wait for the duration of one batch (2 ms on DRAM, 16 ms
+    // on SSD_SLAB at 4096x128).
+    std::unique_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     handles.assign(tagged_keys.size(), kValueHandleNone);
     index_->BatchGet(
         base::ConstArray<uint64_t>(tagged_keys), handles.data(), tid);
