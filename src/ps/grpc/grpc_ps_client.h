@@ -101,6 +101,10 @@ public:
   // the accepted slot and the chunker targets 1 MiB bodies by default.
   size_t SparseGradientCommitPayloadLimit() const override;
 
+  size_t SparseGradientCommitChunkBytes() const override {
+    return recstore::kSparseGradientCommitChunkBytes;
+  }
+
   int GetParameter(const base::ConstArray<uint64_t>& keys,
                    base::RecTensor& values) override;
 

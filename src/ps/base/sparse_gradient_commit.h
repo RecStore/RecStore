@@ -28,8 +28,10 @@ inline constexpr size_t kCanonicalSparseDim = 128;
 // that size, and it stays far below bRPC's default 64 MiB -max_body_size.
 inline constexpr size_t kSparseGradientCommitPayloadLimit = 16 * 1024 * 1024;
 
-// Default target for the automatic chunker. Bodies around 1 MiB still cut the
-// RPC count by 4x versus the old 256 KiB slot while staying in the range where
+// Chunk target for RPC clients. bRPC and gRPC cap commit chunks to 1 MiB while
+// local-SHM clients keep their full slot budget
+// (SparseGradientCommitPayloadLimit()). Bodies around 1 MiB still cut the RPC
+// count by 4x versus the old 256 KiB slot while staying in the range where
 // allocation buffers are reused; larger fresh allocations cost more in page
 // faults and copies than the saved round trips on a local network.
 inline constexpr size_t kSparseGradientCommitChunkBytes = 1024 * 1024;
@@ -151,6 +153,13 @@ public:
 
   virtual size_t SparseGradientCommitPayloadLimit() const { return 256 * 1024; }
 
+  // Chunker target. RPC clients cap chunks to kSparseGradientCommitChunkBytes
+  // (1 MiB) so no single body approaches the transport limit; local-SHM clients
+  // keep their full slot budget (SparseGradientCommitPayloadLimit()).
+  virtual size_t SparseGradientCommitChunkBytes() const {
+    return SparseGradientCommitPayloadLimit();
+  }
+
   virtual int64_t SparseGradientCommit(
       const std::string& table,
       SparseGradientCommitHeader h,
@@ -164,7 +173,7 @@ public:
       throw std::invalid_argument("Invalid sparse gradient shape");
     }
     const size_t limit = std::min(
-        SparseGradientCommitPayloadLimit(), kSparseGradientCommitChunkBytes);
+        SparseGradientCommitPayloadLimit(), SparseGradientCommitChunkBytes());
     const size_t row_bytes = 8 + size_t(h.dim) * 4;
     if (limit < sizeof(h) + row_bytes)
       throw std::runtime_error("Gradient row exceeds transport slot");

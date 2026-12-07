@@ -225,7 +225,7 @@ int shard_count();  // 返回 shard 数量
 
 广播命令（`ClearPS`、`LoadFakeData`、`DumpFakeData`、`LoadCkpt`、`InitEmbeddingTable`）会异步发送至所有 shard，全部成功才返回 `true`。
 
-> 注意：`PrefetchParameter` 在分布式客户端中**未实现**，调用会返回错误。
+> 注意：分布式客户端的 `PrefetchParameter` 不知道 embedding 维度，切块时按保守的 128 维估算单行字节数，默认 1 MiB 预算约合 1985 key/块，使单个响应远离 bRPC 64 MiB 默认上限；较小的 `max_keys_per_request` 或更大的 `max_payload_bytes_per_request` 仍然生效。
 
 ---
 
