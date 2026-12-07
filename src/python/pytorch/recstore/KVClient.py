@@ -576,6 +576,19 @@ class RecStoreClient:
             ids = self._encode_ids(name, ids)
         return ids
 
+    def _has_nonzero_table_tag(self) -> bool:
+        """Return True when any registered table owns a nonzero key tag.
+
+        A tag-0 table shares its key space with the raw 56-bit row field, so a
+        high-bit ID can only alias another table when some table actually
+        carries a nonzero tag. Single-table legacy deployments leave every
+        registered tag at 0 and keep their untagged 64-bit hashed keys.
+        """
+        return any(
+            int(meta.get("tag", 0) or 0) != 0
+            for meta in self._tensor_meta.values()
+        )
+
     def _encode_ids(self, name: str, ids: torch.Tensor) -> torch.Tensor:
         """OR the table's tag into the top byte of ``ids``.
 
@@ -585,8 +598,17 @@ class RecStoreClient:
         carry tag 0 or already carry this table's tag. ``ids.bitwise_or(tag_bits)``
         is idempotent for both and stays fully asynchronous, so it cannot detect
         foreign tags. Set ``RECSTORE_VALIDATE_KEY_TAGS=1`` when callers may pass
-        IDs tagged for a different table. CPU tensors always run the strict
-        check, including the 56-bit raw row bound, without touching a device.
+        IDs tagged for a different table.
+
+        Tag-0 tables are migration-sensitive. Historically a single-table
+        ``tag == 0`` deployment accepted arbitrary 64-bit ``int64`` keys
+        (including signed negative values and values ``>= 2**56``), so that
+        mode must keep returning ``ids`` untouched on CPU and CUDA. The 56-bit
+        raw row check only runs when ``RECSTORE_VALIDATE_KEY_TAGS`` is set, or
+        on CPU when some registered table carries a nonzero tag; in the latter
+        multi-table mode a high-bit ID could genuinely alias that table's tag
+        namespace. The check never runs on CUDA without the env flag, keeping
+        the hot path readback-free.
         """
         meta = self._tensor_meta.get(name)
         tag = int(meta.get("tag", 0) or 0) if meta else 0
@@ -594,11 +616,11 @@ class RecStoreClient:
             return ids
         if tag == 0:
             # Nothing to encode, but a raw row index wider than 56 bits would be
-            # truncated into another row's key. CPU check is free of device
-            # synchronization; CUDA only reads back when validation is requested.
-            if ids.device.type == "cpu" or _env_flag_enabled(
-                "RECSTORE_VALIDATE_KEY_TAGS"
-            ):
+            # truncated into another row's key once a nonzero-tag table exists.
+            validate = _env_flag_enabled("RECSTORE_VALIDATE_KEY_TAGS") or (
+                ids.device.type == "cpu" and self._has_nonzero_table_tag()
+            )
+            if validate:
                 self._reject_out_of_range_raw_ids(name, ids)
             return ids
         encode_start = time.perf_counter()
