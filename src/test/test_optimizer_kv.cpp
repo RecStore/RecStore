@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -341,7 +342,7 @@ void RunAdamWSequence(BaseKV* engine, int64_t dim) {
 
   run_step({1, 2, 3, 4});
   // A duplicate key accumulates both gradients and a missing key starts at
-  // zero, exactly like the row-wise path on DRAM.
+  // zero; the row-wise fallback would keep only the last duplicate instead.
   run_step({2, 2, 5, 9});
   run_step({0, 1, 2, 3, 4, 5, 9});
 }
@@ -417,6 +418,242 @@ TEST_F(OptimizerKvTest, AdamWFlatPublishesNewRowsDuringCheckpointDump) {
   auto restored = MakeEngine(DramConfig(16, kDim, "retention-restored"));
   ASSERT_TRUE(restored->LoadCheckpoint(checkpoint.string(), metadata));
   ExpectRowsMatch(initial, restored.get(), tags, kDim);
+}
+
+std::vector<float> ReadTensor(BaseKV* engine, uint64_t key) {
+  std::string value;
+  engine->Get(key, value, 0);
+  return FloatValues(value);
+}
+
+// Point writes and flat AdamW batches race on the same tagged keys. The
+// in-place path must not crash, must keep every moment row inside the range the
+// gradients can produce, and must never write into a slot another key owns:
+// canary rows carry an exact constant that no AdamW update can produce.
+void RunAdamWWriteStorm(
+    BaseKV* engine,
+    const AdamWKeys& tags,
+    AdamW* optimizer,
+    int64_t dim,
+    uint64_t rows,
+    int64_t batch_rows,
+    bool with_checkpoint,
+    const std::string& checkpoint_path) {
+  constexpr uint64_t kCanaryBase = 4096;
+  constexpr uint64_t kCanaryRows = 24;
+  constexpr uint64_t kFreshBase  = 8192;
+  constexpr int kFreshRows       = 8;
+  constexpr float kCanaryValue   = 42.0f;
+  constexpr float kPutParam      = 1000.0f;
+  constexpr float kMaxGrad       = 1.0f;
+  constexpr int kUpdaters        = 4;
+  constexpr int kPutters         = 2;
+  constexpr int kRounds          = 8;
+  const size_t row_dim           = static_cast<size_t>(dim);
+
+  const std::vector<float> canary(row_dim, kCanaryValue);
+  const std::string canary_value = FloatBytes(canary);
+  for (uint64_t row = 0; row < kCanaryRows; ++row) {
+    for (uint64_t tag : {tags.param, tags.first, tags.second})
+      engine->Put(TaggedKey(kCanaryBase + row, tag), canary_value, 0);
+  }
+
+  std::atomic<bool> start{false};
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> threads;
+  for (int id = 0; id < kUpdaters; ++id) {
+    threads.emplace_back([&, id] {
+      std::mt19937 rng(static_cast<uint32_t>(id) * 7919u + 11u);
+      std::vector<uint64_t> keys;
+      std::vector<float> grads;
+      while (!start.load(std::memory_order_acquire))
+        std::this_thread::yield();
+      for (int round = 0; round < kRounds; ++round) {
+        const uint64_t first = rng() % rows;
+        keys.clear();
+        for (int64_t row = 0; row < batch_rows; ++row) {
+          keys.push_back(TaggedKey(
+              (first + static_cast<uint64_t>(row)) % rows, tags.param));
+        }
+        if (round % 3 == 0)
+          keys.push_back(keys.front());
+        grads.resize(keys.size() * row_dim);
+        for (size_t row = 0; row < keys.size(); ++row) {
+          const float sign = (row % 2 == 0) ? 1.0f : -1.0f;
+          for (int64_t col = 0; col < dim; ++col) {
+            grads[row * row_dim + static_cast<size_t>(col)] =
+                sign * (0.25f + 0.005f * static_cast<float>(col));
+          }
+        }
+        optimizer->UpdateFlat(
+            "table",
+            keys,
+            grads.data(),
+            static_cast<int64_t>(keys.size()),
+            dim,
+            0);
+      }
+    });
+  }
+  for (int id = 0; id < kPutters; ++id) {
+    threads.emplace_back([&, id] {
+      std::mt19937 rng(static_cast<uint32_t>(id) * 104729u + 7u);
+      std::vector<float> overlap(row_dim, kPutParam);
+      const std::string overlap_value = FloatBytes(overlap);
+      std::vector<uint64_t> batch_keys;
+      std::vector<base::ConstArray<float>> batch_values;
+      while (!start.load(std::memory_order_acquire))
+        std::this_thread::yield();
+      while (!stop.load(std::memory_order_acquire)) {
+        const uint64_t canary_row = kCanaryBase + rng() % kCanaryRows;
+        engine->Put(TaggedKey(canary_row, tags.param), canary_value, 0);
+        engine->Put(TaggedKey(rng() % rows, tags.param), overlap_value, 0);
+        batch_keys.clear();
+        batch_values.clear();
+        for (uint64_t i = 0; i < 4; ++i) {
+          batch_keys.push_back(TaggedKey(
+              kCanaryBase + (canary_row + i) % kCanaryRows, tags.param));
+          batch_values.emplace_back(canary.data(), static_cast<int>(dim));
+        }
+        engine->BatchPut(
+            base::ConstArray<uint64_t>(batch_keys), &batch_values, 0);
+      }
+    });
+  }
+  std::atomic<bool> dump_ok{true};
+  std::thread dumper;
+  if (with_checkpoint) {
+    dumper = std::thread([&] {
+      while (!start.load(std::memory_order_acquire))
+        std::this_thread::yield();
+      for (int round = 0; round < 2 && !stop.load(std::memory_order_acquire);
+           ++round) {
+        if (!engine->SaveCheckpoint(
+                checkpoint_path, R"({"run_id":"adamw-write-storm"})")) {
+          dump_ok.store(false);
+        }
+      }
+    });
+  }
+
+  start.store(true, std::memory_order_release);
+  for (int id = 0; id < kUpdaters; ++id)
+    threads[static_cast<size_t>(id)].join();
+  stop.store(true, std::memory_order_release);
+  for (size_t id = static_cast<size_t>(kUpdaters); id < threads.size(); ++id)
+    threads[id].join();
+  if (dumper.joinable())
+    dumper.join();
+  ASSERT_TRUE(dump_ok.load());
+
+  for (uint64_t row = 0; row < kCanaryRows; ++row) {
+    for (uint64_t tag : {tags.param, tags.first, tags.second}) {
+      const auto values = ReadTensor(engine, TaggedKey(kCanaryBase + row, tag));
+      ASSERT_EQ(values.size(), row_dim) << "canary row " << row;
+      for (int64_t col = 0; col < dim; ++col) {
+        EXPECT_EQ(values[static_cast<size_t>(col)], kCanaryValue)
+            << "canary row " << row << " column " << col;
+      }
+    }
+  }
+  for (uint64_t row = 0; row < rows; ++row) {
+    const auto param  = ReadTensor(engine, TaggedKey(row, tags.param));
+    const auto first  = ReadTensor(engine, TaggedKey(row, tags.first));
+    const auto second = ReadTensor(engine, TaggedKey(row, tags.second));
+    ASSERT_EQ(param.size(), row_dim) << "row " << row;
+    ASSERT_EQ(first.size(), row_dim) << "row " << row;
+    ASSERT_EQ(second.size(), row_dim) << "row " << row;
+    for (int64_t col = 0; col < dim; ++col) {
+      const size_t c = static_cast<size_t>(col);
+      ASSERT_TRUE(std::isfinite(param[c])) << "row " << row;
+      ASSERT_TRUE(std::isfinite(first[c])) << "row " << row;
+      ASSERT_TRUE(std::isfinite(second[c])) << "row " << row;
+      EXPECT_LE(std::fabs(param[c]), 2.0f * kPutParam) << "row " << row;
+      EXPECT_LE(std::fabs(first[c]), kMaxGrad) << "row " << row;
+      EXPECT_GE(second[c], 0.0f) << "row " << row;
+      EXPECT_LE(second[c], kMaxGrad * kMaxGrad) << "row " << row;
+    }
+  }
+
+  // The engine still applies an exact reference step once the storm stops; the
+  // step tensor holds whatever the concurrent updates reached.
+  std::string step_value;
+  engine->Get(TaggedKey(AdamW::kStepKey, tags.step), step_value, 0);
+  ASSERT_EQ(step_value.size(), sizeof(float));
+  const float step = base::ConstArray<float>(step_value).Data()[0] + 1.0f;
+  std::unordered_map<uint64_t, RowState> expected;
+  for (int64_t i = 0; i < kFreshRows; ++i) {
+    RowState state;
+    state.param.assign(row_dim, 0.5f + static_cast<float>(i));
+    state.first_moment.assign(row_dim, 0.0f);
+    state.second_moment.assign(row_dim, 0.0f);
+    expected.emplace(kFreshBase + static_cast<uint64_t>(i), std::move(state));
+  }
+  SeedRows(engine, tags, expected);
+  std::vector<uint64_t> fresh_keys;
+  std::vector<float> fresh_grads(static_cast<size_t>(kFreshRows) * row_dim);
+  for (int64_t i = 0; i < kFreshRows; ++i) {
+    fresh_keys.push_back(
+        TaggedKey(kFreshBase + static_cast<uint64_t>(i), tags.param));
+    for (int64_t col = 0; col < dim; ++col) {
+      fresh_grads[static_cast<size_t>(i) * row_dim + static_cast<size_t>(col)] =
+          0.1f * static_cast<float>(i + 1) - 0.01f * static_cast<float>(col);
+    }
+  }
+  optimizer->UpdateFlat(
+      "table", fresh_keys, fresh_grads.data(), kFreshRows, dim, 0);
+  for (int64_t i = 0; i < kFreshRows; ++i) {
+    ApplyReferenceAdamW(
+        &expected,
+        kFreshBase + static_cast<uint64_t>(i),
+        fresh_grads.data() + static_cast<size_t>(i) * row_dim,
+        dim,
+        step);
+  }
+  ExpectRowsMatch(expected, engine, tags, dim);
+}
+
+TEST_F(OptimizerKvTest, AdamWFlatStaysConsistentUnderConcurrentWrites) {
+  constexpr int64_t kDim      = 128;
+  constexpr uint64_t kRows    = 512;
+  constexpr int64_t kBatch    = 4096;
+  constexpr uint64_t kTableId = 7;
+  auto engine = MakeEngine(DramConfig(1024, kDim, "adamw-write-storm"));
+  AdamW optimizer(kLearningRate, kBeta1, kBeta2, kEpsilon, kWeightDecay);
+  EmbeddingTableConfig table_config{kRows, static_cast<uint64_t>(kDim)};
+  table_config.table_id = kTableId;
+  optimizer.Init({"table"}, table_config, engine.get());
+  RunAdamWWriteStorm(
+      engine.get(),
+      MakeAdamWKeys(kTableId),
+      &optimizer,
+      kDim,
+      kRows,
+      kBatch,
+      /*with_checkpoint=*/false,
+      {});
+}
+
+TEST_F(OptimizerKvTest,
+       AdamWFlatStaysConsistentUnderConcurrentWritesDuringCheckpoint) {
+  constexpr int64_t kDim      = 128;
+  constexpr uint64_t kRows    = 512;
+  constexpr int64_t kBatch    = 4096;
+  constexpr uint64_t kTableId = 7;
+  auto engine = MakeEngine(DramConfig(1024, kDim, "adamw-storm-checkpoint"));
+  AdamW optimizer(kLearningRate, kBeta1, kBeta2, kEpsilon, kWeightDecay);
+  EmbeddingTableConfig table_config{kRows, static_cast<uint64_t>(kDim)};
+  table_config.table_id = kTableId;
+  optimizer.Init({"table"}, table_config, engine.get());
+  RunAdamWWriteStorm(
+      engine.get(),
+      MakeAdamWKeys(kTableId),
+      &optimizer,
+      kDim,
+      kRows,
+      kBatch,
+      /*with_checkpoint=*/true,
+      (root_ / "adamw-write-storm.ckpt").string());
 }
 
 } // namespace
