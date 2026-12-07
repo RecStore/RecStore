@@ -1,6 +1,7 @@
 #pragma once
 
 #include <c10/cuda/CUDAGuard.h>
+#include <cstdio>
 #include <mutex>
 
 #include "storage/gpu_cache/nv_gpu_cache.hpp"
@@ -133,10 +134,15 @@ public:
     const bool switched =
         got_device && device_ >= 0 && prev_device != device_ &&
         cudaSetDevice(device_) == cudaSuccess;
-    if (device_ < 0 || (got_device && prev_device == device_) || switched) {
-      (void)cudaEventSynchronize(last_event_);
-      (void)cudaEventDestroy(last_event_);
+    // Tear the event down even when the device switch failed; skipping it
+    // would leak the handle and leave a pending Replace undrained.
+    (void)cudaEventSynchronize(last_event_);
+    if (cudaError_t sync_error = cudaGetLastError()) {
+      std::fprintf(stderr,
+                   "GpuCache teardown lost a pending operation: %s\n",
+                   cudaGetErrorString(sync_error));
     }
+    (void)cudaEventDestroy(last_event_);
     last_event_ = nullptr;
     if (switched) {
       (void)cudaSetDevice(prev_device);
