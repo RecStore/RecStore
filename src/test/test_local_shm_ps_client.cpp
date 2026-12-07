@@ -325,6 +325,41 @@ TEST_F(LocalShmPSClientTest, PrefetchOwnsKeysAndChunksLargerThanSlots) {
   server_thread.join();
 }
 
+TEST_F(LocalShmPSClientTest, DestructorDrainsInFlightPrefetches) {
+  auto config =
+      MakeLocalShmConfig(MakeUniqueRegionName("recstore_prefetch_destructor"));
+  // Small slots force each prefetch GET into many round trips, and a short free
+  // queue keeps the prefetch workers contending while the client is destroyed.
+  config["local_shm"]["slot_buffer_bytes"] = 256;
+  config["local_shm"]["slot_count"]        = 4;
+  LocalShmParameterServer server;
+  server.Init(config);
+  std::thread server_thread([&]() { server.Run(); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  try {
+    LocalShmPSClient client(config["local_shm"]);
+    EXPECT_EQ(client.InitEmbeddingTable("prefetch_teardown", {128, 4}), 0);
+    std::vector<uint64_t> keys(128);
+    std::iota(keys.begin(), keys.end(), 0);
+    base::RecTensor values({128, 4}, base::DataType::FLOAT32);
+    for (int i = 0; i < 128 * 4; ++i)
+      values.data_as<float>()[i] = static_cast<float>(i);
+    EXPECT_EQ(client.PutParameter(base::ConstArray<uint64_t>(keys), values), 0);
+    for (int i = 0; i < 8; ++i)
+      client.PrefetchParameter(base::ConstArray<uint64_t>(keys));
+    EXPECT_EQ(client.prefetch_map_.size(), 8u);
+    // The client is destroyed with all eight futures still unobserved. Its
+    // destructor must wait for every async GET before destroying the
+    // quarantine state those workers may still touch.
+  } catch (...) {
+    server.Stop();
+    server_thread.join();
+    throw;
+  }
+  server.Stop();
+  server_thread.join();
+}
+
 TEST_F(LocalShmPSClientTest, LastRequestProfileCapturesOpcodePerRequestType) {
   const auto config = MakeLocalShmConfig(
       MakeUniqueRegionName("recstore_local_shm_ps_client_profile_opcode"));

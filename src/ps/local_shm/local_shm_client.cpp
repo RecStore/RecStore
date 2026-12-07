@@ -137,6 +137,25 @@ LocalShmPSClient::LocalShmPSClient(json config) : BasePSClient(config) {
             << " thread_ready_queue_sharding=" << thread_ready_queue_sharding_;
 }
 
+LocalShmPSClient::~LocalShmPSClient() {
+  // Async prefetch lambdas call GetParameter(), which can touch quarantine_mu_
+  // and quarantined_list_. Those members are declared after prefetch_map_, so
+  // the implicit destructor would destroy them before the futures are
+  // destroyed and waited on. Drain every future here, while all members are
+  // still alive, so no worker can run into a destroyed member.
+  std::unordered_map<uint64_t, std::future<base::RecTensor>> pending;
+  {
+    std::lock_guard<std::mutex> lock(prefetch_mu_);
+    pending.swap(prefetch_map_);
+  }
+  // wait() only blocks; unlike get() it does not rethrow the task's exception.
+  for (auto& entry : pending) {
+    if (entry.second.valid()) {
+      entry.second.wait();
+    }
+  }
+}
+
 int LocalShmPSClient::GetParameter(const base::ConstArray<uint64_t>& keys,
                                    base::RecTensor& values) {
   if (!IsFloatEmbeddingValues(values, static_cast<int64_t>(keys.Size()))) {
