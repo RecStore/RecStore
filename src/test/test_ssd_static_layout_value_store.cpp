@@ -4935,6 +4935,26 @@ public:
   std::atomic<uint64_t> writes{0}, batch_writes{0};
 };
 
+// Blocks one SSD allocation so a test can retire a key while the CLOCK batch
+// holds its shard lock, then makes the next allocation throw.
+class BlockingAllocValueStore : public SsdValueStore {
+public:
+  using SsdValueStore::SsdValueStore;
+  uint64_t Alloc(size_t size) override {
+    if (block_next_.exchange(false)) {
+      entered_.store(true, std::memory_order_release);
+      while (!release_.load(std::memory_order_acquire))
+        std::this_thread::yield();
+      throw_next_.store(true, std::memory_order_relaxed);
+    } else if (throw_next_.exchange(false, std::memory_order_relaxed)) {
+      throw std::runtime_error("injected CLOCK allocation failure");
+    }
+    return SsdValueStore::Alloc(size);
+  }
+  std::atomic<bool> block_next_{false}, entered_{false}, release_{false};
+  std::atomic<bool> throw_next_{false};
+};
+
 } // namespace
 
 TEST_F(StaticLayoutValueTest, BatchReadMatchesGreedyPageSelection) {
@@ -4972,6 +4992,36 @@ TEST_F(StaticLayoutValueTest, BatchReadMatchesGreedyPageSelection) {
     EXPECT_EQ(stats.payload_read_bytes, 40U);
     EXPECT_EQ(stats.bytes_read, stats.page_reads * PAGE_SIZE);
   }
+}
+
+TEST_F(StaticLayoutValueTest, MaxEmbedSamePageReplicasDoNotDoubleCountCover) {
+  // Row 0 has two replicas on page 0 and one on page 1; row 1 has replicas on
+  // pages 1 and 2. Counting row 0 twice for page 0 would tie page 0 with the
+  // genuinely better page 1 (which also covers row 1) and force a second read.
+  ssd_layout::Artifact artifact;
+  artifact.strategy  = ssd_layout::Strategy::kMaxEmbed;
+  artifact.page_size = PAGE_SIZE;
+  artifact.row_size  = 4;
+  artifact.keys      = {0, 1};
+  artifact.copies    = {{{0, 0}, {0, 4}, {1, 0}}, {{1, 4}, {2, 0}}};
+  auto store         = std::make_unique<SsdStaticLayoutValueStore>(
+      Config(Save(artifact), "maxembed"));
+  const std::string first = "aaaa", second = "bbbb";
+  store->BatchWrite(
+      {1, 2}, {{first.data(), first.size()}, {second.data(), second.size()}});
+  store->ResetStats();
+  std::vector<ValueStore::ReadResult> results;
+  store->BatchRead({1, 2}, results);
+  ASSERT_EQ(results.size(), 2U);
+  EXPECT_EQ(std::string(results[0].data.begin(), results[0].data.end()), first);
+  EXPECT_EQ(std::string(results[1].data.begin(), results[1].data.end()),
+            second);
+  const auto stats = store->stats();
+  EXPECT_EQ(stats.requested_rows, 2U);
+  EXPECT_EQ(stats.effective_rows, 2U);
+  EXPECT_EQ(stats.page_reads, 1U);
+  EXPECT_EQ(stats.bytes_read, PAGE_SIZE);
+  EXPECT_EQ(stats.payload_read_bytes, 8U);
 }
 
 TEST_F(StaticLayoutValueTest, BatchReadAndWriteCrossIoWindows) {
@@ -5161,6 +5211,87 @@ TEST_F(StaticLayoutValueTest, TieredClockBatchWriteMixedTiersAndGrowth) {
   EXPECT_EQ(actual, grown);
   EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_live_allocs"), 6);
   EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_clock_failures"), 0);
+}
+
+TEST_F(StaticLayoutValueTest, TieredClockBatchWriteCountsStaleHandles) {
+  auto config = ClockConfig(root_, "clock-stale-handles", 1);
+  DramValueStore dram(config);
+  SsdValueStore ssd(config);
+  TieredClockValueStore store(&dram, &ssd, 0, 1, 2);
+  const std::string seed(kCachedValueSize, 'a');
+  const uint64_t retired = store.AllocAndWrite(0, seed.data(), seed.size());
+  const uint64_t live    = store.AllocAndWrite(1, seed.data(), seed.size());
+  ASSERT_NE(retired, kValueHandleNone);
+  ASSERT_NE(live, kValueHandleNone);
+  EXPECT_EQ(store.batch_write_stale_skips(), 0U);
+  store.Free(retired);
+  // A slot in a chunk that was never allocated also resolves to no entry, the
+  // same way a handle from a previous process lifetime would.
+  const uint64_t unallocated = (uint64_t{1} << 32) | ((uint64_t{3} << 16) + 7);
+  const std::string updated(kCachedValueSize, 'b');
+  store.BatchWrite({retired, live, unallocated},
+                   {{updated.data(), updated.size()},
+                    {updated.data(), updated.size()},
+                    {updated.data(), updated.size()}});
+  EXPECT_EQ(store.batch_write_stale_skips(), 2U);
+  std::string actual;
+  store.ReadValue(live, actual);
+  EXPECT_EQ(actual, updated);
+  EXPECT_NE(
+      store.ExtraResultFields().find("tiered_clock_batch_write_stale_skips=2"),
+      std::string::npos);
+}
+
+TEST_F(StaticLayoutValueTest, TieredClockBatchAllocRollsBackCrossPassCreate) {
+  auto config = ClockConfig(root_, "clock-cross-pass-rollback", 1);
+  DramValueStore dram(config);
+  BlockingAllocValueStore ssd(config);
+  TieredClockValueStore store(&dram, &ssd, 0, 1, 2);
+  const std::string seed(kCachedValueSize, 's');
+  const uint64_t existing = store.AllocAndWrite(0, seed.data(), seed.size());
+  ASSERT_NE(existing, kValueHandleNone);
+
+  ssd.block_next_.store(true);
+  const std::vector<uint64_t> keys{0, 1};
+  const std::string payload(kCachedValueSize, 'n');
+  const std::vector<ValueStore::WriteSpec> specs(
+      keys.size(), ValueStore::WriteSpec{payload.data(), payload.size()});
+  std::atomic<bool> threw{false}, free_started{false};
+  std::thread batch([&] {
+    try {
+      store.BatchAllocAndWrite(keys, specs);
+    } catch (const std::runtime_error&) {
+      threw.store(true);
+    }
+  });
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (!ssd.entered_.load() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  ASSERT_TRUE(ssd.entered_.load());
+  // Retire the pre-existing key while the batch holds the shard lock. Free
+  // takes the entry lock first and then waits for the shard lock, so once the
+  // batch resumes it must observe a stale handle and start a second pass.
+  std::thread freer([&] {
+    free_started.store(true);
+    store.Free(existing);
+  });
+  while (!free_started.load())
+    std::this_thread::yield();
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  ssd.release_.store(true);
+  batch.join();
+  freer.join();
+  ASSERT_TRUE(threw.load()) << "injected allocation failure did not propagate";
+  // The entry created for key 1 in the first pass is only reachable through
+  // created_handle, so the retry pass must retire it as well.
+  EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_live_allocs"), 0);
+  const uint64_t recovered = store.AllocAndWrite(1, seed.data(), seed.size());
+  ASSERT_NE(recovered, kValueHandleNone);
+  std::string actual;
+  store.ReadValue(recovered, actual);
+  EXPECT_EQ(actual, seed);
+  EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_live_allocs"), 1);
 }
 
 TEST_F(StaticLayoutValueTest, TieredClockBatchAllocUsesOneSsdBatchWrite) {

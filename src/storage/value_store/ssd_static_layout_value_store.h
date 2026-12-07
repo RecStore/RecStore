@@ -251,7 +251,11 @@ public:
         }
         const auto& row = *copies[i];
         for (size_t copy_index = 0; copy_index < row.size(); ++copy_index) {
-          const auto& copy   = row[copy_index];
+          const auto& copy = row[copy_index];
+          // Deliberate improvement over the baseline: several replicas of one
+          // row can share a page, and cover counts distinct rows a page can
+          // serve. Double-counting them could prefer a page that covers fewer
+          // real rows and read a later, worse page as well.
           bool repeated_page = false;
           for (size_t prior = 0; prior < copy_index; ++prior) {
             if (row[prior].page_id == copy.page_id) {
@@ -310,6 +314,7 @@ public:
               continue;
             }
             bool repeated_page = false;
+            // Same same-row/same-page dedupe as the inverted-index build above.
             for (size_t prior = 0; prior < copy_index; ++prior) {
               if (row[prior].page_id == copy.page_id) {
                 repeated_page = true;
