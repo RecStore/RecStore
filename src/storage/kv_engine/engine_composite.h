@@ -1013,8 +1013,9 @@ public:
       int64_t embedding_dim,
       const BaseKV::AdamWUpdateParams& params,
       unsigned tid) override {
-    // Online admission and read epochs return copies from BatchGet, so their
-    // writeback and retirement rules differ from this path.
+    // This in-place path needs the plain layout of DRAM and SSD_SLAB. Tiered
+    // stores and read epochs hand out value copies, so they keep the row-wise
+    // BatchGet/Put path in AdamW::UpdateRows.
     if (read_epochs_ || online_store_ != nullptr)
       return false;
     if (grads == nullptr || keys.Size() != static_cast<size_t>(num_rows) ||
@@ -1024,13 +1025,15 @@ public:
     if (num_rows == 0)
       return true;
     const size_t row_bytes = static_cast<size_t>(embedding_dim) * sizeof(float);
-    const int tag_bits     = static_cast<int>(sizeof(uint8_t) * 8);
+    const int tag_bits     = static_cast<int>(sizeof(params.parameter_tag) * 8);
     const int shift        = static_cast<int>(sizeof(uint64_t) * 8) - tag_bits;
     const uint64_t key_mask = ~0ULL >> tag_bits;
 
     // One state entry per distinct row id for each of the three tensors.
-    // Repeated input rows accumulate into that entry in input order, matching
-    // the row-wise path on DRAM, and publish once.
+    // Repeated input rows accumulate into that entry sequentially in input
+    // order and publish once. The row-wise fallback instead re-reads the same
+    // pre-update snapshot for every occurrence and publishes per row, so its
+    // duplicates are last-wins, not additive.
     thread_local std::vector<uint64_t> unique_keys;
     thread_local std::vector<size_t> row_group;
     thread_local std::unordered_map<uint64_t, size_t> group_index;
@@ -1064,6 +1067,16 @@ public:
         tagged_keys[tensor * groups + group] = tag | unique_keys[group];
     }
 
+    // Published slots are mutated in place below, so the guards match
+    // ApplySgdUpdateFlat: wait for the reclaimer, join the read epoch, hold the
+    // online write lock, and bump the generation before touching the handles.
+    // On this path both read_epochs_ and online_store_ are false, which makes
+    // these guards no-ops today; keeping them identical matters if the flat
+    // path is ever widened to a mode that defers retirement.
+    WaitForRetirementBudget();
+    auto read_epoch  = LockReadEpoch();
+    auto online_lock = LockOnlineWrite();
+    BumpOnlineGeneration();
     std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     handles.assign(tagged_keys.size(), kValueHandleNone);
     index_->BatchGet(

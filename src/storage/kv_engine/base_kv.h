@@ -293,8 +293,8 @@ public:
   };
 
   // Updates the parameter, first and second moment rows of one table. Missing
-  // rows start at zero. Repeated keys apply their gradients in input order,
-  // matching the row-wise path on DRAM.
+  // rows start at zero. Repeated keys accumulate every gradient into one state
+  // entry in input order; the row-wise fallback is last-wins per key.
   virtual bool ApplyAdamWUpdateFlat(
       base::ConstArray<uint64_t> keys,
       const float* grads,
