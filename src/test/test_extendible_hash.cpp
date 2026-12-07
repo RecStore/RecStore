@@ -358,6 +358,91 @@ TEST(ExtendibleHashLeakTest, DestructionReleasesEveryBlock) {
   EXPECT_EQ(Block::LiveBlockCount().load(), live_before);
 }
 
+// BatchGet holds one thread-local shard shared for a whole batch while
+// BatchPutWithOld may need a split and therefore takes all 64 shards
+// exclusively. Drive both at once against a directory that keeps doubling: if a
+// structural writer missed a shard, or a reader kept reading a freed directory
+// array / Block, this shows up as a wrong or missing value (or a crash).
+TEST_F(ExtendibleHashTest, BatchReadersExcludeStructuralWriters) {
+  BaseKVConfig tight{0, {{"initial_capacity", 1}}};
+  ExtendibleHash hash(tight);
+  constexpr int kStableKeys       = 4096;
+  constexpr int kWriterCount      = 4;
+  constexpr int kBatchSize        = 256;
+  constexpr int kBatchesPerWriter = 48;
+
+  // Immutable keys that readers hammer for the whole test. Their values never
+  // change, so any mismatch is a torn read or a use-after-free of a block.
+  for (int i = 0; i < kStableKeys; ++i) {
+    Key_t key = static_cast<Key_t>(i);
+    hash.Put(key, static_cast<Value_t>(key * 3 + 1), 0);
+  }
+  const size_t capacity_before = hash.Capacity();
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> reader_mismatches{0};
+  std::vector<std::thread> readers;
+  for (int r = 0; r < 3; ++r) {
+    readers.emplace_back([&] {
+      std::vector<Key_t> keys(kStableKeys);
+      for (int i = 0; i < kStableKeys; ++i)
+        keys[i] = static_cast<Key_t>(i);
+      std::vector<Value_t> values(kStableKeys);
+      while (!stop.load(std::memory_order_relaxed)) {
+        hash.BatchGet(base::ConstArray<Key_t>(keys), values.data(), 0);
+        for (int i = 0; i < kStableKeys; ++i) {
+          if (values[i] != static_cast<Value_t>(static_cast<Key_t>(i) * 3 + 1))
+            reader_mismatches.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+
+  // Writers only insert fresh keys, which forces bucket splits and directory
+  // doubling while the readers keep their batch lock held.
+  std::vector<std::thread> writers;
+  for (int w = 0; w < kWriterCount; ++w) {
+    writers.emplace_back([&, w] {
+      std::vector<Key_t> keys(kBatchSize);
+      std::vector<Value_t> values(kBatchSize);
+      std::vector<Value_t> old_values(kBatchSize, kValueHandleNone);
+      for (int b = 0; b < kBatchesPerWriter; ++b) {
+        for (int i = 0; i < kBatchSize; ++i) {
+          Key_t key = static_cast<Key_t>(
+              kStableKeys + (w * kBatchesPerWriter + b) * kBatchSize + i);
+          keys[i]   = key;
+          values[i] = static_cast<Value_t>(key * 5 + 2);
+        }
+        hash.BatchPutWithOld(
+            base::ConstArray<Key_t>(keys), values.data(), old_values.data(), 0);
+        for (int i = 0; i < kBatchSize; ++i)
+          ASSERT_EQ(old_values[i], kValueHandleNone) << "key=" << keys[i];
+      }
+    });
+  }
+  for (auto& writer : writers)
+    writer.join();
+  stop.store(true, std::memory_order_relaxed);
+  for (auto& reader : readers)
+    reader.join();
+
+  EXPECT_EQ(reader_mismatches.load(), 0);
+  // Directory growth actually happened, so the writers did take the structural
+  // path that the readers must be excluded from.
+  EXPECT_GT(hash.Capacity(), capacity_before);
+  for (int w = 0; w < kWriterCount; ++w) {
+    for (int b = 0; b < kBatchesPerWriter; ++b) {
+      for (int i = 0; i < kBatchSize; ++i) {
+        Key_t key = static_cast<Key_t>(
+            kStableKeys + (w * kBatchesPerWriter + b) * kBatchSize + i);
+        Value_t value = 0;
+        hash.Get(key, value, 0);
+        ASSERT_EQ(value, static_cast<Value_t>(key * 5 + 2)) << "key=" << key;
+      }
+    }
+  }
+}
+
 TEST_F(ExtendibleHashTest, ReadersStayValidWhileWritersSplit) {
   BaseKVConfig tight{0, {{"initial_capacity", 1}}};
   ExtendibleHash hash(tight);
