@@ -118,19 +118,24 @@ public:
   }
 
   int GetMallocSize(int64 offset) const {
-    if (offset < kSizeHeaderBytes) {
+    if (offset < kSizeHeaderBytes || offset > memory_size_ ||
+        (offset & 7) != 0) {
       return -1;
     }
     char* data = GetMallocData(offset);
     if (data == NULL)
       return -1;
-    else
-      return GetMallocSize(data);
+    return static_cast<int>(
+        *reinterpret_cast<const int64*>(data - kSizeHeaderBytes));
   }
 
   int64 GetMallocOffset(const char* data) const {
+    if (data == nullptr) {
+      return -1;
+    }
     int64 offset = data - data_;
-    if (offset < 0 || offset > memory_size_ || (offset & 7) != 0) {
+    if (offset < kSizeHeaderBytes || offset > memory_size_ ||
+        (offset & 7) != 0) {
       LOG(INFO) << "GetMallocOffset offset invalid:" << offset;
       return -1;
     }
@@ -141,8 +146,11 @@ public:
   // to the next size class, so the requested size is kept in an 8-byte header.
   // Value lengths must be exact: KVEngine reads use SlotCapacity as the number
   // of bytes to copy, and the optimizer paths compare it against the row size.
+  // Note: for power-of-two row sizes, prepending 8 bytes moves jemalloc to the
+  // next size class (~25% DRAM overhead); prefer CONCURRENT_SLAB_MEMORY_POOL
+  // when tight power-of-two DRAM footprint matters.
   int GetMallocSize(const char* data) const {
-    if (data == nullptr) {
+    if (GetMallocOffset(data) < 0) {
       return -1;
     }
     return static_cast<int>(

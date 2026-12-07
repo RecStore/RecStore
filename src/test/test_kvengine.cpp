@@ -2971,5 +2971,27 @@ TEST(DramValueStoreSlotCapacityTest, R2AllocatorReportsRequestedLength) {
   EXPECT_FLOAT_EQ(read_back, acc);
 
   store.Free(handle);
+
+  // Verify R2alloc rejects invalid pointers/offsets before touching the 8-byte
+  // length header.
+  base::R2alloc alloc((dir / "direct_bounds").string(), 64ULL << 20, "DRAM");
+  char* valid = alloc.New(sizeof(acc));
+  ASSERT_NE(valid, nullptr);
+  const int64 valid_offset = alloc.GetMallocOffset(valid);
+  EXPECT_GE(valid_offset, base::R2alloc::kSizeHeaderBytes);
+  EXPECT_EQ(alloc.GetMallocSize(valid), static_cast<int>(sizeof(acc)));
+  EXPECT_EQ(alloc.GetMallocSize(valid_offset), static_cast<int>(sizeof(acc)));
+  EXPECT_EQ(alloc.GetMallocOffset(nullptr), -1);
+  EXPECT_EQ(alloc.GetMallocOffset(alloc.BackingData()), -1);
+  EXPECT_EQ(alloc.GetMallocSize(static_cast<const char*>(nullptr)), -1);
+  EXPECT_EQ(alloc.GetMallocSize(alloc.BackingData()), -1);
+  EXPECT_EQ(alloc.GetMallocSize(valid + 1), -1);
+  EXPECT_EQ(alloc.GetMallocSize(static_cast<int64>(0)), -1);
+  EXPECT_EQ(alloc.GetMallocSize(
+                static_cast<int64>(base::R2alloc::kSizeHeaderBytes + 1)),
+            -1);
+  EXPECT_EQ(alloc.GetMallocSize(alloc.BackingSize() + 8), -1);
+  EXPECT_TRUE(alloc.Free(valid));
+
   std::filesystem::remove_all(dir);
 }
