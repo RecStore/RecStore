@@ -153,6 +153,10 @@ private:
                        int64_t embedding_dim,
                        uint8_t* found);
 
+  // One client instance may be shared by concurrent callers (the distributed
+  // client fans out with one thread per shard), so every access to the
+  // prefetch registry must be serialized.
+  mutable std::mutex prefetch_mu_;
   std::unordered_map<uint64_t, struct BrpcPrefetchBatch> prefetch_batches_;
   uint64_t next_prefetch_id_ = 1;
 };
