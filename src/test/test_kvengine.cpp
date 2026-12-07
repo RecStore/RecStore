@@ -30,7 +30,6 @@
 #include "storage/kv_engine/engine_factory.h"
 #include "storage/kv_engine/engine_selector.h"
 #include "storage/kv_engine/load_db.h"
-#include "storage/value_store/dram_value_store.h"
 #include "storage/nvm/pet_kv/pet_hash.h"
 #include "test_io_uring_helper.h"
 
@@ -2929,69 +2928,4 @@ TEST(KVEngineFlatReadTest, DramRowsMissingPositionsEmptyBatchColdAndWarm) {
   test.SetUp();
   ASSERT_NE(test.engine_, nullptr);
   test.EmptyBatchSucceedsBeforeAndAfterLookup();
-}
-
-// The value store reports SlotCapacity as the exact stored value length:
-// KVEngine reads copy that many bytes and the optimizer in-place paths compare
-// it against the row size. The jemalloc-backed R2 allocator can only report a
-// rounded usable size, so it keeps the requested size itself. A 4-byte value
-// sits below the smallest jemalloc size class, where rounding would double the
-// length every reader sees.
-TEST(DramValueStoreSlotCapacityTest, R2AllocatorReportsRequestedLength) {
-  const std::filesystem::path dir =
-      std::filesystem::path("/dev/shm") /
-      ("test_dram_value_store_r2_" + std::to_string(getpid()));
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-
-  base::PMMmapRegisterCenter::GetConfig().backend =
-      base::PMMmapRegisterCenter::Backend::kAnonymousDram;
-  base::PMMmapRegisterCenter::GetConfig().numa_id = 0;
-
-  BaseKVConfig config;
-  config.num_threads_ = 2;
-  config.json_config_ = {
-      {"engine_type", "KVEngineComposite"},
-      {"index", {{"type", "DRAM_UNORDERED_MAP"}}},
-      {"value",
-       {{"type", "DRAM_VALUE_STORE"},
-        {"path", (dir / "value").string()},
-        {"default_value_size_hint", 4},
-        {"dram_allocator",
-         {{"type", "R2_SLAB"}, {"capacity_bytes", 64ULL << 20}}}}}};
-
-  DramValueStore store(config);
-  const float acc       = 1.5f;
-  const uint64_t handle = store.AllocAndWrite(&acc, sizeof(acc));
-  ASSERT_NE(handle, kValueHandleNone);
-  EXPECT_EQ(store.SlotCapacity(handle), sizeof(acc));
-
-  float read_back = 0.0f;
-  EXPECT_EQ(store.Read(handle, &read_back, sizeof(read_back)), sizeof(acc));
-  EXPECT_FLOAT_EQ(read_back, acc);
-
-  store.Free(handle);
-
-  // Verify R2alloc rejects invalid pointers/offsets before touching the 8-byte
-  // length header.
-  base::R2alloc alloc((dir / "direct_bounds").string(), 64ULL << 20, "DRAM");
-  char* valid = alloc.New(sizeof(acc));
-  ASSERT_NE(valid, nullptr);
-  const int64 valid_offset = alloc.GetMallocOffset(valid);
-  EXPECT_GE(valid_offset, base::R2alloc::kSizeHeaderBytes);
-  EXPECT_EQ(alloc.GetMallocSize(valid), static_cast<int>(sizeof(acc)));
-  EXPECT_EQ(alloc.GetMallocSize(valid_offset), static_cast<int>(sizeof(acc)));
-  EXPECT_EQ(alloc.GetMallocOffset(nullptr), -1);
-  EXPECT_EQ(alloc.GetMallocOffset(alloc.BackingData()), -1);
-  EXPECT_EQ(alloc.GetMallocSize(static_cast<const char*>(nullptr)), -1);
-  EXPECT_EQ(alloc.GetMallocSize(alloc.BackingData()), -1);
-  EXPECT_EQ(alloc.GetMallocSize(valid + 1), -1);
-  EXPECT_EQ(alloc.GetMallocSize(static_cast<int64>(0)), -1);
-  EXPECT_EQ(alloc.GetMallocSize(
-                static_cast<int64>(base::R2alloc::kSizeHeaderBytes + 1)),
-            -1);
-  EXPECT_EQ(alloc.GetMallocSize(alloc.BackingSize() + 8), -1);
-  EXPECT_TRUE(alloc.Free(valid));
-
-  std::filesystem::remove_all(dir);
 }

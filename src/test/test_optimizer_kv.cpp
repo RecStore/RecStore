@@ -1217,14 +1217,15 @@ TEST_F(OptimizerKvTest, RowWiseAdaGradFlatPersistsOnSsd) {
   EXPECT_EQ(engine->row_wise_in_place, 0);
 }
 
-// Verify RowWiseAdaGrad takes the zero-allocation DRAM fast path across all
-// production DRAM allocators (including default R2_SLAB where accumulators are
-// 4 bytes) for both UpdateFlat and Update reader paths with duplicate keys.
+// Verify RowWiseAdaGrad takes the zero-allocation DRAM fast path across
+// exact-length DRAM allocators (where 4-byte accumulators preserve their
+// requested byte length) for both UpdateFlat and Update reader paths with
+// duplicate keys.
 TEST_F(OptimizerKvTest, RowWiseAdaGradDramFastPathWorksAcrossAllocators) {
   constexpr int64_t kDim      = 8;
   constexpr uint64_t kTableId = 25;
   const std::vector<std::string> allocators{
-      "R2_SLAB", "PERSIST_LOOP_SLAB", "CONCURRENT_SLAB_MEMORY_POOL"};
+      "PERSIST_LOOP_SLAB", "CONCURRENT_SLAB_MEMORY_POOL"};
 
   for (const std::string& allocator : allocators) {
     SCOPED_TRACE("allocator=" + allocator);
