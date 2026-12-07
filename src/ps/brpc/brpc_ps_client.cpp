@@ -425,13 +425,18 @@ static void OnPrefetchDone(BrpcPrefetchBatch* batch) {
 
 uint64_t
 BRPCParameterClient::PrefetchParameter(const base::ConstArray<uint64_t>& keys) {
-  uint64_t prefetch_id = next_prefetch_id_++;
   int request_num =
       (keys.Size() + MAX_PARAMETER_BATCH_BRPC - 1) / MAX_PARAMETER_BATCH_BRPC;
 
-  // Construct in map so batch pointers stay valid
-  auto it = prefetch_batches_.emplace(prefetch_id, request_num).first;
-  struct BrpcPrefetchBatch* pb = &it->second;
+  uint64_t prefetch_id         = 0;
+  struct BrpcPrefetchBatch* pb = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(prefetch_mu_);
+    prefetch_id = next_prefetch_id_++;
+    // Construct in map so batch pointers stay valid; unordered_map keeps
+    // element addresses stable across rehash.
+    pb = &prefetch_batches_.emplace(prefetch_id, request_num).first->second;
+  }
 
   recstoreps_brpc::ParameterService_Stub stub(channel_.get());
 
@@ -457,6 +462,7 @@ BRPCParameterClient::PrefetchParameter(const base::ConstArray<uint64_t>& keys) {
 }
 
 bool BRPCParameterClient::IsPrefetchDone(uint64_t prefetch_id) {
+  std::lock_guard<std::mutex> lock(prefetch_mu_);
   auto it = prefetch_batches_.find(prefetch_id);
   if (it == prefetch_batches_.end()) {
     LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
@@ -469,6 +475,7 @@ bool BRPCParameterClient::IsPrefetchDone(uint64_t prefetch_id) {
 }
 
 void BRPCParameterClient::WaitForPrefetch(uint64_t prefetch_id) {
+  std::lock_guard<std::mutex> lock(prefetch_mu_);
   auto it = prefetch_batches_.find(prefetch_id);
   if (it == prefetch_batches_.end()) {
     LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
@@ -485,6 +492,7 @@ void BRPCParameterClient::WaitForPrefetch(uint64_t prefetch_id) {
 
 bool BRPCParameterClient::GetPrefetchResult(uint64_t prefetch_id,
                                             base::RecTensor& values) {
+  std::lock_guard<std::mutex> lock(prefetch_mu_);
   auto it = prefetch_batches_.find(prefetch_id);
   if (it == prefetch_batches_.end()) {
     LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;

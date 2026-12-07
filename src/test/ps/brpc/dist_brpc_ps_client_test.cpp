@@ -512,6 +512,63 @@ void TestConcurrentGetParameter() {
   std::cout << "Concurrent GetParameter passed." << std::endl;
 }
 
+// Concurrent prefetch through one distributed client must not race on the
+// per-shard prefetch registry. Without per-client serialization the bRPC map
+// emplace corrupted the heap.
+void TestPrefetchConcurrency() {
+  std::cout << "=== Testing concurrent PrefetchParameter on one client ==="
+            << std::endl;
+
+  json config = TwoShardConfig(kDistBrpcPort0, kDistBrpcPort1);
+  DistributedBRPCParameterClient client(config);
+  client.ClearPS();
+
+  struct CaseData {
+    std::vector<uint64_t> keys;
+    std::vector<float> flat;
+  };
+
+  std::vector<CaseData> cases(16);
+  for (size_t c = 0; c < cases.size(); ++c) {
+    auto& cs = cases[c];
+    cs.flat.reserve(36);
+    for (int i = 0; i < 12; ++i) {
+      uint64_t k = 3000 + static_cast<uint64_t>(c) * 100 + i;
+      cs.keys.push_back(k);
+      cs.flat.push_back(static_cast<float>(k));
+      cs.flat.push_back(static_cast<float>(k + 1));
+      cs.flat.push_back(static_cast<float>(k + 2));
+    }
+    auto values = OwnedEmbedding(12, 3, cs.flat);
+    base::ConstArray<uint64_t> keys_array(cs.keys);
+    CHECK(client.PutParameter(keys_array, values) == 0);
+  }
+
+  std::vector<std::future<bool>> futures;
+  futures.reserve(cases.size());
+  for (const auto& cs : cases) {
+    futures.emplace_back(std::async(std::launch::async, [&client, cs]() {
+      base::ConstArray<uint64_t> keys_array(cs.keys);
+      uint64_t prefetch_id = client.PrefetchParameter(keys_array);
+      if (prefetch_id == 0) {
+        return false;
+      }
+      client.WaitForPrefetch(prefetch_id);
+      base::RecTensor fetched({0, 3}, base::DataType::FLOAT32);
+      if (!client.GetPrefetchResult(prefetch_id, fetched)) {
+        return false;
+      }
+      return TensorEq(fetched, cs.flat);
+    }));
+  }
+
+  for (auto& future : futures) {
+    CHECK(future.get());
+  }
+  client.ClearPS();
+  std::cout << "Concurrent PrefetchParameter passed." << std::endl;
+}
+
 // A 20,000 x 128 step is ~10 MiB of gradients per side: far above the old
 // 256 KiB payload slot, so it must complete without tripping the transport
 // limit, keep per-shard chunks ordered, and still deliver an end marker to the
@@ -628,6 +685,7 @@ int main(int argc, char** argv) {
   TestLargeMultiShardBatch(true);
   TestSingleShardFastPath();
   TestConcurrentGetParameter();
+  TestPrefetchConcurrency();
   TestMultiShardSparseGradientCommit();
   return 0;
 }
