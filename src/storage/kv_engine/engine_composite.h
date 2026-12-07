@@ -2892,11 +2892,14 @@ private:
         continue;
       }
       uint64_t key = keys[i];
+      // Index::Delete may rewrite the key it is given, so erase the tracked
+      // copy instead of the mutated argument.
+      const uint64_t tracked_key = key;
       if (index_->Delete(key) != DeleteStatus::kDeleted) {
         continue;
       }
       RetireHandle(handle);
-      EraseKey(key);
+      EraseKey(tracked_key);
       ++deleted;
     }
     return deleted;
