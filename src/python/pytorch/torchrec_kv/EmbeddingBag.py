@@ -1,6 +1,7 @@
 import torch
 import logging
 import os
+import threading
 import time
 import weakref
 import torch.nn.functional as F
@@ -236,8 +237,11 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         self._fused_batch_token: Dict[str, Any] | None = None
         # Side map from prepared (unique_ids, inverse) pairs to their KJT batch
         # identity token. Keyed by object identity; the entry holds the tensors
-        # alive so their ids cannot be reused while the entry exists.
+        # alive so their ids cannot be reused while the entry exists. Producers
+        # (prepare_fused_prefetch) and consumers (set_fused_prefetch_handle) may
+        # run on different threads, so every access holds the lock.
         self._prepared_batch_tokens: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        self._prepared_batch_tokens_lock = threading.Lock()
 
         self.fast_path_mode = fast_path_mode
         self.reset_perf_stats()
@@ -517,23 +521,33 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         if token is None:
             return
         key = (id(unique_ids), id(inverse))
-        self._prepared_batch_tokens.pop(key, None)
-        # Holding the tensors keeps their ids stable while the entry lives.
-        self._prepared_batch_tokens[key] = {
-            "unique_ids": unique_ids,
-            "inverse": inverse,
-            "token": token,
-        }
-        while len(self._prepared_batch_tokens) > 8:
-            self._prepared_batch_tokens.pop(next(iter(self._prepared_batch_tokens)))
+        with self._prepared_batch_tokens_lock:
+            self._prepared_batch_tokens.pop(key, None)
+            # Holding the tensors keeps their ids stable while the entry lives.
+            self._prepared_batch_tokens[key] = {
+                "unique_ids": unique_ids,
+                "inverse": inverse,
+                "token": token,
+            }
+            while len(self._prepared_batch_tokens) > 8:
+                oldest_key = next(iter(self._prepared_batch_tokens))
+                self._prepared_batch_tokens.pop(oldest_key, None)
 
     def _pop_prepared_batch_token(
         self,
         unique_ids: torch.Tensor,
         inverse: torch.Tensor,
     ) -> Dict[str, Any] | None:
-        entry = self._prepared_batch_tokens.pop((id(unique_ids), id(inverse)), None)
+        with self._prepared_batch_tokens_lock:
+            entry = self._prepared_batch_tokens.pop(
+                (id(unique_ids), id(inverse)), None
+            )
         return None if entry is None else entry.get("token")
+
+    def _clear_prepared_batch_tokens(self) -> None:
+        """Drop unconsumed prepared tokens so stale CUDA metadata cannot linger."""
+        with self._prepared_batch_tokens_lock:
+            self._prepared_batch_tokens.clear()
 
     def _fused_prefetch_slot_matches(
         self,
@@ -656,6 +670,9 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
     def _clear_fused_prefetch_state(self) -> None:
         self._fused_prefetch_slots.clear()
         self._sync_fused_prefetch_slot_state()
+        # A dropped fused slot can no longer consume its prepared token, so the
+        # map must not keep unconsumed CUDA metadata alive across resets.
+        self._clear_prepared_batch_tokens()
 
     def _clear_prefetch_state(self) -> None:
         self._clear_per_feature_prefetch_state()
