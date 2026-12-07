@@ -975,3 +975,156 @@ TEST_F(CCEHTest, BatchPutWithOldFindsKeyStoredInSecondaryWindow) {
   cceh.Get(key, got, 0);
   EXPECT_EQ(got, NONE) << "a leftover duplicate copy survived the clear";
 }
+
+// Companion to BatchPutWithOldFindsKeyStoredInSecondaryWindow: if a key lives
+// at the tail of its primary f_idx probe window while slot 0 of f_idx is
+// INVALID, TryInsertIntoSegment must still update the existing entry in place
+// instead of inserting a duplicate at slot 0 and dropping the prior handle.
+TEST_F(CCEHTest, BatchPutWithOldHandlesKeyAtEndOfPrimaryProbeWindow) {
+  const std::string path =
+      config.json_config_.at("file_path").get<std::string>();
+  CCEH cceh(config);
+
+  const Key_t key         = 4242;
+  const Value_t old_value = 0x3333;
+  const Value_t new_value = 0x4444;
+  cceh.Put(key, old_value, 0);
+
+  const PageID_t segment_page_id = ReadSegmentPageIdFor(path, key);
+  ASSERT_NE(segment_page_id, INVALID_PAGE);
+
+  const size_t f_idx       = CcehFIdx(key);
+  const size_t window_len  = kNumPairPerCacheLine * kNumCacheLine;
+  const size_t target_tail = (f_idx + window_len - 1) % Segment::kNumSlot;
+
+  size_t copies = 0;
+  {
+    auto* segment =
+        static_cast<Segment*>(cceh.io_backend->GetPage(segment_page_id));
+    ASSERT_NE(segment, nullptr);
+    size_t source_loc = 0;
+    for (size_t loc = 0; loc < Segment::kNumSlot; ++loc) {
+      if (segment->bucket[loc].key == key) {
+        ++copies;
+        source_loc = loc;
+      }
+    }
+    if (copies == 1) {
+      segment->bucket[source_loc].key    = INVALID;
+      segment->bucket[source_loc].value  = NONE;
+      segment->bucket[f_idx].key         = INVALID;
+      segment->bucket[f_idx].value       = NONE;
+      segment->bucket[target_tail].key   = key;
+      segment->bucket[target_tail].value = old_value;
+    }
+    cceh.io_backend->Unpin(segment_page_id, segment, copies == 1);
+  }
+  ASSERT_EQ(copies, 1u);
+
+  Key_t batch_key         = key;
+  Value_t batch_value     = new_value;
+  Value_t batch_old_value = 0xdeadbeefULL;
+  cceh.BatchPutWithOld(
+      base::ConstArray<Key_t>(&batch_key, 1),
+      &batch_value,
+      &batch_old_value,
+      0);
+
+  EXPECT_EQ(batch_old_value, old_value);
+  Value_t got = NONE;
+  cceh.Get(key, got, 0);
+  EXPECT_EQ(got, new_value);
+
+  size_t remaining = 0;
+  size_t found_loc = 0;
+  {
+    auto* segment =
+        static_cast<Segment*>(cceh.io_backend->GetPage(segment_page_id));
+    ASSERT_NE(segment, nullptr);
+    for (size_t loc = 0; loc < Segment::kNumSlot; ++loc) {
+      if (segment->bucket[loc].key == key) {
+        ++remaining;
+        found_loc = loc;
+      }
+    }
+    cceh.io_backend->Unpin(segment_page_id, segment, false);
+  }
+  EXPECT_EQ(remaining, 1u) << "BatchPutWithOld created a duplicate at f_idx";
+  EXPECT_EQ(found_loc, target_tail);
+}
+
+// Verify that commit-after-write directory expansion persists all directory
+// pages, the relocated DirectoryHeader, and RootPage across reopen recovery,
+// and that subsequent BatchPutWithOld calls see the recovered prior handles.
+TEST_F(CCEHTest, DirectoryExpansionPersistsAcrossRecoveryAndBatchPutWithOld) {
+  const std::string path = UniqueTestFilePath("expand_recovery");
+  std::filesystem::remove(path);
+
+  constexpr size_t kNumKeys = 16384;
+  std::vector<Key_t> keys(kNumKeys);
+  std::vector<Value_t> values(kNumKeys);
+  for (size_t i = 0; i < kNumKeys; ++i) {
+    keys[i]   = 100000 + i;
+    values[i] = 1000 + i;
+  }
+
+  size_t expanded_depth      = 0;
+  PageID_t expanded_hdr_page = INVALID_PAGE;
+  {
+    CCEH cceh(MakeConfig(path, /*recover=*/false));
+    const RootPage initial_root = ReadRootPage(path);
+    const DirectoryHeader initial_hdr =
+        ReadDirectoryHeader(path, initial_root.root_header_page_id);
+
+    cceh.BatchPut(
+        base::ConstArray<Key_t>(keys.data(), keys.size()), values.data(), 0);
+
+    const RootPage after_root = ReadRootPage(path);
+    const DirectoryHeader after_hdr =
+        ReadDirectoryHeader(path, after_root.root_header_page_id);
+    expanded_depth    = after_hdr.depth;
+    expanded_hdr_page = after_root.root_header_page_id;
+    ASSERT_GT(after_hdr.depth, initial_hdr.depth)
+        << "workload must force at least one directory expansion";
+    ASSERT_NE(after_root.root_header_page_id, initial_root.root_header_page_id)
+        << "directory expansion must relocate DirectoryHeader";
+  }
+
+  {
+    CCEH recovered(MakeConfig(path, /*recover=*/true));
+    const RootPage reopened_root = ReadRootPage(path);
+    EXPECT_EQ(reopened_root.root_header_page_id, expanded_hdr_page);
+    EXPECT_EQ(
+        ReadDirectoryHeader(path, reopened_root.root_header_page_id).depth,
+        expanded_depth);
+
+    std::vector<Value_t> got(kNumKeys, NONE);
+    recovered.BatchGet(
+        base::ConstArray<Key_t>(keys.data(), keys.size()), got.data(), 0);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+      ASSERT_EQ(got[i], values[i]) << "recovered mismatch at idx=" << i;
+    }
+
+    // Overwrite a slice via BatchPutWithOld and assert prior handles match.
+    constexpr size_t kUpdateCount = 512;
+    std::vector<Key_t> upd_keys(keys.begin(), keys.begin() + kUpdateCount);
+    std::vector<Value_t> new_vals(kUpdateCount);
+    std::vector<Value_t> old_vals(kUpdateCount, 0xbadULL);
+    for (size_t i = 0; i < kUpdateCount; ++i) {
+      new_vals[i] = 900000 + i;
+    }
+    recovered.BatchPutWithOld(
+        base::ConstArray<Key_t>(upd_keys.data(), upd_keys.size()),
+        new_vals.data(),
+        old_vals.data(),
+        0);
+    for (size_t i = 0; i < kUpdateCount; ++i) {
+      ASSERT_EQ(old_vals[i], values[i]) << "old handle mismatch at idx=" << i;
+      Value_t v = NONE;
+      recovered.Get(upd_keys[i], v, 0);
+      ASSERT_EQ(v, new_vals[i]);
+    }
+  }
+
+  std::filesystem::remove(path);
+}
