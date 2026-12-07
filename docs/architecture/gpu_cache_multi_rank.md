@@ -49,3 +49,24 @@ Until 1-4 exist, keep `world_size == 1` for the native cache and use BagPipe
 for multi-rank training. The single-rank write-through path is also limited to
 unique-key SGD, because it replays `value -= lr * grad` on resident rows and
 relies on the cache row and the PS row starting equal.
+
+## Operating notes for the single-rank cache
+
+- **Read mode.** The cache pays off with `--read-mode direct`, which pulls the
+  whole flat batch synchronously. That response has to fit one local_shm slot:
+  a 4096-batch with 26 features and dim 128 is about 54.5 MB, well above the
+  default 8 MiB `slot_buffer_bytes`, so raise it (for example 128 MiB) before
+  enabling the native cache. The default `--read-mode prefetch` already
+  materializes batches ahead of the step, so the native cache is neutral on
+  `prefetch`.
+- **Write-through scope.** Write-through is enabled only for a single-rank
+  `local_shm` `SparseSGD` flat update. It also needs a single-threaded step with
+  no cache fill between `EmbUpdateCached` and
+  `ApplySgdUpdateBestEffortGpuCache`; a fill that reads the already updated PS
+  row would then receive the same increment twice. Continuous mode keeps
+  per-key invalidation for that reason.
+- **Duplicate keys.** `sgd_update_kernel` applies `value -= lr * grad` once per
+  input row under the per-set warp mutex; it does not aggregate duplicates.
+  `SparseSGD` aggregates duplicate keys before the update, so a difference
+  against the PS comes from reduction/rounding order, not from summing first on
+  the cache side.

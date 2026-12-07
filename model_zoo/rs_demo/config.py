@@ -260,7 +260,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help=(
             "Enable the process-local RecStore GPU cache without BagPipe. "
-            "Single rank only, and mutually exclusive with --enable-gpu-cache."
+            "Single rank only, and mutually exclusive with --enable-gpu-cache. "
+            "Most useful with --read-mode direct; prefetch already materializes "
+            "batches, and direct needs a local_shm slot_buffer_bytes large "
+            "enough for the flat response (e.g. 128 MiB)."
         ),
     )
     parser.add_argument(
@@ -407,9 +410,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="prefetch",
         choices=["direct", "prefetch", "bagpipe", "ps_pipeline"],
         help=(
-            "Embedding read strategy: direct=sync pull; prefetch=async with "
-            "prefetch_depth window (may observe stale updates); bagpipe=async "
-            "with update-aware stalls; ps_pipeline=cache-free reads after global SGD commits."
+            "Embedding read strategy: direct=sync pull (large flat lookups need "
+            "local_shm slot_buffer_bytes above the default 8 MiB, e.g. 128 MiB "
+            "for a 4096-batch of 26 features); prefetch=async with "
+            "prefetch_depth window (may observe stale updates; it already "
+            "materializes batches, so the native GPU cache is neutral on it); "
+            "bagpipe=async with update-aware stalls; ps_pipeline=cache-free "
+            "reads after global SGD commits."
         ),
     )
     parser.add_argument(
