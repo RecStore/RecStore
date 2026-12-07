@@ -52,6 +52,7 @@ class _FakeRecStoreClient:
         self.gpu_cache_lookup_bypass_enabled: bool | None = True
         self.gpu_cache_clear_count = 0
         self.clear_after_cpu_update_flags: list[bool] = []
+        self.write_through_flags: list[bool] = []
         self.gpu_cache_sgd_update_calls = []
         self.local_shm_warmup_calls = 0
         self._shared_local_shm_table = False
@@ -85,6 +86,9 @@ class _FakeRecStoreClient:
 
     def set_clear_gpu_cache_after_cpu_update(self, enabled: bool) -> None:
         self.clear_after_cpu_update_flags.append(bool(enabled))
+
+    def set_local_update_flat_gpu_cache_write_through(self, enabled: bool) -> None:
+        self.write_through_flags.append(bool(enabled))
 
     def apply_sgd_update_gpu_cache(self, name, ids, grads, *, learning_rate) -> bool:
         self.gpu_cache_sgd_update_calls.append(
@@ -707,6 +711,246 @@ class TestRecStoreRunner(unittest.TestCase):
         self.assertTrue(cfg.enable_gpu_cache)
         self.assertEqual(cfg.gpu_cache_capacity, 1024)
         self.assertTrue(cfg.disable_gpu_cache_lookup_bypass)
+
+    def test_parse_config_accepts_native_gpu_cache_options(self) -> None:
+        cfg = config.parse_config(
+            [
+                "--backend",
+                "recstore",
+                "--enable-native-gpu-cache",
+                "--native-gpu-cache-capacity",
+                "4096",
+            ]
+        )
+
+        self.assertTrue(cfg.enable_native_gpu_cache)
+        self.assertEqual(cfg.native_gpu_cache_capacity, 4096)
+        # The native cache must not hijack the BagPipe plugin alias.
+        self.assertEqual(cfg.optimization.plugin, "none")
+
+    def test_native_gpu_cache_is_off_by_default(self) -> None:
+        cfg = config.parse_config(["--backend", "recstore"])
+
+        self.assertFalse(cfg.enable_native_gpu_cache)
+        self.assertEqual(cfg.native_gpu_cache_capacity, 0)
+        self.assertEqual(config.resolve_native_gpu_cache_capacity(cfg, 1), 0)
+
+    def test_native_gpu_cache_rejects_multi_rank(self) -> None:
+        cfg = RunConfig(backend="recstore", enable_native_gpu_cache=True)
+
+        for world_size in (2, 8):
+            with self.subTest(world_size=world_size):
+                with self.assertRaisesRegex(ValueError, "single-rank only"):
+                    config.resolve_native_gpu_cache_capacity(cfg, world_size)
+
+    def test_native_gpu_cache_is_mutually_exclusive_with_bagpipe(self) -> None:
+        for overrides in (
+            {"enable_gpu_cache": True},
+            {"read_mode": "bagpipe"},
+            {"optimization": config.OptimizationConfig(plugin="bagpipe", lookahead=4)},
+        ):
+            with self.subTest(**{k: str(v) for k, v in overrides.items()}):
+                cfg = RunConfig(
+                    backend="recstore", enable_native_gpu_cache=True, **overrides
+                )
+                with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+                    config.resolve_native_gpu_cache_capacity(cfg, 1)
+
+    def test_validate_recstore_config_rejects_native_cache_on_multi_rank(self) -> None:
+        cfg = RunConfig(
+            backend="recstore",
+            enable_native_gpu_cache=True,
+            nnodes=1,
+            nproc_per_node=2,
+        )
+
+        with self.assertRaisesRegex(ValueError, "single-rank only"):
+            config.validate_recstore_config(cfg)
+
+    def test_local_worker_enables_native_gpu_cache_on_one_rank(self) -> None:
+        cfg = RunConfig(
+            backend="recstore",
+            steps=1,
+            warmup_steps=0,
+            batch_size=1,
+            embedding_dim=4,
+            num_embeddings=16,
+            enable_native_gpu_cache=True,
+            native_gpu_cache_capacity=2048,
+            recstore_main_csv="/tmp/recstore-native-gpu-cache.csv",
+        )
+
+        fake_ebc = self._run_local_worker_with_fake_embedding_module(cfg)
+        fake_client = fake_ebc.kv_client
+
+        self.assertEqual(fake_client.enable_gpu_cache_calls, [(2048, 4)])
+        self.assertTrue(fake_client.gpu_cache_enabled)
+        # The native cache is the read policy; the cold start must not trip the
+        # ops-layer low-hit latch and stop querying/filling.
+        self.assertFalse(fake_client.gpu_cache_lookup_bypass_enabled)
+
+    def test_native_gpu_cache_step_metrics_use_per_step_deltas(self) -> None:
+        class _CountingClient:
+            def __init__(self) -> None:
+                self.rows = 1000
+                self.missing = 250
+
+            def get_gpu_cache_counters(self) -> tuple[int, int]:
+                return self.rows, self.missing
+
+        client = _CountingClient()
+        row: dict[str, object] = {}
+        baseline = recstore_runner._record_native_gpu_cache_step(
+            row, client, 0, 0
+        )
+        self.assertEqual(baseline, (1000, 250))
+        self.assertEqual(row["native_gpu_cache_query_rows"], 1000)
+        self.assertEqual(row["native_gpu_cache_missing_rows"], 250)
+        self.assertAlmostEqual(row["native_gpu_cache_hit_rate"], 0.75)
+
+        client.rows, client.missing = 1300, 260
+        recstore_runner._record_native_gpu_cache_step(row, client, *baseline)
+        self.assertEqual(row["native_gpu_cache_query_rows"], 300)
+        self.assertEqual(row["native_gpu_cache_missing_rows"], 10)
+        self.assertAlmostEqual(row["native_gpu_cache_hit_rate"], 290 / 300)
+
+    def test_native_gpu_cache_write_through_requires_single_rank_sgd_local_shm(
+        self,
+    ) -> None:
+        cfg = RunConfig(backend="recstore", enable_native_gpu_cache=True)
+        sgd = recstore_runner.recstore.SparseSGD([], lr=0.01)
+        client = _FakeRecStoreClient()
+        client._shared_local_shm_table = True
+
+        self.assertTrue(
+            recstore_runner._enable_native_gpu_cache_write_through(
+                cfg, client, 1, sgd
+            )
+        )
+        self.assertEqual(client.write_through_flags, [True])
+
+        # Multi-rank, non-SGD, remote PS and disabled-cache layouts must not
+        # replay the update on the cache, and each early return must clear the
+        # process-global flag a previous run may have left set.
+        self.assertFalse(
+            recstore_runner._enable_native_gpu_cache_write_through(
+                cfg, client, 2, sgd
+            )
+        )
+        self.assertFalse(
+            recstore_runner._enable_native_gpu_cache_write_through(
+                cfg, client, 1, object()
+            )
+        )
+        client._shared_local_shm_table = False
+        self.assertFalse(
+            recstore_runner._enable_native_gpu_cache_write_through(
+                cfg, client, 1, sgd
+            )
+        )
+        self.assertEqual(client.write_through_flags, [True, False, False, False])
+
+    def test_native_gpu_cache_write_through_is_disabled_under_continuous(
+        self,
+    ) -> None:
+        cfg = RunConfig(backend="recstore", enable_native_gpu_cache=True)
+        sgd = recstore_runner.recstore.SparseSGD([], lr=0.01)
+        client = _FakeRecStoreClient()
+        client._shared_local_shm_table = True
+
+        # Continuous mode overlaps steps with background fills, which could
+        # replay the same update twice, so it must keep per-key invalidation.
+        self.assertFalse(
+            recstore_runner._enable_native_gpu_cache_write_through(
+                cfg, client, 1, sgd, True
+            )
+        )
+        self.assertEqual(client.write_through_flags, [False])
+
+        # The same single-rank local_shm SGD setup still enables it otherwise.
+        self.assertTrue(
+            recstore_runner._enable_native_gpu_cache_write_through(
+                cfg, client, 1, sgd, False
+            )
+        )
+        self.assertEqual(client.write_through_flags, [False, True])
+
+    def test_native_gpu_cache_write_through_is_disabled_under_lookahead_prefetch(
+        self,
+    ) -> None:
+        sgd = recstore_runner.recstore.SparseSGD([], lr=0.01)
+        client = _FakeRecStoreClient()
+        client._shared_local_shm_table = True
+
+        # A cross-step lookahead reads pre-update PS rows, and the later
+        # prefill replaces resident rows with that older snapshot. Write-through
+        # never invalidates, so the drift would be permanent.
+        prefetch_cfg = RunConfig(
+            backend="recstore",
+            enable_native_gpu_cache=True,
+            read_mode="prefetch",
+            prefetch_depth=1,
+        )
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertFalse(
+                recstore_runner._enable_native_gpu_cache_write_through(
+                    prefetch_cfg, client, 1, sgd
+                )
+            )
+        self.assertIn("prefetch_depth > 0", stdout.getvalue())
+        self.assertEqual(client.write_through_flags, [False])
+
+        # No lookahead means no stale prefill: direct reads and prefetch with
+        # depth 0 still enable write-through.
+        for read_mode in ("direct", "prefetch"):
+            cfg = RunConfig(
+                backend="recstore",
+                enable_native_gpu_cache=True,
+                read_mode=read_mode,
+                prefetch_depth=0,
+            )
+            self.assertTrue(
+                recstore_runner._enable_native_gpu_cache_write_through(
+                    cfg, client, 1, sgd
+                )
+            )
+        self.assertEqual(client.write_through_flags, [False, True, True])
+
+    def test_native_gpu_cache_write_through_resets_flag_across_runs(
+        self,
+    ) -> None:
+        sgd = recstore_runner.recstore.SparseSGD([], lr=0.01)
+        client = _FakeRecStoreClient()
+        client._shared_local_shm_table = True
+
+        direct_cfg = RunConfig(
+            backend="recstore",
+            enable_native_gpu_cache=True,
+            read_mode="direct",
+            prefetch_depth=0,
+        )
+        self.assertTrue(
+            recstore_runner._enable_native_gpu_cache_write_through(
+                direct_cfg, client, 1, sgd
+            )
+        )
+
+        # A later run with lookahead prefetch in the same process must clear
+        # the process-global flag instead of inheriting `true`.
+        prefetch_cfg = RunConfig(
+            backend="recstore",
+            enable_native_gpu_cache=True,
+            read_mode="prefetch",
+            prefetch_depth=2,
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(
+                recstore_runner._enable_native_gpu_cache_write_through(
+                    prefetch_cfg, client, 1, sgd
+                )
+            )
+        self.assertEqual(client.write_through_flags, [True, False])
 
     def test_parse_config_accepts_read_mode_bagpipe_choice(self) -> None:
         cfg = config.parse_config(["--backend", "recstore", "--read-mode", "bagpipe"])

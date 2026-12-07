@@ -83,6 +83,104 @@ class TestGpuCacheInvalidation(unittest.TestCase):
         _, miss = self.client.gpu_cache_lookup_flat_assuming_hits(ids, 4)
         self.assertFalse(bool(miss.any().item()))
 
+    def test_local_update_write_through_keeps_rows_exact_and_resident(self) -> None:
+        ids = torch.tensor([1, 3], dtype=torch.int64, device="cuda")
+        untouched = torch.tensor([5, 7], dtype=torch.int64, device="cuda")
+        stored = torch.full((2, 4), 5.0, dtype=torch.float32, device="cuda")
+        self.client.push(self.table, ids, stored)
+        self.client.local_lookup_flat(self.table, ids)
+        self._prefill(untouched, 7.0)
+        generation = self.client.get_gpu_cache_generation()
+        self.assertEqual(self._residency(ids), [True, True])
+
+        grads = torch.tensor(
+            [[0.5, -1.0, 2.0, -0.25], [3.0, 0.125, -0.75, 1.5]],
+            dtype=torch.float32,
+            device="cuda",
+        )
+        learning_rate = 0.25
+        self.client.set_local_update_flat_gpu_cache_write_through(True)
+        try:
+            self.client.local_update_flat(
+                self.table, ids, grads, learning_rate=learning_rate
+            )
+            # No rebuild, and the two rows the PS did not touch stay resident.
+            self.assertEqual(self.client.get_gpu_cache_generation(), generation)
+            self.assertEqual(self._residency(ids), [True, True])
+            self.assertEqual(self._residency(untouched), [True, True])
+
+            cached = self.client.gpu_cache_lookup_flat(ids, 4)
+            from_ps = self.client.pull(self.table, ids).to(cached.device)
+            # The cache applied the same value -= lr * grad the PS applied.
+            self.assertTrue(
+                torch.equal(cached, from_ps),
+                float((cached - from_ps).abs().max().item()),
+            )
+            expected = stored - learning_rate * grads
+            self.assertTrue(torch.equal(cached, expected))
+        finally:
+            self.client.set_local_update_flat_gpu_cache_write_through(False)
+
+    def test_write_through_requires_a_learning_rate(self) -> None:
+        ids = torch.tensor([1, 3], dtype=torch.int64, device="cuda")
+        self._prefill(ids, 4.0)
+        grads = torch.ones((2, 4), dtype=torch.float32, device="cuda")
+        self.client.set_local_update_flat_gpu_cache_write_through(True)
+        try:
+            # No advertised rate means the server picks one, so the cache
+            # cannot replay the step and the rows are invalidated instead.
+            self.client.local_update_flat(self.table, ids, grads, learning_rate=0.0)
+        finally:
+            self.client.set_local_update_flat_gpu_cache_write_through(False)
+        self.assertEqual(self._residency(ids), [False, False])
+        self.assertFalse(self.client.is_local_update_flat_gpu_cache_write_through())
+
+    def test_write_through_keeps_cpu_key_updates_conservative(self) -> None:
+        ids = torch.tensor([1, 3], dtype=torch.int64, device="cuda")
+        self._prefill(ids, 4.0)
+        before = self.client.get_gpu_cache_clear_count()
+        cpu_ids = torch.tensor([1, 3], dtype=torch.int64)
+        grads = torch.ones((2, 4), dtype=torch.float32, device="cuda")
+        self.client.set_local_update_flat_gpu_cache_write_through(True)
+        try:
+            self.client.local_update_flat(
+                self.table, cpu_ids, grads, learning_rate=0.5
+            )
+        finally:
+            self.client.set_local_update_flat_gpu_cache_write_through(False)
+        self.assertEqual(self.client.get_gpu_cache_clear_count(), before + 1)
+        self.assertEqual(self._residency(ids), [False, False])
+
+    def test_update_async_with_cuda_ids_skips_the_full_clear(self) -> None:
+        updated = torch.tensor([1, 3], dtype=torch.int64, device="cuda")
+        untouched = torch.tensor([5, 7], dtype=torch.int64, device="cuda")
+        self._prefill(updated, 5.0)
+        self._prefill(untouched, 7.0)
+        self.assertEqual(self._residency(updated), [True, True])
+        self.assertEqual(self._residency(untouched), [True, True])
+        generation = self.client.get_gpu_cache_generation()
+        clears = self.client.get_gpu_cache_clear_count()
+
+        grads = torch.ones((2, 4), dtype=torch.float32, device="cuda")
+        handle = self.client.update_async(
+            self.table, updated, grads, learning_rate=0.5
+        )
+        self.client.wait(handle)
+
+        # Device-preserved ids take the per-key invalidation path: the cache is
+        # rebuilt by no update, and untouched rows stay resident.
+        self.assertEqual(self.client.get_gpu_cache_generation(), generation)
+        self.assertEqual(self.client.get_gpu_cache_clear_count(), clears)
+        self.assertEqual(self._residency(updated), [False, False])
+        self.assertEqual(self._residency(untouched), [True, True])
+
+        # The invalidated rows reload the values the PS produced.
+        values = self.client.local_lookup_flat(self.table, updated)
+        self.assertTrue(
+            torch.equal(values, torch.full((2, 4), -0.5, device="cuda"))
+        )
+        self.assertEqual(self._residency(updated), [True, True])
+
     def test_cpu_id_update_clears_the_cache(self) -> None:
         ids = torch.tensor([1, 3], dtype=torch.int64, device="cuda")
         self._prefill(ids, 2.0)

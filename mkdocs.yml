@@ -100,6 +100,7 @@ nav:
       - 计算层: calc/index.md
       - Embedding 与 Optimizer: calc/embedding_optimizer.md
       - BagPipe 缓存: architecture/bagpipe_cache.md
+      - 本地 GPU 缓存与多 rank 失效: architecture/gpu_cache_multi_rank.md
       - 参数服务器:
         - 总览: parameter_server/index.md
         - gRPC 实现: parameter_server/grpc.md

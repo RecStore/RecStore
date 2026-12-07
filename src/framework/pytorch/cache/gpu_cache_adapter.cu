@@ -35,6 +35,12 @@ void ClearGpuCache() { gpu::ClearGpuCache(); }
 void ResetGpuCache() { gpu::ResetGpuCache(); }
 bool IsGpuCacheEnabled() { return gpu::IsGpuCacheEnabled(); }
 uint64_t GetGpuCacheGeneration() { return gpu::GetGpuCacheGeneration(); }
+std::tuple<int64_t, int64_t> GetGpuCacheCounters() {
+  const auto counters = gpu::GetGpuCacheCounters();
+  return {static_cast<int64_t>(counters.query_rows),
+          static_cast<int64_t>(counters.missing_rows)};
+}
+void ResetGpuCacheCounters() { gpu::ResetGpuCacheCounters(); }
 bool CanUseGpuCache(const torch::Tensor& keys, int64_t dim) {
   return keys.is_cuda() && keys.is_contiguous() && keys.dim() == 1 &&
          keys.scalar_type() == torch::kInt64 &&

@@ -3,6 +3,7 @@
 #include "storage/gpu_cache/nv_gpu_cache.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -52,6 +53,9 @@ cudaEvent_t g_last_op = nullptr;
 // disable, clear and reset. Independent from CacheAwareEpoch(), which drives
 // the bypass latch and must stay untouched by an internal fallback clear.
 uint64_t g_generation = 0;
+// Query accounting for hit-rate reporting. Only the miss/backfill read path
+// increments these, so they never measure the best-effort mutation kernels.
+std::atomic<uint64_t> g_query_rows{0}, g_missing_rows{0};
 
 void ReleaseLocked() {
   if (!g_cache)
@@ -178,6 +182,7 @@ bool EnableGpuCache(int64_t capacity, int64_t dim, int device) {
     ++g_generation;
     CacheAwareEpoch().fetch_add(1, std::memory_order_relaxed);
   }
+  ResetGpuCacheCounters();
   g_cache_aware_op.Reset();
   return true;
 }
@@ -223,6 +228,16 @@ bool CanUseGpuCache(int device, int64_t dim) {
   return g_cache && device == g_device && dim == g_dim;
 }
 
+GpuCacheCounters GetGpuCacheCounters() {
+  return {g_query_rows.load(std::memory_order_relaxed),
+          g_missing_rows.load(std::memory_order_relaxed)};
+}
+
+void ResetGpuCacheCounters() {
+  g_query_rows.store(0, std::memory_order_relaxed);
+  g_missing_rows.store(0, std::memory_order_relaxed);
+}
+
 size_t QueryGpuCache(const int64_t* keys,
                      size_t count,
                      int64_t dim,
@@ -236,6 +251,8 @@ size_t QueryGpuCache(const int64_t* keys,
   WithCache(context, dim, true, [&](CacheImpl& cache) {
     missing = QueryLocked(cache, keys, count, out, context.stream);
   });
+  g_query_rows.fetch_add(count, std::memory_order_relaxed);
+  g_missing_rows.fetch_add(missing, std::memory_order_relaxed);
   return missing;
 }
 void LookupGpuCacheAssumingHits(

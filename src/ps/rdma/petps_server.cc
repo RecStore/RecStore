@@ -192,6 +192,15 @@ public:
         static_cast<std::size_t>(transport_->TotalSlots()), std::uint64_t{0});
     inflight_seq_.assign(
         static_cast<std::size_t>(transport_->TotalSlots()), std::uint64_t{0});
+    const std::size_t lane_count =
+        static_cast<std::size_t>(transport_->config().num_clients) *
+        static_cast<std::size_t>(transport_->config().qps_per_client_per_shard);
+    completion_failures_.assign(lane_count, 0);
+    lane_unhealthy_.assign(lane_count, 0);
+    unhealthy_response_epoch_.assign(lane_count, std::uint64_t{0});
+    injected_completion_failures_.store(
+        std::max(0, FLAGS_rdma_rc_server_fail_completion_count),
+        std::memory_order_relaxed);
     get_payload_worker_count_ = FLAGS_rdma_rc_server_get_workers;
     if (get_payload_worker_count_ < 0) {
       LOG(FATAL) << "--rdma_rc_server_get_workers must be non-negative";
@@ -702,6 +711,107 @@ private:
     }
   }
 
+  std::size_t LaneOrdinal(int client_id, int qp_index) const {
+    const std::size_t qp_count =
+        static_cast<std::size_t>(transport_->config().qps_per_client_per_shard);
+    return static_cast<std::size_t>(client_id) * qp_count +
+           static_cast<std::size_t>(qp_index);
+  }
+
+  int CompletionFailureThreshold() const {
+    return std::max(1, FLAGS_rdma_rc_server_completion_failure_threshold);
+  }
+
+  // The unhealthy flag is cleared only when the lane's response epoch moved,
+  // i.e. the client rebuilt the lane; a later successful write on the old
+  // epoch must not re-ack a lane the client has not repaired yet.
+  bool LaneUnhealthy(int client_id, int qp_index) {
+    const std::size_t ordinal = LaneOrdinal(client_id, qp_index);
+    if (lane_unhealthy_[ordinal] == 0) {
+      return false;
+    }
+    const std::uint64_t epoch = transport_->ResponseEpoch(client_id, qp_index);
+    if (epoch != unhealthy_response_epoch_[ordinal]) {
+      lane_unhealthy_[ordinal]      = 0;
+      completion_failures_[ordinal] = 0;
+      LOG(INFO) << "component=rdma_rc_server event=lane_unhealthy_cleared"
+                << " shard=" << shard_id_ << " client_id=" << client_id
+                << " qp=" << qp_index << " epoch=" << epoch;
+      return false;
+    }
+    return true;
+  }
+
+  void NoteCompletionFailure(int client_id, int qp_index) {
+    const std::size_t ordinal = LaneOrdinal(client_id, qp_index);
+    const int failures        = ++completion_failures_[ordinal];
+    if (lane_unhealthy_[ordinal] != 0 ||
+        failures < CompletionFailureThreshold()) {
+      return;
+    }
+    lane_unhealthy_[ordinal] = 1;
+    unhealthy_response_epoch_[ordinal] =
+        transport_->ResponseEpoch(client_id, qp_index);
+    LOG(WARNING) << "component=rdma_rc_server event=lane_unhealthy"
+                 << " shard=" << shard_id_ << " client_id=" << client_id
+                 << " qp=" << qp_index << " consecutive_failures=" << failures
+                 << " epoch=" << unhealthy_response_epoch_[ordinal];
+  }
+
+  void NoteCompletionSuccess(int client_id, int qp_index) {
+    completion_failures_[LaneOrdinal(client_id, qp_index)] = 0;
+  }
+
+  // Test-only fault injection: consume one pending injected completion failure.
+  bool ConsumeInjectedCompletionFailure() {
+    int remaining =
+        injected_completion_failures_.load(std::memory_order_relaxed);
+    while (remaining > 0) {
+      if (injected_completion_failures_.compare_exchange_weak(
+              remaining, remaining - 1, std::memory_order_relaxed)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // A failed completion leaves the client waiting for a status word that never
+  // arrives. Retry just the status word with the lane error (dropping any
+  // payload) so the client unblocks now instead of burning its wait timeout.
+  void ReportUnhealthyLane(
+      int client_id,
+      int qp_index,
+      int slot_in_qp,
+      const petps::RcShardServerTransport::ResponseView& response,
+      std::uint64_t seq) {
+    if (!LaneUnhealthy(client_id, qp_index)) {
+      return;
+    }
+    response.status->status =
+        static_cast<std::int32_t>(petps::RpcStatus::kLaneUnhealthy);
+    response.status->response_bytes = 0;
+    try {
+      transport_->CompleteResponseStatusOnly(
+          client_id, qp_index, slot_in_qp, response, seq);
+      LOG(WARNING) << "component=rdma_rc_server"
+                   << " event=lane_unhealthy_reported" << " shard=" << shard_id_
+                   << " client_id=" << client_id << " qp=" << qp_index
+                   << " seq=" << seq;
+    } catch (const std::exception& error) {
+      LOG(WARNING) << "component=rdma_rc_server"
+                   << " event=lane_unhealthy_report_failed"
+                   << " shard=" << shard_id_ << " client_id=" << client_id
+                   << " qp=" << qp_index << " seq=" << seq << " error=\""
+                   << error.what() << "\"";
+    } catch (...) {
+      LOG(WARNING) << "component=rdma_rc_server"
+                   << " event=lane_unhealthy_report_failed"
+                   << " shard=" << shard_id_ << " client_id=" << client_id
+                   << " qp=" << qp_index << " seq=" << seq
+                   << " error=\"unknown exception\"";
+    }
+  }
+
   void CompleteResponseForSlot(
       int slot,
       int client_id,
@@ -712,9 +822,14 @@ private:
       bool profile_enabled) {
     std::atomic_thread_fence(std::memory_order_release);
     const std::uint64_t complete_start_ns = profile_enabled ? NowNs() : 0;
+    bool completed                        = false;
     try {
+      if (ConsumeInjectedCompletionFailure()) {
+        throw std::runtime_error("injected completion failure");
+      }
       transport_->CompleteResponse(
           client_id, qp_index, slot_in_qp, response, seq);
+      completed = true;
     } catch (const std::exception& error) {
       // The dispatch above is guarded for the same reason: an exception that
       // escapes the polling thread terminates the process, taking every client
@@ -726,12 +841,19 @@ private:
           << " shard=" << shard_id_ << " slot=" << slot
           << " client_id=" << client_id << " qp=" << qp_index << " seq=" << seq
           << " error=\"" << error.what() << "\"";
+      NoteCompletionFailure(client_id, qp_index);
+      ReportUnhealthyLane(client_id, qp_index, slot_in_qp, response, seq);
     } catch (...) {
       RECSTORE_LOG_EVERY_MS(ERROR, 1000)
           << "component=rdma_rc_server event=completion_exception"
           << " shard=" << shard_id_ << " slot=" << slot
           << " client_id=" << client_id << " qp=" << qp_index << " seq=" << seq
           << " error=\"unknown exception\"";
+      NoteCompletionFailure(client_id, qp_index);
+      ReportUnhealthyLane(client_id, qp_index, slot_in_qp, response, seq);
+    }
+    if (completed) {
+      NoteCompletionSuccess(client_id, qp_index);
     }
     if (profile_enabled) {
       profile_.complete_response_ns.fetch_add(
@@ -758,21 +880,30 @@ private:
       bool profile_enabled) {
     std::atomic_thread_fence(std::memory_order_release);
     const std::uint64_t complete_start_ns = profile_enabled ? NowNs() : 0;
+    bool completed                        = false;
     try {
       transport_->CompleteResponseStatusOnly(
           client_id, qp_index, slot_in_qp, response, seq);
+      completed = true;
     } catch (const std::exception& error) {
       RECSTORE_LOG_EVERY_MS(ERROR, 1000)
           << "component=rdma_rc_server event=completion_exception"
           << " shard=" << shard_id_ << " slot=" << slot
           << " client_id=" << client_id << " qp=" << qp_index << " seq=" << seq
           << " error=\"" << error.what() << "\"";
+      NoteCompletionFailure(client_id, qp_index);
+      ReportUnhealthyLane(client_id, qp_index, slot_in_qp, response, seq);
     } catch (...) {
       RECSTORE_LOG_EVERY_MS(ERROR, 1000)
           << "component=rdma_rc_server event=completion_exception"
           << " shard=" << shard_id_ << " slot=" << slot
           << " client_id=" << client_id << " qp=" << qp_index << " seq=" << seq
           << " error=\"unknown exception\"";
+      NoteCompletionFailure(client_id, qp_index);
+      ReportUnhealthyLane(client_id, qp_index, slot_in_qp, response, seq);
+    }
+    if (completed) {
+      NoteCompletionSuccess(client_id, qp_index);
     }
     if (profile_enabled) {
       profile_.complete_response_ns.fetch_add(
@@ -1404,7 +1535,18 @@ private:
       response.status->response_bytes = 0;
     };
     try {
-      if (descriptor->shard_id != static_cast<std::uint32_t>(shard_id_)) {
+      if (LaneUnhealthy(client_id, qp_index)) {
+        // The lane lost a completion and the client has not rebuilt it yet.
+        // Acknowledging a request here would make the client believe a lane
+        // that cannot deliver responses is healthy.
+        VLOG(1) << "component=rdma_rc_server event=lane_unhealthy_request"
+                << " shard=" << shard_id_ << " slot=" << slot << " client_id="
+                << client_id << " qp=" << qp_index << " seq=" << seq;
+        response.status->status =
+            static_cast<std::int32_t>(petps::RpcStatus::kLaneUnhealthy);
+        response.status->response_bytes = 0;
+      } else if (descriptor->shard_id !=
+                 static_cast<std::uint32_t>(shard_id_)) {
         LOG(ERROR) << "component=rdma_rc_server event=wrong_shard"
                    << " expected_shard=" << shard_id_
                    << " actual_shard=" << descriptor->shard_id
@@ -1717,6 +1859,13 @@ private:
   std::thread heartbeat_thread_;
   std::vector<std::uint64_t> last_seq_;
   std::vector<std::uint64_t> inflight_seq_;
+  // Per (client_id, qp_index) consecutive completion failures, unhealthy flag,
+  // and the response epoch the flag was set on. Each element is touched only by
+  // the polling thread that owns that qp_index.
+  std::vector<int> completion_failures_;
+  std::vector<std::uint8_t> lane_unhealthy_;
+  std::vector<std::uint64_t> unhealthy_response_epoch_;
+  std::atomic<int> injected_completion_failures_{0};
   std::vector<std::unique_ptr<PollerProfile>> poller_profiles_;
   int get_payload_worker_count_ = 0;
   std::vector<std::thread> get_payload_workers_;

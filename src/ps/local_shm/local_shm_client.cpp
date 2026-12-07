@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -116,6 +117,20 @@ uint32_t ReadQueueSelector(const json& config, uint32_t fallback) {
   return fallback;
 }
 
+// A pinned queue means the caller wants every request of this client on one
+// server worker; that predates the sharded default, so keep it.
+bool HasPinnedReadyQueue(const json& config) {
+  return config.contains("ready_queue_index") ||
+         std::getenv("RECSTORE_LOCAL_SHM_READY_QUEUE_INDEX") != nullptr;
+}
+
+// Large reads are split into smaller requests so several ready queues can
+// serve them at once; below this size one request is cheaper.
+constexpr int64_t kParallelReadMinKeys = 4096;
+// Upper bound on the read fan-out of a single caller. A higher value only adds
+// in-flight slots and futex traffic without giving the server more parallelism.
+constexpr uint32_t kMaxReadFanout = 8;
+
 } // namespace
 
 LocalShmPSClient::LocalShmPSClient(json config) : BasePSClient(config) {
@@ -127,14 +142,35 @@ LocalShmPSClient::LocalShmPSClient(json config) : BasePSClient(config) {
     return;
   }
   ready_queue_id_ = ResolveReadyQueueId(config);
+  // The server runs one worker per ready queue, so spread client threads over
+  // them unless the caller pinned a specific queue.
   thread_ready_queue_sharding_ =
-      config.value("thread_ready_queue_sharding", false);
+      config.value("thread_ready_queue_sharding", !HasPinnedReadyQueue(config));
   LOG(INFO) << "LocalShmPSClient attached region=" << region_name_
             << " pid=" << ::getpid() << " client_id=" << client_id_
             << " timeout_ms=" << timeout_ms_
             << " ready_queue_count=" << region_.ready_queue_count()
             << " ready_queue_id=" << ready_queue_id_
             << " thread_ready_queue_sharding=" << thread_ready_queue_sharding_;
+}
+
+LocalShmPSClient::~LocalShmPSClient() {
+  // Async prefetch lambdas call GetParameter(), which can touch quarantine_mu_
+  // and quarantined_list_. Those members are declared after prefetch_map_, so
+  // the implicit destructor would destroy them before the futures are
+  // destroyed and waited on. Drain every future here, while all members are
+  // still alive, so no worker can run into a destroyed member.
+  std::unordered_map<uint64_t, std::future<base::RecTensor>> pending;
+  {
+    std::lock_guard<std::mutex> lock(prefetch_mu_);
+    pending.swap(prefetch_map_);
+  }
+  // wait() only blocks; unlike get() it does not rethrow the task's exception.
+  for (auto& entry : pending) {
+    if (entry.second.valid()) {
+      entry.second.wait();
+    }
+  }
 }
 
 int LocalShmPSClient::GetParameter(const base::ConstArray<uint64_t>& keys,
@@ -147,23 +183,14 @@ int LocalShmPSClient::GetParameter(const base::ConstArray<uint64_t>& keys,
     return 0;
   }
   const int64_t D = values.shape(1);
-  float* out      = values.data_as<float>();
-  const std::size_t per_key =
-      sizeof(uint64_t) + sizeof(float) * static_cast<std::size_t>(D);
-  const std::size_t max_keys = region_.slot_buffer_bytes() / per_key;
-  if (max_keys == 0) {
-    return -1;
-  }
-  for (int64_t start = 0; start < n; start += static_cast<int64_t>(max_keys)) {
-    const int64_t chunk =
-        std::min<int64_t>(static_cast<int64_t>(max_keys), n - start);
-    base::ConstArray<uint64_t> chunk_keys(
-        keys.Data() + start, static_cast<int>(chunk));
-    if (this->GetParameterFlat(chunk_keys, out + start * D, chunk, D) != 0) {
-      return -1;
-    }
-  }
-  return 0;
+  return PipelinedGetParameterFlat(
+      keys,
+      n,
+      D,
+      values.data_as<float>(),
+      nullptr,
+      false,
+      CurrentReadyQueueId());
 }
 
 bool LocalShmPSClient::GetSlotPayloadRegion(const void** base,
@@ -196,20 +223,14 @@ int LocalShmPSClient::GetParameterFlat(
                << num_rows << " embedding_dim=" << embedding_dim;
     return -1;
   }
-  LocalShmFlatGetHandle handle;
-  ResetActiveRequestProfile();
-  g_active_request_profile.active        = true;
-  g_active_request_profile.request_start = std::chrono::steady_clock::now();
-  if (SubmitGetParameterFlat(keys, num_rows, embedding_dim, &handle) != 0) {
-    return -1;
-  }
-  const int wait_rc = WaitGetParameterFlat(&handle);
-  if (wait_rc == 0 && handle.output_bytes > 0) {
-    std::memcpy(
-        values, handle.values, static_cast<std::size_t>(handle.output_bytes));
-  }
-  ReleaseGetParameterFlat(&handle);
-  return wait_rc;
+  return PipelinedGetParameterFlat(
+      keys,
+      num_rows,
+      embedding_dim,
+      values,
+      nullptr,
+      false,
+      CurrentReadyQueueId());
 }
 
 bool LocalShmPSClient::GetParameterFlatWithFound(
@@ -229,47 +250,189 @@ bool LocalShmPSClient::GetParameterFlatWithFound(
   if (num_rows == 0) {
     return true;
   }
-  // The response carries one hit byte per key, so a slot holds slightly fewer
-  // keys than a plain flat read. Chunk like GetParameter instead of failing
-  // the whole batch with input_too_large.
+  return PipelinedGetParameterFlat(
+             keys,
+             num_rows,
+             embedding_dim,
+             values,
+             found,
+             true,
+             CurrentReadyQueueId()) == 0;
+}
+
+int64_t LocalShmPSClient::GetReadSliceRows(
+    int64_t num_rows,
+    int64_t embedding_dim,
+    bool want_found,
+    bool* parallel) const {
+  *parallel = false;
   const std::size_t per_key =
       sizeof(uint64_t) +
-      sizeof(float) * static_cast<std::size_t>(embedding_dim) + 1;
-  const std::size_t max_keys = region_.slot_buffer_bytes() / per_key;
-  if (max_keys == 0) {
-    LOG(ERROR) << "LocalShmPSClient::GetParameterFlatWithFound slot_too_small"
-               << " slot_buffer_bytes=" << region_.slot_buffer_bytes()
-               << " embedding_dim=" << embedding_dim;
-    return false;
+      sizeof(float) * static_cast<std::size_t>(embedding_dim) +
+      (want_found ? 1 : 0);
+  const int64_t max_rows_per_slot =
+      static_cast<int64_t>(region_.slot_buffer_bytes() / per_key);
+  if (max_rows_per_slot <= 0) {
+    return 0;
   }
+  int64_t slice_rows        = std::min<int64_t>(max_rows_per_slot, num_rows);
+  const int64_t queue_count = static_cast<int64_t>(region_.ready_queue_count());
+  // Split by the slot limit only when a batch really needs several requests;
+  // splitting a small batch would trade one round trip for several.
+  if (queue_count > 1 &&
+      (num_rows > max_rows_per_slot || num_rows >= kParallelReadMinKeys)) {
+    *parallel                   = true;
+    const int64_t target_slices = std::min<int64_t>(
+        std::min<int64_t>(queue_count, kMaxReadFanout), num_rows);
+    slice_rows = std::min<int64_t>(
+        max_rows_per_slot,
+        std::max<int64_t>(1, (num_rows + target_slices - 1) / target_slices));
+  }
+  return slice_rows;
+}
+
+int LocalShmPSClient::PipelinedGetParameterFlat(
+    const base::ConstArray<uint64_t>& keys,
+    int64_t num_rows,
+    int64_t embedding_dim,
+    float* values,
+    uint8_t* found,
+    bool want_found,
+    uint32_t base_queue) {
+  if (num_rows == 0) {
+    return 0;
+  }
+  if (!region_.IsOpen() || values == nullptr || embedding_dim < 0 ||
+      keys.Size() != static_cast<std::size_t>(num_rows)) {
+    LOG(ERROR) << "LocalShmPSClient::PipelinedGetParameterFlat invalid_state"
+               << " pid=" << static_cast<int>(::getpid())
+               << " backend=local_shm" << " region_name=" << region_name_
+               << " ready_queue_id=" << ready_queue_id_
+               << " key_count=" << keys.Size() << " num_rows=" << num_rows
+               << " embedding_dim=" << embedding_dim;
+    return -1;
+  }
+
   ResetActiveRequestProfile();
   g_active_request_profile.active        = true;
   g_active_request_profile.request_start = std::chrono::steady_clock::now();
-  for (int64_t start = 0; start < num_rows;
-       start += static_cast<int64_t>(max_keys)) {
-    const int64_t chunk =
-        std::min<int64_t>(static_cast<int64_t>(max_keys), num_rows - start);
-    base::ConstArray<uint64_t> chunk_keys(
-        keys.Data() + start, static_cast<int>(chunk));
+
+  if (embedding_dim == 0) {
+    // The server derives the width for dimension-less requests, so the slice
+    // size is unknown here; keep the single request the async API exposes.
+    if (want_found) {
+      LOG(ERROR) << "LocalShmPSClient::GetParameterFlatWithFound"
+                 << " unsupported_for_dynamic_dim"
+                 << " pid=" << static_cast<int>(::getpid())
+                 << " backend=local_shm" << " region_name=" << region_name_
+                 << " key_count=" << num_rows;
+      return -1;
+    }
     LocalShmFlatGetHandle handle;
-    if (SubmitGetParameterFlat(
-            chunk_keys, chunk, embedding_dim, &handle, true) != 0) {
-      return false;
+    if (SubmitGetParameterFlatOnQueue(
+            keys, num_rows, 0, &handle, false, base_queue) != 0) {
+      return -1;
     }
     const int wait_rc = WaitGetParameterFlat(&handle);
-    if (wait_rc == 0) {
-      const std::size_t values_bytes =
-          sizeof(float) * static_cast<std::size_t>(chunk) *
-          static_cast<std::size_t>(embedding_dim);
-      std::memcpy(values + start * embedding_dim, handle.values, values_bytes);
-      std::memcpy(found + start, handle.found, static_cast<std::size_t>(chunk));
+    if (wait_rc == 0 && handle.output_bytes > 0) {
+      std::memcpy(
+          values, handle.values, static_cast<std::size_t>(handle.output_bytes));
     }
     ReleaseGetParameterFlat(&handle);
-    if (wait_rc != 0) {
-      return false;
-    }
+    return wait_rc;
   }
-  return true;
+
+  bool parallel = false;
+  const int64_t slice_rows =
+      GetReadSliceRows(num_rows, embedding_dim, want_found, &parallel);
+  if (slice_rows <= 0) {
+    LOG(ERROR) << "LocalShmPSClient::PipelinedGetParameterFlat slot_too_small"
+               << " slot_buffer_bytes=" << region_.slot_buffer_bytes()
+               << " embedding_dim=" << embedding_dim;
+    return -1;
+  }
+  const int64_t num_slices   = (num_rows + slice_rows - 1) / slice_rows;
+  const uint32_t queue_count = region_.ready_queue_count();
+  // One in-flight request per queued slice keeps every server worker busy
+  // without holding more slots than a caller can usefully consume.
+  const std::size_t window =
+      parallel
+          ? static_cast<std::size_t>(std::min<int64_t>(
+                num_slices,
+                std::min<int64_t>(
+                    static_cast<int64_t>(queue_count), kMaxReadFanout)))
+          : 1;
+
+  struct InflightGet {
+    LocalShmFlatGetHandle handle;
+    int64_t start = 0;
+    int64_t rows  = 0;
+  };
+  std::deque<InflightGet> inflight;
+  int64_t next_start = 0;
+  bool failed        = false;
+
+  while (next_start < num_rows || !inflight.empty()) {
+    while (!failed && next_start < num_rows && inflight.size() < window) {
+      const int64_t rows = std::min<int64_t>(slice_rows, num_rows - next_start);
+      const uint32_t slice_queue =
+          static_cast<uint32_t>((next_start / slice_rows) % queue_count);
+      // Take the free slot from the same shard queue this slice is submitted
+      // to, so the server worker that owns the slot also owns the request.
+      const uint32_t queue_id = (base_queue + slice_queue) % queue_count;
+      int slot                = -1;
+      if (!inflight.empty() && window > 1) {
+        // Extra slots are taken without waiting: if the region is saturated,
+        // finish the requests already in flight instead of blocking all
+        // readers out of their free queues.
+        slot = TryAcquireSlot(queue_id);
+        if (slot < 0) {
+          break;
+        }
+      }
+      InflightGet item;
+      item.start = next_start;
+      item.rows  = rows;
+      base::ConstArray<uint64_t> chunk_keys(
+          keys.Data() + next_start, static_cast<int>(rows));
+      if (SubmitGetParameterFlatInternal(
+              chunk_keys,
+              rows,
+              embedding_dim,
+              &item.handle,
+              want_found,
+              queue_id,
+              slot) != 0) {
+        failed = true;
+        break;
+      }
+      inflight.push_back(item);
+      next_start += rows;
+    }
+    if (inflight.empty()) {
+      break;
+    }
+    InflightGet item = inflight.front();
+    inflight.pop_front();
+    const int wait_rc = WaitGetParameterFlat(&item.handle);
+    if (wait_rc == 0) {
+      const std::size_t values_bytes =
+          sizeof(float) * static_cast<std::size_t>(item.rows) *
+          static_cast<std::size_t>(embedding_dim);
+      std::memcpy(values + item.start * embedding_dim,
+                  item.handle.values,
+                  values_bytes);
+      if (want_found) {
+        std::memcpy(found + item.start,
+                    item.handle.found,
+                    static_cast<std::size_t>(item.rows));
+      }
+    } else {
+      failed = true;
+    }
+    ReleaseGetParameterFlat(&item.handle);
+  }
+  return (failed || next_start != num_rows) ? -1 : 0;
 }
 
 int LocalShmPSClient::SubmitGetParameterFlat(
@@ -278,11 +441,56 @@ int LocalShmPSClient::SubmitGetParameterFlat(
     int64_t embedding_dim,
     LocalShmFlatGetHandle* handle,
     bool want_found) {
+  return SubmitGetParameterFlatInternal(
+      keys,
+      num_rows,
+      embedding_dim,
+      handle,
+      want_found,
+      CurrentReadyQueueId(),
+      -1);
+}
+
+int LocalShmPSClient::SubmitGetParameterFlatOnQueue(
+    const base::ConstArray<uint64_t>& keys,
+    int64_t num_rows,
+    int64_t embedding_dim,
+    LocalShmFlatGetHandle* handle,
+    bool want_found,
+    uint32_t ready_queue_id) {
+  const uint32_t queue_count = region_.ready_queue_count();
+  if (queue_count == 0) {
+    return -1;
+  }
+  return SubmitGetParameterFlatInternal(
+      keys,
+      num_rows,
+      embedding_dim,
+      handle,
+      want_found,
+      ready_queue_id % queue_count,
+      -1);
+}
+
+int LocalShmPSClient::SubmitGetParameterFlatInternal(
+    const base::ConstArray<uint64_t>& keys,
+    int64_t num_rows,
+    int64_t embedding_dim,
+    LocalShmFlatGetHandle* handle,
+    bool want_found,
+    uint32_t ready_queue_id,
+    int preacquired_slot) {
+  const auto release_preacquired = [&]() {
+    if (preacquired_slot >= 0 && region_.IsOpen()) {
+      ReleaseSlot(static_cast<uint32_t>(preacquired_slot));
+    }
+  };
   if (handle == nullptr) {
     LOG(ERROR) << "LocalShmPSClient::SubmitGetParameterFlat null_handle"
                << " pid=" << static_cast<int>(::getpid())
                << " backend=local_shm" << " region_name=" << region_name_
                << " ready_queue_id=" << ready_queue_id_;
+    release_preacquired();
     return -1;
   }
   if (!IsFlatGetHandleClear(*handle)) {
@@ -292,6 +500,7 @@ int LocalShmPSClient::SubmitGetParameterFlat(
                << " ready_queue_id=" << ready_queue_id_ << " slot_id="
                << handle->slot_id << " request_id=" << handle->request_id
                << " output_bytes=" << handle->output_bytes;
+    release_preacquired();
     return -1;
   }
   if (!region_.IsOpen()) {
@@ -300,6 +509,7 @@ int LocalShmPSClient::SubmitGetParameterFlat(
                << " backend=local_shm" << " region_name=" << region_name_
                << " ready_queue_id=" << ready_queue_id_ << " key_count="
                << num_rows << " embedding_dim=" << embedding_dim;
+    release_preacquired();
     return -1;
   }
   if (num_rows < 0 || keys.Size() != static_cast<size_t>(num_rows)) {
@@ -309,6 +519,7 @@ int LocalShmPSClient::SubmitGetParameterFlat(
                << " ready_queue_id=" << ready_queue_id_
                << " key_count=" << keys.Size() << " num_rows=" << num_rows
                << " embedding_dim=" << embedding_dim;
+    release_preacquired();
     return -1;
   }
   if (embedding_dim < 0) {
@@ -318,10 +529,12 @@ int LocalShmPSClient::SubmitGetParameterFlat(
         << " region_name=" << region_name_
         << " ready_queue_id=" << ready_queue_id_ << " key_count=" << num_rows
         << " embedding_dim=" << embedding_dim;
+    release_preacquired();
     return -1;
   }
 
-  const int slot = AcquireSlot();
+  const int slot = preacquired_slot >= 0 ? preacquired_slot
+                                         : AcquireSlotOnQueue(ready_queue_id);
   if (slot < 0) {
     LOG(ERROR) << "LocalShmPSClient::SubmitGetParameterFlat acquire_slot_failed"
                << " pid=" << static_cast<int>(::getpid())
@@ -376,7 +589,6 @@ int LocalShmPSClient::SubmitGetParameterFlat(
     std::memcpy(payload, keys.Data(), input_bytes);
   }
   header->state.store(static_cast<uint32_t>(LocalSlotState::kReady));
-  const uint32_t ready_queue_id       = CurrentReadyQueueId();
   const auto enqueue_start            = std::chrono::steady_clock::now();
   header->client_enqueue_timestamp_ns = SteadyNowNs();
   auto* ready_header = region_.ready_queue_header(ready_queue_id);
@@ -926,12 +1138,23 @@ LocalShmPSClient::PrefetchParameter(const base::ConstArray<uint64_t>& keys) {
     owned.assign(keys.Data(), keys.Data() + keys.Size());
   const auto id = NextRequestId();
   // Reuse the chunked GET path so a large prefetch cannot retain all SHM slots
-  // and prevent the next sparse gradient submission from making progress.
-  auto result =
-      std::async(std::launch::async, [this, owned = std::move(owned), dim]() {
+  // and prevent the next sparse gradient submission from making progress. Pin
+  // the helper to the client's own queue: the extra thread would otherwise
+  // take the next shard index and, in a multi-rank job, land on a neighbour
+  // rank's primary queue.
+  const uint32_t base_queue = ready_queue_id_;
+  auto result               = std::async(
+      std::launch::async, [this, owned = std::move(owned), dim, base_queue]() {
         base::RecTensor values(
             {static_cast<int64_t>(owned.size()), dim}, base::DataType::FLOAT32);
-        if (GetParameter(base::ConstArray<uint64_t>(owned), values) != 0) {
+        if (PipelinedGetParameterFlat(
+                base::ConstArray<uint64_t>(owned),
+                static_cast<int64_t>(owned.size()),
+                dim,
+                values.data_as<float>(),
+                nullptr,
+                false,
+                base_queue) != 0) {
           throw std::runtime_error("SHM prefetch GET failed");
         }
         return values;
@@ -972,22 +1195,92 @@ bool LocalShmPSClient::GetPrefetchResult(uint64_t id, base::RecTensor& values) {
 }
 
 int LocalShmPSClient::AcquireSlot() {
+  return AcquireSlotOnQueue(CurrentReadyQueueId());
+}
+
+int LocalShmPSClient::AcquireSlotOnQueue(uint32_t free_queue_hint) {
   if (!region_.IsOpen()) {
     return -1;
   }
+  const uint32_t queue_count = region_.ready_queue_count();
+  if (queue_count == 0) {
+    return -1;
+  }
+  // A slot lives in free queue slot_id % queue_count, so when the geometry has
+  // more queues than slots the queues at or above slot_count can never receive
+  // one. Normalize the hint to a queue that can actually serve this request.
+  const uint32_t live_queues =
+      std::min(queue_count, std::max<uint32_t>(1, region_.slot_count()));
   // A slot that timed out but has since been completed by the server can go
   // back to the free queue; without this it is lost for the process lifetime.
   ReclaimQuarantinedSlots();
-  const uint32_t free_queue_id = CurrentReadyQueueId();
-  auto* queue_header           = region_.free_queue_header(free_queue_id);
-  auto* queue_cells            = region_.free_queue_cells(free_queue_id);
-  const auto acquire_start     = std::chrono::steady_clock::now();
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
+  const uint32_t hint             = free_queue_hint % live_queues;
+  const uint32_t scan_queue_count = live_queues;
+  const auto acquire_start        = std::chrono::steady_clock::now();
+  const auto deadline = acquire_start + std::chrono::milliseconds(timeout_ms_);
 
-  while (std::chrono::steady_clock::now() < deadline) {
-    uint32_t slot_id = 0;
-    if (LocalShmQueueDequeue(queue_header, queue_cells, &slot_id)) {
+  while (true) {
+    // Probe the preferred queue first and the rest only when it is empty: with
+    // a sane geometry the first dequeue succeeds and this stays one CAS.
+    for (uint32_t probe = 0; probe < scan_queue_count; ++probe) {
+      const uint32_t free_queue_id = (hint + probe) % scan_queue_count;
+      uint32_t slot_id             = 0;
+      if (LocalShmQueueDequeue(region_.free_queue_header(free_queue_id),
+                               region_.free_queue_cells(free_queue_id),
+                               &slot_id)) {
+        auto* header = region_.slot_header(slot_id);
+        header->state.store(static_cast<uint32_t>(LocalSlotState::kWriting),
+                            std::memory_order_release);
+        if (g_active_request_profile.active) {
+          g_active_request_profile.acquire_slot_us =
+              std::chrono::duration_cast<
+                  std::chrono::duration<double, std::micro>>(
+                  std::chrono::steady_clock::now() - acquire_start)
+                  .count();
+        }
+        return static_cast<int>(slot_id);
+      }
+    }
+    auto* hint_header = region_.free_queue_header(hint);
+    const uint32_t observed =
+        hint_header->enqueue_pos.load(std::memory_order_acquire);
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      break;
+    }
+    // Bound the sleep so a slot returned to another free queue is noticed even
+    // when this queue stays empty; an uncontended wait still costs one futex.
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    FutexWaitUntilValueChange(
+        &hint_header->enqueue_pos,
+        observed,
+        std::min(remaining, std::chrono::milliseconds(2)));
+    // The wake may be a quarantined slot that just finished; hand it back
+    // before the next dequeue attempt.
+    ReclaimQuarantinedSlots();
+  }
+  return -1;
+}
+
+int LocalShmPSClient::TryAcquireSlot(uint32_t free_queue_hint) {
+  if (!region_.IsOpen()) {
+    return -1;
+  }
+  const uint32_t queue_count = region_.ready_queue_count();
+  if (queue_count == 0) {
+    return -1;
+  }
+  const uint32_t live_queues =
+      std::min(queue_count, std::max<uint32_t>(1, region_.slot_count()));
+  const uint32_t hint      = free_queue_hint % live_queues;
+  const auto acquire_start = std::chrono::steady_clock::now();
+  for (uint32_t probe = 0; probe < live_queues; ++probe) {
+    const uint32_t free_queue_id = (hint + probe) % live_queues;
+    uint32_t slot_id             = 0;
+    if (LocalShmQueueDequeue(region_.free_queue_header(free_queue_id),
+                             region_.free_queue_cells(free_queue_id),
+                             &slot_id)) {
       auto* header = region_.slot_header(slot_id);
       header->state.store(static_cast<uint32_t>(LocalSlotState::kWriting),
                           std::memory_order_release);
@@ -1000,18 +1293,6 @@ int LocalShmPSClient::AcquireSlot() {
       }
       return static_cast<int>(slot_id);
     }
-    const uint32_t observed =
-        queue_header->enqueue_pos.load(std::memory_order_acquire);
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      break;
-    }
-    const auto remaining =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-    FutexWaitUntilValueChange(&queue_header->enqueue_pos, observed, remaining);
-    // The wake may be a quarantined slot that just finished; hand it back
-    // before the next dequeue attempt.
-    ReclaimQuarantinedSlots();
   }
   return -1;
 }
@@ -1141,12 +1422,23 @@ uint32_t LocalShmPSClient::ResolveReadyQueueId(const json& config) const {
 uint32_t LocalShmPSClient::CurrentReadyQueueId() const {
   const uint32_t queue_count = region_.ready_queue_count();
   CHECK_GT(queue_count, 0U);
-  if (!thread_ready_queue_sharding_ || queue_count == 1) {
+  if (!thread_ready_queue_sharding_ || queue_count == 1 ||
+      std::this_thread::get_id() == owner_thread_id_) {
+    // The constructing thread keeps ready_queue_id_ so the rank/local_rank to
+    // queue mapping stays deterministic; extra threads spread over the rest.
     return ready_queue_id_;
   }
-  static std::atomic<uint32_t> next_thread_queue{0};
-  thread_local const uint32_t thread_queue =
-      next_thread_queue.fetch_add(1, std::memory_order_relaxed);
+  // Extra threads spread from this client's own queue with a per-client
+  // counter, so several clients in one process (and other ranks' clients) do
+  // not share a shard sequence. The thread_local cache keeps a thread on the
+  // same queue across calls; it is keyed by client so a thread that serves
+  // two clients gets a distinct index for each.
+  thread_local const LocalShmPSClient* cached_client = nullptr;
+  thread_local uint32_t thread_queue                 = 1;
+  if (cached_client != this) {
+    cached_client = this;
+    thread_queue  = next_thread_queue_.fetch_add(1, std::memory_order_relaxed);
+  }
   return (ready_queue_id_ + thread_queue) % queue_count;
 }
 

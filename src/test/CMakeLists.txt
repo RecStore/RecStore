@@ -596,6 +596,16 @@ set_tests_properties(test_local_shm_ps_client PROPERTIES
     RESOURCE_LOCK local_shm_tests
 )
 
+if(RECSTORE_BUILD_LOCAL_SHM_BENCH)
+    add_executable(bench_local_shm_read_fanout bench_local_shm_read_fanout.cpp)
+    target_link_libraries(bench_local_shm_read_fanout PUBLIC
+        base
+        local_shm_ps_client
+        pthread
+        rt
+    )
+endif()
+
 add_executable(test_op_runtime_support test_op_runtime_support.cpp)
 target_sources(test_op_runtime_support PRIVATE
     ${PROJECT_SOURCE_DIR}/src/framework/common/op_runtime_support.cc
@@ -895,9 +905,11 @@ add_recstore_unittest(
     recstore.unittest.test_embedding_collection
     recstore.unittest.test_embedding_read_path
     recstore.unittest.test_embeddingbag_prefetch_state
+    recstore.unittest.test_kvclient_encode_ids
     recstore.unittest.test_kvclient_native_distributed
     recstore.unittest.test_logical_shard_router
     recstore.unittest.test_prefetch_strict_mode
+    recstore.unittest.test_sharded_client_hash
     recstore.unittest.test_sharded_update_async_lr
     recstore.unittest.test_single_node_exchange
 )

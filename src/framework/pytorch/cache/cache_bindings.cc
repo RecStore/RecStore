@@ -37,6 +37,9 @@ bool enable_gpu_cache_torch(int64_t capacity, int64_t embedding_dim) {
 }
 
 void disable_gpu_cache_torch() {
+  // Write-through is a process-global opt-in owned by the cache; drop it with
+  // the cache so a later run cannot inherit a stale `true`.
+  SetLocalUpdateFlatGpuCacheWriteThrough(false);
 #ifdef RECSTORE_ENABLE_GPU_CACHE
   torch_cache::DisableGpuCache();
 #endif
@@ -93,6 +96,20 @@ int64_t get_gpu_cache_generation_torch() {
   return static_cast<int64_t>(torch_cache::GetGpuCacheGeneration());
 #else
   return 0;
+#endif
+}
+
+std::tuple<int64_t, int64_t> get_gpu_cache_counters_torch() {
+#ifdef RECSTORE_ENABLE_GPU_CACHE
+  return torch_cache::GetGpuCacheCounters();
+#else
+  return {0, 0};
+#endif
+}
+
+void reset_gpu_cache_counters_torch() {
+#ifdef RECSTORE_ENABLE_GPU_CACHE
+  torch_cache::ResetGpuCacheCounters();
 #endif
 }
 
@@ -278,6 +295,8 @@ void RegisterGpuCacheOps(torch::Library& m) {
   m.def("prefill_gpu_cache_no_evict", prefill_gpu_cache_no_evict_torch);
   m.def("contains_gpu_cache", contains_gpu_cache_torch);
   m.def("get_gpu_cache_generation", get_gpu_cache_generation_torch);
+  m.def("get_gpu_cache_counters", get_gpu_cache_counters_torch);
+  m.def("reset_gpu_cache_counters", reset_gpu_cache_counters_torch);
   m.def("invalidate_gpu_cache", invalidate_gpu_cache_torch);
   m.def("invalidate_gpu_cache_with_mask", invalidate_gpu_cache_with_mask_torch);
   m.def("gpu_cache_lookup_flat_assuming_hits",

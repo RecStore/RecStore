@@ -710,7 +710,26 @@ std::int32_t PetPSClient::WaitForStatusWord(
       MaybeProbeShardHealth(qp_index, elapsed_ms);
     }
   }
-  return status->status;
+  const std::int32_t rpc_status = status->status;
+  if (rpc_status == static_cast<std::int32_t>(RpcStatus::kLaneUnhealthy)) {
+    // The server already knows this lane cannot deliver responses. Retire it
+    // now so the next acquire runs the existing rebuild path instead of the
+    // caller waiting for the timeout budget to expire.
+    const std::int64_t waited_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count();
+    MarkLaneDirty(qp_index,
+                  "server_lane_unhealthy",
+                  nullptr,
+                  waited_ms,
+                  /*rebuildable=*/true);
+    throw ShardUnreachableError(
+        "shard " + std::to_string(shard_) +
+        " unreachable: server reports lane " + std::to_string(qp_index) +
+        " unhealthy");
+  }
+  return rpc_status;
 }
 
 PetPSClient::SlotContext& PetPSClient::SlotAt(int qp_index, int slot_in_qp) {

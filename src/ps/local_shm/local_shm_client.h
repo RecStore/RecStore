@@ -7,6 +7,7 @@
 #include <limits>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -59,7 +60,7 @@ struct LocalShmActiveRequestProfile {
 class LocalShmPSClient : public BasePSClient {
 public:
   explicit LocalShmPSClient(json config);
-  ~LocalShmPSClient() override = default;
+  ~LocalShmPSClient() override;
 
   int64_t ExchangeSparseGradientCommit(const std::string& table,
                                        const std::string& payload) override;
@@ -88,6 +89,15 @@ public:
       int64_t embedding_dim,
       LocalShmFlatGetHandle* handle,
       bool want_found = false);
+  // Same as SubmitGetParameterFlat but enqueues on an explicit ready queue, so
+  // one caller can stripe a large read across several server workers.
+  int SubmitGetParameterFlatOnQueue(
+      const base::ConstArray<uint64_t>& keys,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      LocalShmFlatGetHandle* handle,
+      bool want_found,
+      uint32_t ready_queue_id);
   int WaitGetParameterFlat(LocalShmFlatGetHandle* handle);
   void ReleaseGetParameterFlat(LocalShmFlatGetHandle* handle);
   int PutParameter(const base::ConstArray<uint64_t>& keys,
@@ -128,6 +138,38 @@ private:
   };
 
   int AcquireSlot();
+  // Blocking acquire that prefers free queue `free_queue_hint` and falls back
+  // to the other free queues, so a client is never stuck on the empty queue of
+  // a queue-heavy but slot-scarce geometry.
+  int AcquireSlotOnQueue(uint32_t free_queue_hint);
+  // Non-blocking acquire that tries every free queue. Used for the extra slots
+  // of a pipelined read: it must never wait, or concurrent readers could all
+  // hold one slot and deadlock on the next.
+  int TryAcquireSlot(uint32_t free_queue_hint);
+  int SubmitGetParameterFlatInternal(
+      const base::ConstArray<uint64_t>& keys,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      LocalShmFlatGetHandle* handle,
+      bool want_found,
+      uint32_t ready_queue_id,
+      int preacquired_slot);
+  // Chunked get: one slot and one request per chunk, optionally pipelined
+  // across `ready_queue_count()` server workers. `base_queue` is the first
+  // ready queue of the stripes; callers pin it when a background helper must
+  // not drift onto another process's queue.
+  int PipelinedGetParameterFlat(
+      const base::ConstArray<uint64_t>& keys,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      float* values,
+      uint8_t* found,
+      bool want_found,
+      uint32_t base_queue);
+  int64_t GetReadSliceRows(int64_t num_rows,
+                           int64_t embedding_dim,
+                           bool want_found,
+                           bool* parallel) const;
   void ReleaseSlot(uint32_t slot_id);
   // Returns the slot only when the server actually finished this request.
   // After a timeout the server may still be reading the request payload or
@@ -165,7 +207,14 @@ private:
   uint32_t client_id_               = 0;
   uint32_t ready_queue_id_          = 0;
   bool thread_ready_queue_sharding_ = false;
-  uint32_t timeout_ms_              = 30000;
+  // Thread that constructed this client. It always keeps ready_queue_id_ so
+  // rank-to-queue mapping stays deterministic; only extra threads shard.
+  std::thread::id owner_thread_id_ = std::this_thread::get_id();
+  // Per-client counter for extra-thread shard indices. A function-local static
+  // would be shared by every client in the process and shift unrelated
+  // clients (including other ranks) onto each other's queues.
+  mutable std::atomic<uint32_t> next_thread_queue_{1};
+  uint32_t timeout_ms_ = 30000;
   std::unordered_map<std::string, int64_t> table_embedding_dims_;
   std::mutex prefetch_mu_;
   std::unordered_map<uint64_t, std::future<base::RecTensor>> prefetch_map_;

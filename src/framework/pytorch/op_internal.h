@@ -65,6 +65,17 @@ inline torch::Tensor ToCpuTensor(const torch::Tensor& tensor) {
   return tensor.is_cuda() ? tensor.cpu() : tensor;
 }
 
+// Stage the CPU view of a possibly-CUDA tensor for PS transport without
+// touching the caller's tensor. Callers keep the original device tensor to
+// drive per-key GPU cache invalidation while the transport reads this copy.
+// The copy is blocking, so the returned storage stays valid for the caller.
+inline torch::Tensor StageCpuTransportTensor(const torch::Tensor& tensor) {
+  if (!tensor.is_cuda()) {
+    return tensor;
+  }
+  return StageCudaTensorToPinnedCpu(tensor, tensor.scalar_type());
+}
+
 inline std::shared_ptr<KVClientOp> GetConcreteKVClientOp() {
   auto op    = GetKVClientOp();
   auto kv_op = std::dynamic_pointer_cast<KVClientOp>(op);
@@ -86,6 +97,11 @@ std::tuple<torch::Tensor, torch::Tensor> CachedReadTorch(
     int64_t dim,
     bool local    = false,
     bool no_evict = false);
+
+// Process-global opt-in for replaying local flat SGD updates on resident GPU
+// cache rows. Exposed so disabling the cache can clear it, since a stale
+// `true` would otherwise leak into a later run in the same process.
+void SetLocalUpdateFlatGpuCacheWriteThrough(bool enabled);
 
 } // namespace framework
 } // namespace recstore

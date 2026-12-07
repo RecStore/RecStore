@@ -6,8 +6,16 @@ from typing import Optional, Tuple, List, Dict, Any, Callable
 
 from .telemetry import emit as _telemetry_emit
 
-_KEY_TAG_SHIFT = 56
+_KEY_TAG_BITS = 8
+_KEY_TAG_SHIFT = 64 - _KEY_TAG_BITS
+_MAX_KEY_TAG = (1 << _KEY_TAG_BITS) - 1
+_MAX_KEY_ID = (1 << _KEY_TAG_SHIFT) - 1
 _LOCAL_FAST_PATH_BACKENDS = {"local_shm", "hierkv"}
+_TRUTHY_ENV_VALUES = ("1", "true", "TRUE", "yes", "YES")
+
+
+def _env_flag_enabled(name: str) -> bool:
+    return os.getenv(name, "") in _TRUTHY_ENV_VALUES
 
 def report_metric(table: str, uid: str, metric: str, value: float) -> bool:
     return _telemetry_emit(table, uid, metric, value)
@@ -115,8 +123,16 @@ class RecStoreClient:
     ):
         """Register metadata; an explicit backend ID requires backend registration."""
         if backend_table_id is not None:
-            if not isinstance(backend_table_id, int) or isinstance(backend_table_id, bool) or backend_table_id < 0:
-                raise ValueError("backend_table_id must be a non-negative integer")
+            if (
+                not isinstance(backend_table_id, int)
+                or isinstance(backend_table_id, bool)
+                or not 0 <= backend_table_id <= _MAX_KEY_TAG
+            ):
+                raise ValueError(
+                    "backend_table_id must be an integer in "
+                    f"[0, {_MAX_KEY_TAG}]; every table consumes at least one "
+                    "tag in the 8-bit key tag space"
+                )
             if not initialize_backend:
                 raise ValueError("backend_table_id requires initialize_backend=True")
         if name in self._tensor_meta:
@@ -170,8 +186,11 @@ class RecStoreClient:
             table_id = (meta["table_id"] if meta and meta.get("backend_initialized")
                         else self._next_table_id)
         table_id = int(table_id)
-        if table_id < 0:
-            raise ValueError("table_id must be non-negative")
+        if not 0 <= table_id <= _MAX_KEY_TAG:
+            raise ValueError(
+                f"table_id must be in [0, {_MAX_KEY_TAG}]; every table consumes "
+                "at least one tag in the 8-bit key tag space"
+            )
         if meta and (meta["shape"] != (int(num_embeddings), int(embedding_dim))
                 or (meta.get("backend_initialized") and meta["table_id"] != table_id)):
             raise ValueError(f"Cannot change registered backend namespace for '{table_name}'")
@@ -186,13 +205,44 @@ class RecStoreClient:
         )
         if tag < 0:
             return -1
+        if not 0 <= tag <= _MAX_KEY_TAG:
+            raise ValueError(
+                f"Backend assigned tag {tag} to '{table_name}', outside the "
+                f"8-bit key tag range [0, {_MAX_KEY_TAG}]"
+            )
         if meta and meta.get("backend_initialized") and meta["tag"] != tag:
             raise ValueError(f"Backend changed the registered parameter tag for '{table_name}'")
+        self._reject_shared_table_tag(table_name, table_id, tag)
         if table_name in self._tensor_meta:
             self._tensor_meta[table_name]["tag"] = tag
             self._tensor_meta[table_name]["table_id"] = table_id
             self._tensor_meta[table_name]["backend_initialized"] = True
         return tag
+
+    def _reject_shared_table_tag(
+        self, table_name: str, table_id: int, tag: int
+    ) -> None:
+        """Reject two distinct tables resolving to one nonzero key tag.
+
+        Registered IDs reserve the top 8 bits for the tag, so tables with the
+        same tag share one key space and a lookup aimed at one table would
+        silently read the other table's rows. Same-tag aliases of the same
+        ``table_id`` are allowed because they name the same backend table.
+        This runs once at registration, never on the lookup path.
+        """
+        if tag == 0:
+            return
+        for other_name, other_meta in self._tensor_meta.items():
+            if other_name == table_name or not other_meta.get("backend_initialized"):
+                continue
+            if (
+                int(other_meta.get("tag", 0) or 0) == tag
+                and int(other_meta.get("table_id", 0)) != table_id
+            ):
+                raise ValueError(
+                    f"Tables '{other_name}' and '{table_name}' both resolve to "
+                    f"key tag {tag}; their IDs would alias across tables"
+                )
 
     def get_embedding_table_namespace(self, name: str) -> Tuple[int, int]:
         """Return the registered backend table ID and its parameter tag."""
@@ -254,6 +304,17 @@ class RecStoreClient:
                     f"Cannot backfill '{name}' with a mask: it is already "
                     "registered, and this path only writes a new table"
                 )
+
+        # Dense initialization writes raw rows base_offset .. base_offset+rows-1.
+        # Rows past the 56-bit field would be truncated into another table's key
+        # space by the backend, so reject them once here.
+        first_row = int(base_offset)
+        row_end = first_row + int(shape[0])
+        if first_row < 0 or row_end > _MAX_KEY_ID + 1:
+            raise ValueError(
+                f"init_data rows [{first_row}, {row_end}) for '{name}' do not "
+                f"fit the 56-bit raw row space [0, {_MAX_KEY_ID}]"
+            )
 
         if name in self._tensor_meta and backend_table_id is None:
             print(f"Tensor '{name}' already exists. Skipping initialization.")
@@ -515,13 +576,80 @@ class RecStoreClient:
             ids = self._encode_ids(name, ids)
         return ids
 
+    def _has_nonzero_table_tag(self) -> bool:
+        """Return True when any registered table owns a nonzero key tag.
+
+        A tag-0 table shares its key space with the raw 56-bit row field, so a
+        high-bit ID can only alias another table when some table actually
+        carries a nonzero tag. Single-table legacy deployments leave every
+        registered tag at 0 and keep their untagged 64-bit hashed keys.
+        """
+        return any(
+            int(meta.get("tag", 0) or 0) != 0
+            for meta in self._tensor_meta.values()
+        )
+
     def _encode_ids(self, name: str, ids: torch.Tensor) -> torch.Tensor:
+        """OR the table's tag into the top byte of ``ids``.
+
+        The tag keeps tables in separate key spaces, so an ID that already
+        carries a foreign tag must not reach the backend: the OR would build a
+        key that belongs to neither table. CUDA fast path precondition: raw IDs
+        carry tag 0 or already carry this table's tag. ``ids.bitwise_or(tag_bits)``
+        is idempotent for both and stays fully asynchronous, so it cannot detect
+        foreign tags. Set ``RECSTORE_VALIDATE_KEY_TAGS=1`` when callers may pass
+        IDs tagged for a different table.
+
+        Tag-0 tables are migration-sensitive. Historically a single-table
+        ``tag == 0`` deployment accepted arbitrary 64-bit ``int64`` keys
+        (including signed negative values and values ``>= 2**56``), so that
+        mode must keep returning ``ids`` untouched on CPU and CUDA. The 56-bit
+        raw row check only runs when ``RECSTORE_VALIDATE_KEY_TAGS`` is set, or
+        on CPU when some registered table carries a nonzero tag; in the latter
+        multi-table mode a high-bit ID could genuinely alias that table's tag
+        namespace. The check never runs on CUDA without the env flag, keeping
+        the hot path readback-free.
+        """
         meta = self._tensor_meta.get(name)
         tag = int(meta.get("tag", 0) or 0) if meta else 0
-        if tag == 0 or ids.numel() == 0:
+        if ids.numel() == 0:
+            return ids
+        if tag == 0:
+            # Nothing to encode, but a raw row index wider than 56 bits would be
+            # truncated into another row's key once a nonzero-tag table exists.
+            validate = _env_flag_enabled("RECSTORE_VALIDATE_KEY_TAGS") or (
+                ids.device.type == "cpu" and self._has_nonzero_table_tag()
+            )
+            if validate:
+                self._reject_out_of_range_raw_ids(name, ids)
             return ids
         encode_start = time.perf_counter()
-        existing = ids.bitwise_right_shift(_KEY_TAG_SHIFT)
+        # Torch scalars are int64: tags 128..255 would shift past bit 63 and
+        # overflow. Rebuild them as the same two's-complement bit pattern, so
+        # ``tag=128`` becomes ``-128`` (bit 63 set) and ``tag=255`` becomes
+        # ``-1`` (bits 56..63 set).
+        signed_tag = (
+            tag - (1 << _KEY_TAG_BITS)
+            if tag >= (1 << (_KEY_TAG_BITS - 1))
+            else tag
+        )
+        tag_bits = signed_tag << _KEY_TAG_SHIFT
+        if ids.device.type == "cuda" and not _env_flag_enabled(
+            "RECSTORE_VALIDATE_KEY_TAGS"
+        ):
+            # Hot path: OR-ing the tag bits is idempotent for ids that already
+            # carry this tag and stays fully asynchronous (scalar broadcast, no
+            # device scalar tensor, no GPU->CPU readback). It assumes untagged
+            # (tag 0) input or already correctly tagged input; cross-table tags
+            # need RECSTORE_VALIDATE_KEY_TAGS=1.
+            encoded = ids.bitwise_or(tag_bits)
+            self._perf_add(
+                "sparse_encode_ids_ms", (time.perf_counter() - encode_start) * 1e3
+            )
+            return encoded
+        # Right-shifting a negative int64 is arithmetic, so bits 56..63 read
+        # back as -128..-1 for tags 128..255. Mask to the unsigned 8-bit tag.
+        existing = ids.bitwise_right_shift(_KEY_TAG_SHIFT).bitwise_and(_MAX_KEY_TAG)
         if bool((existing == tag).all().item()):
             self._perf_add(
                 "sparse_encode_ids_ms", (time.perf_counter() - encode_start) * 1e3
@@ -531,14 +659,24 @@ class RecStoreClient:
             raise RuntimeError(
                 f"ids for '{name}' already carry tag {existing.unique().tolist()}, expected {tag}"
             )
-        tag_bits = torch.tensor(
-            tag << _KEY_TAG_SHIFT, dtype=ids.dtype, device=ids.device
-        )
         encoded = ids.bitwise_or(tag_bits)
         self._perf_add(
             "sparse_encode_ids_ms", (time.perf_counter() - encode_start) * 1e3
         )
         return encoded
+
+    @staticmethod
+    def _reject_out_of_range_raw_ids(name: str, ids: torch.Tensor) -> None:
+        """Reject row IDs that do not fit the 56-bit untagged field."""
+        low, high = torch.aminmax(ids)
+        low = int(low)
+        high = int(high)
+        if low < 0 or high > _MAX_KEY_ID:
+            raise ValueError(
+                f"ids for '{name}' must be raw row IDs in [0, {_MAX_KEY_ID}]; "
+                f"got [{low}, {high}]. Strip table tags and keep rows inside "
+                "the 56-bit key space."
+            )
 
     def _reject_gpu_cache_reserved_ids(self, ids: torch.Tensor) -> None:
         if ids.numel() == 0:
@@ -788,6 +926,45 @@ class RecStoreClient:
     def set_clear_gpu_cache_after_cpu_update(self, enabled: bool) -> None:
         self._clear_gpu_cache_after_cpu_update = bool(enabled)
 
+    def set_local_update_flat_gpu_cache_write_through(self, enabled: bool) -> None:
+        """Keep resident rows instead of evicting them after local flat updates.
+
+        When enabled, ``local_update_flat`` applies the same
+        ``value -= learning_rate * grad`` to resident cache rows that the
+        server applies to the PS. It is only exact for a unique-key ``SGD``
+        update on a single rank, where the cache row and the PS row start
+        equal and receive the identical increment. Other optimizers,
+        multi-rank deployments and remote updates must keep per-key
+        invalidation, so the caller owns this decision.
+
+        It also requires a single-threaded step: no cache fill may run between
+        ``EmbUpdateCached`` and ``ApplySgdUpdateBestEffortGpuCache``, because a
+        fill that reads the post-update PS row would then receive the same
+        increment a second time. Continuous mode overlaps steps with background
+        fills and must keep per-key invalidation. The same applies to lookahead
+        prefetch: with ``prefetch_depth > 0`` and a non-``direct`` read mode, the
+        prefilled rows are pre-update snapshots that replace resident rows, and
+        write-through never invalidates them. Only ``read_mode == "direct"`` or
+        ``prefetch_depth == 0`` is safe.
+        """
+        setter = getattr(
+            self.ops, "set_local_update_flat_gpu_cache_write_through", None
+        )
+        if not callable(setter):
+            if enabled:
+                raise RuntimeError(
+                    "local_update_flat GPU cache write-through requires a "
+                    "lib_recstore_ops build with GPU cache support"
+                )
+            return
+        setter(bool(enabled))
+
+    def is_local_update_flat_gpu_cache_write_through(self) -> bool:
+        getter = getattr(
+            self.ops, "is_local_update_flat_gpu_cache_write_through", None
+        )
+        return bool(getter()) if callable(getter) else False
+
     def set_prefetch_table_name(self, name: str) -> None:
         if name not in self._tensor_meta:
             raise RuntimeError(f"Tensor '{name}' has not been initialized.")
@@ -834,6 +1011,19 @@ class RecStoreClient:
     def get_gpu_cache_generation(self) -> int:
         """Return a generation that changes whenever the C++ cache is reset."""
         return int(self.ops.get_gpu_cache_generation())
+
+    def get_gpu_cache_counters(self) -> tuple[int, int]:
+        """Return ``(query_rows, missing_rows)`` since the last enable/reset."""
+        counters = getattr(self.ops, "get_gpu_cache_counters", None)
+        if not callable(counters):
+            return (0, 0)
+        rows, missing = counters()
+        return int(rows), int(missing)
+
+    def reset_gpu_cache_counters(self) -> None:
+        reset = getattr(self.ops, "reset_gpu_cache_counters", None)
+        if callable(reset):
+            reset()
 
     def gpu_cache_lookup_flat_assuming_hits(
         self, keys: torch.Tensor, embedding_dim: int
@@ -1032,6 +1222,10 @@ class RecStoreClient:
     ) -> int:
         """Submit an embedding update and return a handle for synchronization.
 
+        CUDA ``ids`` are kept on the device while a native GPU cache is
+        enabled, so the update invalidates only the updated keys instead of
+        clearing the whole cache.
+
         ``learning_rate`` is forwarded to the server so it can reject updates
         whose client rate does not match the server optimizer. 0 means the
         caller does not advertise a rate.
@@ -1040,9 +1234,17 @@ class RecStoreClient:
             raise RuntimeError(f"Tensor '{name}' has not been initialized.")
 
         submit_start = time.perf_counter()
-        ids = self._normalize_ids(ids, name=name)
+        # Keep CUDA ids only when a native GPU cache is resident. The C++ op
+        # stages CPU keys for the transport but forwards the original tensor to
+        # CacheActions, which then invalidates just these keys. CPU keys instead
+        # take the full-cache clear path, and a clear rebuilds the cache
+        # (cudaFree + cudaMalloc + stream sync) on every update step.
+        preserve_ids_device = bool(self._gpu_cache_enabled) and ids.device.type == "cuda"
+        ids = self._normalize_ids(
+            ids, preserve_device=preserve_ids_device, name=name
+        )
         ids_done = time.perf_counter()
-        grads = self._normalize_grads(grads)
+        grads = self._normalize_grads(grads, preserve_device=preserve_ids_device)
         grads_done = time.perf_counter()
 
         handle = self._next_async_handle

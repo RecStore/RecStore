@@ -47,11 +47,15 @@ public:
   void Stop();
   // Call after requests finish for a consistent live-allocation snapshot.
   std::string ExtraResultFields() const;
+  // Effective CachePS thread count chosen by Init() after reconciling
+  // cache_ps.num_threads with local_shm.ready_queue_count.
+  uint32_t cache_ps_num_threads() const { return cache_ps_num_threads_; }
 
 private:
   json local_config_;
   std::unique_ptr<LocalShmRegion> region_;
   std::shared_ptr<::CachePS> cache_ps_;
+  uint32_t cache_ps_num_threads_ = 0;
   std::vector<std::unique_ptr<LocalShmStoreRuntime>> runtimes_;
   std::vector<std::thread> worker_threads_;
 };

@@ -147,6 +147,79 @@ TEST(AdamWTest, MatchesTwoStepBiasCorrectedFormulaAndPersistsState) {
       2.0f);
 }
 
+TEST(AdamWTest, VectorizedWideRowsMatchTheScalarFormula) {
+  constexpr float learning_rate   = 0.001f;
+  constexpr float beta1           = 0.9f;
+  constexpr float beta2           = 0.98f;
+  constexpr float epsilon         = 1e-8f;
+  constexpr float weight_decay    = 0.1f;
+  constexpr int64_t embedding_dim = 19; // AVX2 body + scalar tail
+  constexpr int rows              = 2;
+
+  InMemoryKV kv;
+  const std::vector<uint64_t> keys{7, 9};
+  std::vector<std::vector<float>> initial(
+      rows, std::vector<float>(embedding_dim));
+  for (int row = 0; row < rows; ++row) {
+    for (int64_t col = 0; col < embedding_dim; ++col) {
+      initial[row][col] =
+          0.05f * static_cast<float>(row + 1) * static_cast<float>(col) - 0.7f;
+    }
+    kv.Put(keys[row],
+           std::string(reinterpret_cast<const char*>(initial[row].data()),
+                       initial[row].size() * sizeof(float)),
+           0);
+  }
+
+  AdamW optimizer(learning_rate, beta1, beta2, epsilon, weight_decay);
+  optimizer.Init({"table"}, EmbeddingTableConfig{16, embedding_dim}, &kv);
+
+  std::vector<std::vector<float>> grads(
+      2, std::vector<float>(rows * embedding_dim));
+  for (int step = 0; step < 2; ++step) {
+    for (int row = 0; row < rows; ++row) {
+      for (int64_t col = 0; col < embedding_dim; ++col) {
+        grads[step][row * embedding_dim + col] =
+            static_cast<float>(step + 1) * 0.01f *
+                static_cast<float>((col * 3 + row) % 7) -
+            0.03f;
+      }
+    }
+    optimizer.UpdateFlat(
+        "table", keys, grads[step].data(), rows, embedding_dim, 0);
+  }
+
+  std::vector<std::vector<float>> moment1(
+      rows, std::vector<float>(embedding_dim));
+  std::vector<std::vector<float>> moment2(
+      rows, std::vector<float>(embedding_dim));
+  std::vector<std::vector<float>> expected = initial;
+  for (int step = 1; step <= 2; ++step) {
+    const float bias1 = 1.0f - std::pow(beta1, static_cast<float>(step));
+    const float bias2 = 1.0f - std::pow(beta2, static_cast<float>(step));
+    for (int row = 0; row < rows; ++row) {
+      for (int64_t col = 0; col < embedding_dim; ++col) {
+        const float grad  = grads[step - 1][row * embedding_dim + col];
+        moment1[row][col] = beta1 * moment1[row][col] + (1.0f - beta1) * grad;
+        moment2[row][col] =
+            beta2 * moment2[row][col] + (1.0f - beta2) * grad * grad;
+        expected[row][col] =
+            (1.0f - learning_rate * weight_decay) * expected[row][col] -
+            learning_rate * (moment1[row][col] / bias1) /
+                (std::sqrt(moment2[row][col] / bias2) + epsilon);
+      }
+    }
+  }
+
+  for (int row = 0; row < rows; ++row) {
+    const auto actual = kv.ReadFloats(keys[row]);
+    ASSERT_EQ(actual.size(), expected[row].size());
+    for (size_t col = 0; col < actual.size(); ++col) {
+      EXPECT_NEAR(actual[col], expected[row][col], 1e-5);
+    }
+  }
+}
+
 TEST(AdamWTest, KeepsTablesWithDistinctIdsInSeparateKeySpaces) {
   constexpr int64_t embedding_dim = 2;
   constexpr uint64_t key          = 7;

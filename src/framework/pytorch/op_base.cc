@@ -65,8 +65,8 @@ void emb_update_table_torch(const std::string& table_name,
     return;
   }
 
-  torch::Tensor cpu_keys  = ToCpuTensor(keys);
-  torch::Tensor cpu_grads = ToCpuTensor(grads);
+  torch::Tensor cpu_keys  = StageCpuTransportTensor(keys);
+  torch::Tensor cpu_grads = StageCpuTransportTensor(grads);
 
   base::RecTensor rec_keys  = ToRecTensor(cpu_keys, base::DataType::UINT64);
   base::RecTensor rec_grads = ToRecTensor(cpu_grads, base::DataType::FLOAT32);
@@ -88,9 +88,12 @@ int64_t emb_update_async_torch(const std::string& table_name,
   TORCH_CHECK(learning_rate >= 0.0, "learning_rate must be non-negative");
   CheckRows(keys, grads);
 
-  torch::Tensor cpu_keys   = ToCpuTensor(keys);
-  torch::Tensor cpu_grads  = ToCpuTensor(grads);
-  auto kv_op               = GetConcreteKVClientOp();
+  torch::Tensor cpu_keys  = StageCpuTransportTensor(keys);
+  torch::Tensor cpu_grads = StageCpuTransportTensor(grads);
+  auto kv_op              = GetConcreteKVClientOp();
+  // CacheActions keeps a shallow torch::Tensor copy of `keys`, which the
+  // async update may read after this call returns. Callers of update_async
+  // must not mutate `keys` in place before the matching wait_update.
   const uint64_t update_id = kv_op->EmbUpdateAsync(
       table_name,
       ToRecTensor(cpu_keys, base::DataType::UINT64),

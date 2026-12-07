@@ -4834,3 +4834,778 @@ TEST_F(StaticLayoutValueTest, FailedLaterSsdBatchReleasesEarlierAllocations) {
     EXPECT_EQ(actual, value);
   }
 }
+
+// ── Batched static-layout I/O and tiered batch writes ───────────────────────
+
+namespace {
+
+ssd_layout::Artifact ChainArtifact(size_t rows, uint32_t row_size) {
+  ssd_layout::Artifact artifact;
+  artifact.strategy    = ssd_layout::Strategy::kBandana;
+  artifact.page_size   = PAGE_SIZE;
+  artifact.row_size    = row_size;
+  const uint32_t slots = PAGE_SIZE / row_size;
+  artifact.keys.resize(rows);
+  artifact.copies.resize(rows);
+  for (size_t i = 0; i < rows; ++i) {
+    artifact.keys[i]   = i;
+    artifact.copies[i] = {{static_cast<uint64_t>(i / slots),
+                           static_cast<uint32_t>((i % slots) * row_size)}};
+  }
+  return artifact;
+}
+
+// Straightforward greedy set cover, used only to check the optimized page
+// selection count against the original algorithm.
+size_t ReferencePageReads(const ssd_layout::Artifact& artifact,
+                          const std::vector<uint64_t>& handles) {
+  std::vector<char> done(handles.size(), 1);
+  std::vector<const std::vector<ssd_layout::Location>*> copies(
+      handles.size(), nullptr);
+  size_t remaining = 0;
+  for (size_t i = 0; i < handles.size(); ++i) {
+    if (handles[i] == kValueHandleNone)
+      continue;
+    const uint64_t key = handles[i] - 1;
+    const auto found =
+        std::lower_bound(artifact.keys.begin(), artifact.keys.end(), key);
+    if (found == artifact.keys.end() || *found != key)
+      throw std::invalid_argument("unmapped key");
+    copies[i] = &artifact.copies[found - artifact.keys.begin()];
+    done[i]   = 0;
+    ++remaining;
+  }
+  size_t reads = 0;
+  while (remaining > 0) {
+    std::unordered_map<uint64_t, uint32_t> cover;
+    for (size_t i = 0; i < handles.size(); ++i)
+      if (!done[i])
+        for (const auto& copy : *copies[i])
+          ++cover[copy.page_id];
+    uint64_t best_page  = UINT64_MAX;
+    uint32_t best_cover = 0;
+    for (const auto& item : cover)
+      if (item.second > best_cover ||
+          (item.second == best_cover && item.first < best_page)) {
+        best_page  = item.first;
+        best_cover = item.second;
+      }
+    ++reads;
+    for (size_t i = 0; i < handles.size(); ++i) {
+      if (done[i])
+        continue;
+      for (const auto& copy : *copies[i])
+        if (copy.page_id == best_page) {
+          done[i] = 1;
+          --remaining;
+          break;
+        }
+    }
+  }
+  return reads;
+}
+
+class CountingSsdValueStore : public SsdValueStore {
+public:
+  using SsdValueStore::SsdValueStore;
+  void Write(uint64_t handle, const void* data, size_t size) override {
+    ++writes;
+    SsdValueStore::Write(handle, data, size);
+  }
+  void BatchWrite(const std::vector<uint64_t>& handles,
+                  const std::vector<WriteSpec>& specs) override {
+    ++batch_writes;
+    SsdValueStore::BatchWrite(handles, specs);
+  }
+  std::atomic<uint64_t> writes{0}, batch_writes{0};
+};
+
+class CountingStaticValueStore : public SsdStaticLayoutValueStore {
+public:
+  using SsdStaticLayoutValueStore::SsdStaticLayoutValueStore;
+  void Write(uint64_t handle, const void* data, size_t size) override {
+    ++writes;
+    SsdStaticLayoutValueStore::Write(handle, data, size);
+  }
+  void BatchWrite(const std::vector<uint64_t>& handles,
+                  const std::vector<WriteSpec>& specs) override {
+    ++batch_writes;
+    SsdStaticLayoutValueStore::BatchWrite(handles, specs);
+  }
+  std::atomic<uint64_t> writes{0}, batch_writes{0};
+};
+
+// Blocks one SSD allocation so a test can retire a key while the CLOCK batch
+// holds its shard lock, then makes the next allocation throw.
+class BlockingAllocValueStore : public SsdValueStore {
+public:
+  using SsdValueStore::SsdValueStore;
+  uint64_t Alloc(size_t size) override {
+    if (block_next_.exchange(false)) {
+      entered_.store(true, std::memory_order_release);
+      while (!release_.load(std::memory_order_acquire))
+        std::this_thread::yield();
+      throw_next_.store(true, std::memory_order_relaxed);
+    } else if (throw_next_.exchange(false, std::memory_order_relaxed)) {
+      throw std::runtime_error("injected CLOCK allocation failure");
+    }
+    return SsdValueStore::Alloc(size);
+  }
+  std::atomic<bool> block_next_{false}, entered_{false}, release_{false};
+  std::atomic<bool> throw_next_{false};
+};
+
+} // namespace
+
+TEST_F(StaticLayoutValueTest, BatchReadMatchesGreedyPageSelection) {
+  for (const bool replicated : {false, true}) {
+    auto artifact = replicated ? MaxEmbed() : Bandana();
+    auto store    = std::make_unique<SsdStaticLayoutValueStore>(
+        Config(Save(artifact), replicated ? "maxembed" : "bandana"));
+    const std::vector<std::string> values{
+        "aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff"};
+    std::vector<uint64_t> handles;
+    std::vector<ValueStore::WriteSpec> specs;
+    for (size_t i = 0; i < values.size(); ++i) {
+      handles.push_back(i + 1);
+      specs.push_back({values[i].data(), values[i].size()});
+    }
+    store->BatchWrite(handles, specs);
+    const std::vector<uint64_t> query{
+        1, 2, 3, 4, 5, 6, kValueHandleNone, 1, 2, 6, 6};
+    std::vector<ValueStore::ReadResult> results;
+    store->ResetStats();
+    store->BatchRead(query, results);
+    ASSERT_EQ(results.size(), query.size());
+    for (size_t i = 0; i < query.size(); ++i) {
+      if (query[i] == kValueHandleNone) {
+        EXPECT_TRUE(results[i].data.empty());
+      } else {
+        EXPECT_EQ(std::string(results[i].data.begin(), results[i].data.end()),
+                  values[query[i] - 1]);
+      }
+    }
+    const auto stats = store->stats();
+    EXPECT_EQ(stats.page_reads, ReferencePageReads(artifact, query));
+    EXPECT_EQ(stats.requested_rows, 10U);
+    EXPECT_EQ(stats.effective_rows, 10U);
+    EXPECT_EQ(stats.payload_read_bytes, 40U);
+    EXPECT_EQ(stats.bytes_read, stats.page_reads * PAGE_SIZE);
+  }
+}
+
+TEST_F(StaticLayoutValueTest, MaxEmbedSamePageReplicasDoNotDoubleCountCover) {
+  // Row 0 has two replicas on page 0 and one on page 1; row 1 has replicas on
+  // pages 1 and 2. Counting row 0 twice for page 0 would tie page 0 with the
+  // genuinely better page 1 (which also covers row 1) and force a second read.
+  ssd_layout::Artifact artifact;
+  artifact.strategy  = ssd_layout::Strategy::kMaxEmbed;
+  artifact.page_size = PAGE_SIZE;
+  artifact.row_size  = 4;
+  artifact.keys      = {0, 1};
+  artifact.copies    = {{{0, 0}, {0, 4}, {1, 0}}, {{1, 4}, {2, 0}}};
+  auto store         = std::make_unique<SsdStaticLayoutValueStore>(
+      Config(Save(artifact), "maxembed"));
+  const std::string first = "aaaa", second = "bbbb";
+  store->BatchWrite(
+      {1, 2}, {{first.data(), first.size()}, {second.data(), second.size()}});
+  store->ResetStats();
+  std::vector<ValueStore::ReadResult> results;
+  store->BatchRead({1, 2}, results);
+  ASSERT_EQ(results.size(), 2U);
+  EXPECT_EQ(std::string(results[0].data.begin(), results[0].data.end()), first);
+  EXPECT_EQ(std::string(results[1].data.begin(), results[1].data.end()),
+            second);
+  const auto stats = store->stats();
+  EXPECT_EQ(stats.requested_rows, 2U);
+  EXPECT_EQ(stats.effective_rows, 2U);
+  EXPECT_EQ(stats.page_reads, 1U);
+  EXPECT_EQ(stats.bytes_read, PAGE_SIZE);
+  EXPECT_EQ(stats.payload_read_bytes, 8U);
+}
+
+TEST_F(StaticLayoutValueTest, BatchReadAndWriteCrossIoWindows) {
+  constexpr size_t kPages = 300;
+  constexpr size_t kRows  = kPages * (PAGE_SIZE / 512);
+  auto artifact           = ChainArtifact(kRows, 512);
+  auto config             = Config(Save(artifact), "bandana");
+  config.json_config_["value"]["default_value_size_hint"] = 512;
+  auto store = std::make_unique<SsdStaticLayoutValueStore>(config);
+
+  std::vector<std::array<char, 512>> payloads(kRows);
+  std::vector<uint64_t> keys(kRows);
+  std::vector<ValueStore::WriteSpec> specs;
+  specs.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    payloads[i].fill(static_cast<char>('a' + i % 26));
+    payloads[i][1] = static_cast<char>(i % 251);
+    keys[i]        = i;
+    specs.push_back({payloads[i].data(), payloads[i].size()});
+  }
+  const auto handles = store->BatchAllocAndWrite(keys, specs);
+  ASSERT_EQ(handles.size(), kRows);
+  EXPECT_EQ(store->stats().page_writes, kPages);
+
+  g_read_entries.store(0);
+  std::vector<ValueStore::ReadResult> all;
+  store->ResetStats();
+  store->BatchRead(handles, all);
+  // The 300 selected pages span two bounded I/O windows, and every page is
+  // still read exactly once.
+  EXPECT_EQ(g_read_entries.load(), kPages);
+  EXPECT_EQ(store->stats().page_reads, kPages);
+  for (size_t i = 0; i < kRows; ++i) {
+    ASSERT_EQ(all[i].data.size(), 512U);
+    EXPECT_EQ(std::memcmp(all[i].data.data(), payloads[i].data(), 512), 0);
+  }
+
+  // Duplicate handles keep the last write; a partial-page update preserves
+  // the neighboring row on the same 4 KiB page.
+  const std::string first(512, '1'), second(512, '2'), third(512, '3');
+  const uint64_t row0 = handles[0], row1 = handles[1], row2 = handles[2];
+  store->BatchWrite(
+      {row0, row0, row1},
+      {{first.data(), first.size()},
+       {second.data(), second.size()},
+       {third.data(), third.size()}});
+  std::vector<ValueStore::ReadResult> patched;
+  store->BatchRead({row0, row1, row2}, patched);
+  EXPECT_EQ(std::string(patched[0].data.begin(), patched[0].data.end()),
+            second);
+  EXPECT_EQ(std::string(patched[1].data.begin(), patched[1].data.end()), third);
+  EXPECT_EQ(std::memcmp(patched[2].data.data(), payloads[2].data(), 512), 0);
+
+  const std::string only(512, 'z');
+  store->BatchWrite({row0}, {{only.data(), only.size()}});
+  store->BatchRead({row0, row1}, patched);
+  EXPECT_EQ(std::string(patched[0].data.begin(), patched[0].data.end()), only);
+  EXPECT_EQ(std::string(patched[1].data.begin(), patched[1].data.end()), third);
+}
+
+TEST_F(StaticLayoutValueTest, ConcurrentBatchReadWriteDoesNotTear) {
+  constexpr size_t kRows = 64;
+  auto artifact          = ChainArtifact(kRows, 512);
+  auto config            = Config(Save(artifact), "bandana");
+  config.json_config_["value"]["default_value_size_hint"] = 512;
+  auto store = std::make_unique<SsdStaticLayoutValueStore>(config);
+  std::vector<uint64_t> handles(kRows);
+  std::vector<ValueStore::WriteSpec> specs;
+  std::vector<std::string> seeds(kRows, std::string(512, 'i'));
+  for (size_t i = 0; i < kRows; ++i) {
+    handles[i] = i + 1;
+    specs.push_back({seeds[i].data(), seeds[i].size()});
+  }
+  store->BatchWrite(handles, specs);
+
+  std::atomic<bool> start{false}, failed{false};
+  std::vector<std::thread> threads;
+  for (unsigned tid = 0; tid < 2; ++tid) {
+    threads.emplace_back([&, tid] {
+      while (!start.load())
+        std::this_thread::yield();
+      for (int round = 0; round < 2000; ++round) {
+        std::vector<uint64_t> batch;
+        std::vector<ValueStore::WriteSpec> writes;
+        std::string value(512, static_cast<char>('A' + (round + tid) % 26));
+        for (size_t row = tid; row < kRows; row += 2) {
+          batch.push_back(handles[row]);
+          writes.push_back({value.data(), value.size()});
+        }
+        store->BatchWrite(batch, writes);
+      }
+    });
+  }
+  for (unsigned tid = 0; tid < 2; ++tid) {
+    threads.emplace_back([&] {
+      while (!start.load())
+        std::this_thread::yield();
+      for (int round = 0; round < 4000; ++round) {
+        std::vector<uint64_t> query;
+        for (size_t row = 0; row < kRows; ++row)
+          if ((row + round) % 3 == 0)
+            query.push_back(handles[row]);
+        std::vector<ValueStore::ReadResult> results;
+        store->BatchRead(query, results);
+        for (const auto& result : results) {
+          if (result.data.size() != 512 ||
+              !std::all_of(result.data.begin(), result.data.end(), [&](char c) {
+                return c == result.data[0];
+              }))
+            failed.store(true);
+        }
+      }
+    });
+  }
+  start.store(true);
+  for (auto& thread : threads)
+    thread.join();
+  EXPECT_FALSE(failed.load());
+  std::vector<ValueStore::ReadResult> final_rows;
+  store->BatchRead(handles, final_rows);
+  for (const auto& row : final_rows) {
+    ASSERT_EQ(row.data.size(), 512U);
+    EXPECT_TRUE(std::all_of(row.data.begin(), row.data.end(), [&](char c) {
+      return c == row.data[0];
+    }));
+  }
+}
+
+TEST_F(StaticLayoutValueTest, TieredClockBatchWriteMixedTiersAndGrowth) {
+  auto config = ClockConfig(root_, "clock-mixed-batch", 1);
+  DramValueStore dram(config);
+  SsdValueStore ssd(config);
+  // Derive the slab capacity so the budget admits exactly two residents while
+  // the remaining keys spill to SSD, independent of the allocator's rounding.
+  auto probe_config = config;
+  probe_config.json_config_["value"]["path"] =
+      (root_ / "clock-mixed-batch-probe2").string();
+  DramValueStore probe(probe_config);
+  const uint64_t probe_handle = probe.Alloc(kCachedValueSize);
+  const size_t slot_capacity  = probe.SlotCapacity(probe_handle);
+  TieredClockValueStore store(&dram, &ssd, slot_capacity * 2, 1, 2);
+
+  std::vector<uint64_t> handles;
+  std::vector<std::string> seeds;
+  seeds.reserve(6);
+  for (uint64_t key = 0; key < 6; ++key) {
+    seeds.emplace_back(kCachedValueSize, static_cast<char>('a' + key));
+    handles.push_back(
+        store.AllocAndWrite(key, seeds.back().data(), seeds.back().size()));
+  }
+  const auto resident = store.ExtraResultFields();
+  EXPECT_GT(TieredField(resident, "tiered_dram_live_allocs"), 0);
+  EXPECT_GT(TieredField(resident, "tiered_ssd_live_allocs"), 0)
+      << "slot_capacity=" << slot_capacity << " limit=" << slot_capacity * 2
+      << " handles=" << handles.size();
+
+  std::vector<std::string> updates;
+  updates.reserve(handles.size());
+  std::vector<ValueStore::WriteSpec> specs;
+  specs.reserve(handles.size() + 2);
+  for (size_t i = 0; i < handles.size(); ++i) {
+    updates.emplace_back(kCachedValueSize, static_cast<char>('A' + i));
+    specs.push_back({updates.back().data(), updates.back().size()});
+  }
+  // Append a duplicate handle and a none handle; only the last write counts.
+  std::vector<uint64_t> batch = handles;
+  batch.push_back(handles[0]);
+  batch.push_back(kValueHandleNone);
+  const std::string duplicate(kCachedValueSize, 'Z');
+  const std::string ignored(kCachedValueSize, '?');
+  specs.push_back({duplicate.data(), duplicate.size()});
+  specs.push_back({ignored.data(), ignored.size()});
+  store.BatchWrite(batch, specs);
+
+  std::vector<ValueStore::ReadResult> results;
+  store.BatchRead(handles, results);
+  for (size_t i = 0; i < handles.size(); ++i) {
+    const std::string expected = i == 0 ? duplicate : updates[i];
+    EXPECT_EQ(std::string(results[i].data.begin(), results[i].data.end()),
+              expected);
+  }
+
+  const std::string grown(1500, 'G');
+  store.BatchWrite({handles[1]}, {{grown.data(), grown.size()}});
+  std::string actual;
+  store.ReadValue(handles[1], actual);
+  EXPECT_EQ(actual, grown);
+  EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_live_allocs"), 6);
+  EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_clock_failures"), 0);
+}
+
+TEST_F(StaticLayoutValueTest, TieredClockBatchWriteCountsStaleHandles) {
+  auto config = ClockConfig(root_, "clock-stale-handles", 1);
+  DramValueStore dram(config);
+  SsdValueStore ssd(config);
+  TieredClockValueStore store(&dram, &ssd, 0, 1, 2);
+  const std::string seed(kCachedValueSize, 'a');
+  const uint64_t retired = store.AllocAndWrite(0, seed.data(), seed.size());
+  const uint64_t live    = store.AllocAndWrite(1, seed.data(), seed.size());
+  ASSERT_NE(retired, kValueHandleNone);
+  ASSERT_NE(live, kValueHandleNone);
+  EXPECT_EQ(store.batch_write_stale_skips(), 0U);
+  store.Free(retired);
+  // A slot in a chunk that was never allocated also resolves to no entry, the
+  // same way a handle from a previous process lifetime would.
+  const uint64_t unallocated = (uint64_t{1} << 32) | ((uint64_t{3} << 16) + 7);
+  const std::string updated(kCachedValueSize, 'b');
+  store.BatchWrite({retired, live, unallocated},
+                   {{updated.data(), updated.size()},
+                    {updated.data(), updated.size()},
+                    {updated.data(), updated.size()}});
+  EXPECT_EQ(store.batch_write_stale_skips(), 2U);
+  std::string actual;
+  store.ReadValue(live, actual);
+  EXPECT_EQ(actual, updated);
+  EXPECT_NE(
+      store.ExtraResultFields().find("tiered_clock_batch_write_stale_skips=2"),
+      std::string::npos);
+}
+
+TEST_F(StaticLayoutValueTest, TieredClockBatchAllocRollsBackCrossPassCreate) {
+  auto config = ClockConfig(root_, "clock-cross-pass-rollback", 1);
+  DramValueStore dram(config);
+  BlockingAllocValueStore ssd(config);
+  TieredClockValueStore store(&dram, &ssd, 0, 1, 2);
+  const std::string seed(kCachedValueSize, 's');
+  const uint64_t existing = store.AllocAndWrite(0, seed.data(), seed.size());
+  ASSERT_NE(existing, kValueHandleNone);
+
+  ssd.block_next_.store(true);
+  const std::vector<uint64_t> keys{0, 1};
+  const std::string payload(kCachedValueSize, 'n');
+  const std::vector<ValueStore::WriteSpec> specs(
+      keys.size(), ValueStore::WriteSpec{payload.data(), payload.size()});
+  std::atomic<bool> threw{false}, free_started{false};
+  std::thread batch([&] {
+    try {
+      store.BatchAllocAndWrite(keys, specs);
+    } catch (const std::runtime_error&) {
+      threw.store(true);
+    }
+  });
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (!ssd.entered_.load() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  ASSERT_TRUE(ssd.entered_.load());
+  // Retire the pre-existing key while the batch holds the shard lock. Free
+  // takes the entry lock first and then waits for the shard lock, so once the
+  // batch resumes it must observe a stale handle and start a second pass.
+  std::thread freer([&] {
+    free_started.store(true);
+    store.Free(existing);
+  });
+  while (!free_started.load())
+    std::this_thread::yield();
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  ssd.release_.store(true);
+  batch.join();
+  freer.join();
+  ASSERT_TRUE(threw.load()) << "injected allocation failure did not propagate";
+  // The entry created for key 1 in the first pass is only reachable through
+  // created_handle, so the retry pass must retire it as well.
+  EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_live_allocs"), 0);
+  const uint64_t recovered = store.AllocAndWrite(1, seed.data(), seed.size());
+  ASSERT_NE(recovered, kValueHandleNone);
+  std::string actual;
+  store.ReadValue(recovered, actual);
+  EXPECT_EQ(actual, seed);
+  EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_live_allocs"), 1);
+}
+
+TEST_F(StaticLayoutValueTest, TieredClockBatchAllocUsesOneSsdBatchWrite) {
+  // Plain SSD backing: every keyed allocation must land in one batch write.
+  {
+    auto config = ClockConfig(root_, "clock-plain-batch", 1);
+    DramValueStore dram(config);
+    CountingSsdValueStore ssd(config);
+    TieredClockValueStore store(&dram, &ssd, 0, 1, 2);
+    const std::string first(512, 'a'), second(512, 'b'), last(512, 'c');
+    const std::vector<uint64_t> keys{0, 1, 0, 2};
+    const std::vector<ValueStore::WriteSpec> specs{
+        {first.data(), first.size()},
+        {second.data(), second.size()},
+        {last.data(), last.size()},
+        {first.data(), first.size()}};
+    const auto handles = store.BatchAllocAndWrite(keys, specs);
+    ASSERT_EQ(handles.size(), keys.size());
+    EXPECT_EQ(handles[0], handles[2]);
+    EXPECT_NE(handles[0], handles[1]);
+    EXPECT_EQ(ssd.writes.load(), 0U);
+    EXPECT_EQ(ssd.batch_writes.load(), 1U);
+    std::vector<ValueStore::ReadResult> results;
+    store.BatchRead({handles[0], handles[1], handles[3]}, results);
+    EXPECT_EQ(std::string(results[0].data.begin(), results[0].data.end()),
+              last);
+    EXPECT_EQ(std::string(results[1].data.begin(), results[1].data.end()),
+              second);
+    EXPECT_EQ(std::string(results[2].data.begin(), results[2].data.end()),
+              first);
+  }
+
+  // Fixed static layout: the same batching must work through the pinned map.
+  {
+    auto config = Config(Save(Bandana()), "bandana");
+    config.json_config_["value"]["dram_allocator"] = {
+        {"type", "PERSIST_LOOP_SLAB"},
+        {"capacity_bytes", 1 << 20},
+        {"path", (root_ / "static-batch-dram").string()}};
+    DramValueStore dram(config);
+    CountingStaticValueStore ssd(config);
+    TieredClockValueStore store(&dram, &ssd, 0, 1, 2);
+    const std::string first = "aaaa", second = "bbbb", last = "cccc";
+    const std::vector<uint64_t> keys{0, 1, 0, 2};
+    const std::vector<ValueStore::WriteSpec> specs{
+        {first.data(), first.size()},
+        {second.data(), second.size()},
+        {last.data(), last.size()},
+        {first.data(), first.size()}};
+    const auto handles = store.BatchAllocAndWrite(keys, specs);
+    ASSERT_EQ(handles.size(), keys.size());
+    EXPECT_EQ(handles[0], handles[2]);
+    EXPECT_EQ(ssd.writes.load(), 0U);
+    EXPECT_EQ(ssd.batch_writes.load(), 1U);
+    std::vector<ValueStore::ReadResult> results;
+    store.BatchRead(handles, results);
+    EXPECT_EQ(std::string(results[0].data.begin(), results[0].data.end()),
+              last);
+    EXPECT_EQ(std::string(results[1].data.begin(), results[1].data.end()),
+              second);
+    EXPECT_EQ(std::string(results[2].data.begin(), results[2].data.end()),
+              last);
+    EXPECT_EQ(std::string(results[3].data.begin(), results[3].data.end()),
+              first);
+  }
+}
+
+TEST_F(StaticLayoutValueTest, TieredClockConcurrentBatchApisNoDeadlock) {
+  auto config = ClockConfig(root_, "clock-concurrent-batch", 4, 512, true);
+  config.json_config_["value"]["tiering"]["cache_shards"]         = 4;
+  config.json_config_["value"]["tiering"]["promote_min_misses"]   = 1;
+  config.json_config_["value"]["tiering"]["clock_async_exchange"] = true;
+  HybridValueStore store(config);
+
+  constexpr uint64_t kKeys = 24;
+  std::vector<uint64_t> handles(kKeys);
+  for (uint64_t key = 0; key < kKeys; ++key) {
+    const std::string value(512, static_cast<char>('a' + key));
+    handles[key] = store.AllocAndWrite(key, value.data(), value.size());
+  }
+  std::vector<uint64_t> batch_keys(12);
+  for (uint64_t i = 0; i < batch_keys.size(); ++i)
+    batch_keys[i] = 100 + i;
+
+  std::atomic<bool> start{false}, failed{false};
+  std::vector<std::thread> threads;
+  threads.emplace_back([&] {
+    while (!start.load())
+      std::this_thread::yield();
+    for (int round = 0; round < 400; ++round) {
+      const std::string value(512, static_cast<char>('A' + round % 26));
+      std::vector<uint64_t> batch;
+      std::vector<ValueStore::WriteSpec> specs;
+      for (size_t i = 0; i < handles.size(); i += 2) {
+        batch.push_back(handles[i]);
+        specs.push_back({value.data(), value.size()});
+      }
+      store.BatchWrite(batch, specs);
+    }
+  });
+  threads.emplace_back([&] {
+    while (!start.load())
+      std::this_thread::yield();
+    for (int round = 0; round < 200; ++round) {
+      const std::string value(512, static_cast<char>('a' + round % 26));
+      std::vector<ValueStore::WriteSpec> specs(
+          batch_keys.size(), {value.data(), value.size()});
+      store.BatchAllocAndWrite(batch_keys, specs);
+    }
+  });
+  for (unsigned tid = 0; tid < 2; ++tid) {
+    threads.emplace_back([&] {
+      while (!start.load())
+        std::this_thread::yield();
+      for (int round = 0; round < 600; ++round) {
+        std::vector<uint64_t> query;
+        for (size_t i = 0; i < handles.size(); ++i)
+          if ((i + round) % 3 == 0)
+            query.push_back(handles[i]);
+        std::vector<ValueStore::ReadResult> results;
+        store.BatchRead(query, results);
+        for (const auto& result : results) {
+          if (result.data.size() != 512 ||
+              !std::all_of(result.data.begin(), result.data.end(), [&](char c) {
+                return c == result.data[0];
+              }))
+            failed.store(true);
+        }
+        std::vector<char> flat(handles.size() * 512);
+        uint64_t missing = 0;
+        if (!store.ReadFlatFixedRows(
+                handles.data(), handles.size(), flat.data(), 512, &missing) ||
+            missing != 0)
+          failed.store(true);
+        for (size_t i = 0; i < handles.size(); ++i) {
+          const char* row = flat.data() + i * 512;
+          if (!std::all_of(row, row + 512, [&](char c) { return c == row[0]; }))
+            failed.store(true);
+        }
+      }
+    });
+  }
+  start.store(true);
+  for (auto& thread : threads)
+    thread.join();
+  EXPECT_FALSE(failed.load());
+  EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_clock_failures"), 0);
+  EXPECT_GT(TieredField(store.ExtraResultFields(), "tiered_clock_demotions"),
+            0);
+  for (uint64_t key = 0; key < kKeys; ++key) {
+    std::string actual;
+    store.ReadValue(handles[key], actual);
+    ASSERT_EQ(actual.size(), 512U);
+    EXPECT_TRUE(std::all_of(actual.begin(), actual.end(), [&](char c) {
+      return c == actual[0];
+    }));
+  }
+}
+
+TEST_F(StaticLayoutValueTest,
+       ConcurrentMaxEmbedBatchWriteReplicasStayCoherent) {
+  // Place replica 0 of each row in window 0 (pages 0..259) and replica 1 in a
+  // later window (pages 260..519) so releasing locks between windows would let
+  // two concurrent writers leave the two physical replicas permanently
+  // diverged.
+  constexpr size_t kRows = 260;
+  ssd_layout::Artifact artifact;
+  artifact.strategy  = ssd_layout::Strategy::kMaxEmbed;
+  artifact.page_size = PAGE_SIZE;
+  artifact.row_size  = 512;
+  artifact.keys.resize(kRows);
+  artifact.copies.resize(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    artifact.keys[i]   = i;
+    artifact.copies[i] = {
+        {static_cast<uint64_t>(i), 0}, {static_cast<uint64_t>(kRows + i), 0}};
+  }
+  const auto data_path                 = root_ / "maxembed_coherent.db";
+  auto config                          = Config(Save(artifact), "maxembed");
+  config.json_config_["value"]["path"] = data_path.string();
+  config.json_config_["value"]["default_value_size_hint"] = 512;
+  config.json_config_["value"]["io"]["type"]              = "IOURING";
+  config.json_config_["value"]["io"]["queue_depth"]       = 4;
+  auto store = std::make_unique<SsdStaticLayoutValueStore>(config);
+
+  std::vector<uint64_t> handles(kRows);
+  for (size_t i = 0; i < kRows; ++i)
+    handles[i] = i + 1;
+  std::string seed(512, '0');
+  std::vector<ValueStore::WriteSpec> seed_specs(
+      kRows, {seed.data(), seed.size()});
+  store->BatchWrite(handles, seed_specs);
+
+  std::atomic<bool> start{false};
+  std::vector<std::thread> writers;
+  for (unsigned tid = 0; tid < 2; ++tid) {
+    writers.emplace_back([&, tid] {
+      while (!start.load())
+        std::this_thread::yield();
+      for (int round = 0; round < 30; ++round) {
+        const char fill =
+            static_cast<char>((tid == 0 ? 'A' : 'a') + round % 26);
+        const std::string payload(512, fill);
+        std::vector<ValueStore::WriteSpec> specs(
+            kRows, {payload.data(), payload.size()});
+        store->BatchWrite(handles, specs);
+      }
+    });
+  }
+  start.store(true);
+  for (auto& w : writers)
+    w.join();
+
+  // Inspect both physical replicas directly on disk: they must match byte-for-
+  // byte for every row.
+  std::ifstream in(data_path, std::ios::binary);
+  ASSERT_TRUE(in.good());
+  std::string copy0(512, '\0'), copy1(512, '\0');
+  for (size_t i = 0; i < kRows; ++i) {
+    in.seekg(static_cast<std::streamoff>(i * PAGE_SIZE));
+    in.read(copy0.data(), 512);
+    in.seekg(static_cast<std::streamoff>((kRows + i) * PAGE_SIZE));
+    in.read(copy1.data(), 512);
+    ASSERT_TRUE(in.good());
+    EXPECT_EQ(copy0, copy1) << "replica divergence at row " << i;
+    EXPECT_TRUE(std::all_of(copy0.begin(), copy0.end(), [&](char c) {
+      return c == copy0[0];
+    }));
+  }
+}
+
+TEST_F(StaticLayoutValueTest,
+       TieredClockConcurrentBatchAllocAndFreeNoCorruption) {
+  auto config = ClockConfig(root_, "clock-batch-alloc-free", 4, 512, true);
+  config.json_config_["value"]["tiering"]["cache_shards"]         = 4;
+  config.json_config_["value"]["tiering"]["promote_min_misses"]   = 1;
+  config.json_config_["value"]["tiering"]["clock_async_exchange"] = true;
+  HybridValueStore store(config);
+
+  constexpr uint64_t kKeys = 48;
+  std::array<std::atomic<uint64_t>, kKeys> live_handles;
+  for (auto& h : live_handles)
+    h.store(kValueHandleNone, std::memory_order_relaxed);
+
+  std::atomic<bool> start{false}, failed{false};
+  std::vector<std::thread> threads;
+  // Two concurrent BatchAllocAndWrite threads over overlapping key ranges.
+  for (unsigned tid = 0; tid < 2; ++tid) {
+    threads.emplace_back([&, tid] {
+      while (!start.load())
+        std::this_thread::yield();
+      std::vector<uint64_t> keys;
+      for (uint64_t k = tid * 16; k < tid * 16 + 32; ++k)
+        keys.push_back(k);
+      for (int round = 0; round < 200; ++round) {
+        const std::string value(
+            512, static_cast<char>('A' + (round + tid) % 26));
+        std::vector<ValueStore::WriteSpec> specs(
+            keys.size(), {value.data(), value.size()});
+        auto handles = store.BatchAllocAndWrite(keys, specs);
+        for (size_t i = 0; i < keys.size(); ++i)
+          live_handles[keys[i]].store(handles[i], std::memory_order_relaxed);
+      }
+    });
+  }
+  // Concurrent single-key AllocAndWrite + Free to trigger stale-retry windows
+  // on both existing and newly created entries.
+  threads.emplace_back([&] {
+    while (!start.load())
+      std::this_thread::yield();
+    for (int round = 0; round < 400; ++round) {
+      const uint64_t key  = static_cast<uint64_t>(round % kKeys);
+      const uint64_t prev = live_handles[key].exchange(
+          kValueHandleNone, std::memory_order_relaxed);
+      if (prev != kValueHandleNone)
+        store.Free(prev);
+      if (round % 3 == 0) {
+        const std::string value(512, static_cast<char>('a' + round % 26));
+        const uint64_t h = store.AllocAndWrite(key, value.data(), value.size());
+        live_handles[key].store(h, std::memory_order_relaxed);
+      }
+    }
+  });
+  // Concurrent BatchRead checking no torn values are ever observed.
+  threads.emplace_back([&] {
+    while (!start.load())
+      std::this_thread::yield();
+    for (int round = 0; round < 400; ++round) {
+      std::vector<uint64_t> query;
+      query.reserve(kKeys);
+      for (uint64_t k = 0; k < kKeys; ++k) {
+        const uint64_t h = live_handles[k].load(std::memory_order_relaxed);
+        if (h != kValueHandleNone)
+          query.push_back(h);
+      }
+      if (query.empty())
+        continue;
+      std::vector<ValueStore::ReadResult> results;
+      store.BatchRead(query, results);
+      for (const auto& r : results) {
+        if (r.data.empty())
+          continue;
+        if (r.data.size() != 512 ||
+            !std::all_of(r.data.begin(), r.data.end(), [&](char c) {
+              return c == r.data[0];
+            }))
+          failed.store(true);
+      }
+    }
+  });
+
+  start.store(true);
+  for (auto& t : threads)
+    t.join();
+  EXPECT_FALSE(failed.load());
+  EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_clock_failures"), 0);
+}
