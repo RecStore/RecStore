@@ -437,6 +437,7 @@ void RunAdamWWriteStorm(
     int64_t dim,
     uint64_t rows,
     int64_t batch_rows,
+    int rounds,
     bool with_checkpoint,
     const std::string& checkpoint_path) {
   constexpr uint64_t kCanaryBase = 4096;
@@ -448,7 +449,6 @@ void RunAdamWWriteStorm(
   constexpr float kMaxGrad       = 1.0f;
   constexpr int kUpdaters        = 4;
   constexpr int kPutters         = 2;
-  constexpr int kRounds          = 8;
   const size_t row_dim           = static_cast<size_t>(dim);
 
   const std::vector<float> canary(row_dim, kCanaryValue);
@@ -468,7 +468,7 @@ void RunAdamWWriteStorm(
       std::vector<float> grads;
       while (!start.load(std::memory_order_acquire))
         std::this_thread::yield();
-      for (int round = 0; round < kRounds; ++round) {
+      for (int round = 0; round < rounds; ++round) {
         const uint64_t first = rng() % rows;
         keys.clear();
         for (int64_t row = 0; row < batch_rows; ++row) {
@@ -630,6 +630,7 @@ TEST_F(OptimizerKvTest, AdamWFlatStaysConsistentUnderConcurrentWrites) {
       kDim,
       kRows,
       kBatch,
+      /*rounds=*/8,
       /*with_checkpoint=*/false,
       {});
 }
@@ -652,8 +653,34 @@ TEST_F(OptimizerKvTest,
       kDim,
       kRows,
       kBatch,
+      /*rounds=*/8,
       /*with_checkpoint=*/true,
       (root_ / "adamw-write-storm.ckpt").string());
+}
+
+TEST_F(OptimizerKvTest, AdamWFlatStaysConsistentUnderConcurrentWritesOnSsd) {
+  std::string reason;
+  if (!test_utils::CanUseIoUring(&reason))
+    GTEST_SKIP() << reason;
+  constexpr int64_t kDim      = 128;
+  constexpr uint64_t kRows    = 128;
+  constexpr int64_t kBatch    = 256;
+  constexpr uint64_t kTableId = 7;
+  auto engine = MakeEngine(SsdConfig(1024, kDim, "adamw-storm-ssd"));
+  AdamW optimizer(kLearningRate, kBeta1, kBeta2, kEpsilon, kWeightDecay);
+  EmbeddingTableConfig table_config{kRows, static_cast<uint64_t>(kDim)};
+  table_config.table_id = kTableId;
+  optimizer.Init({"table"}, table_config, engine.get());
+  RunAdamWWriteStorm(
+      engine.get(),
+      MakeAdamWKeys(kTableId),
+      &optimizer,
+      kDim,
+      kRows,
+      kBatch,
+      /*rounds=*/2,
+      /*with_checkpoint=*/false,
+      {});
 }
 
 } // namespace
