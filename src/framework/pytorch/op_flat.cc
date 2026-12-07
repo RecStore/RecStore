@@ -93,6 +93,11 @@ void local_update_flat_torch(const std::string& table_name,
   // Write-through needs the PS to apply a learning rate this call can also
   // apply to the cache, device-resident keys and grads, and a cache that
   // covers this table's dimension. Anything else keeps per-key invalidation.
+  //
+  // It also requires a single-threaded step: a cache fill that runs between
+  // EmbUpdateCached and ApplySgdUpdateBestEffortGpuCache can read the already
+  // updated PS row and then receive this increment again (double update).
+  // Continuous mode keeps per-key invalidation for that reason.
   bool write_through = false;
 #ifdef RECSTORE_ENABLE_GPU_CACHE
   write_through =

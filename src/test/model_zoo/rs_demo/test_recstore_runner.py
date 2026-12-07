@@ -849,6 +849,31 @@ class TestRecStoreRunner(unittest.TestCase):
         )
         self.assertEqual(client.write_through_flags, [True])
 
+    def test_native_gpu_cache_write_through_is_disabled_under_continuous(
+        self,
+    ) -> None:
+        cfg = RunConfig(backend="recstore", enable_native_gpu_cache=True)
+        sgd = recstore_runner.recstore.SparseSGD([], lr=0.01)
+        client = _FakeRecStoreClient()
+        client._shared_local_shm_table = True
+
+        # Continuous mode overlaps steps with background fills, which could
+        # replay the same update twice, so it must keep per-key invalidation.
+        self.assertFalse(
+            recstore_runner._enable_native_gpu_cache_write_through(
+                cfg, client, 1, sgd, True
+            )
+        )
+        self.assertEqual(client.write_through_flags, [])
+
+        # The same single-rank local_shm SGD setup still enables it otherwise.
+        self.assertTrue(
+            recstore_runner._enable_native_gpu_cache_write_through(
+                cfg, client, 1, sgd, False
+            )
+        )
+        self.assertEqual(client.write_through_flags, [True])
+
     def test_parse_config_accepts_read_mode_bagpipe_choice(self) -> None:
         cfg = config.parse_config(["--backend", "recstore", "--read-mode", "bagpipe"])
         self.assertEqual(cfg.read_mode, "bagpipe")

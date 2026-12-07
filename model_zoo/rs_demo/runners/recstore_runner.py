@@ -261,7 +261,11 @@ def _gpu_cache_counters(client: Any) -> tuple[int, int]:
 
 
 def _enable_native_gpu_cache_write_through(
-    cfg: RunConfig, client: Any, world_size: int, sparse_optimizer: Any
+    cfg: RunConfig,
+    client: Any,
+    world_size: int,
+    sparse_optimizer: Any,
+    continuous_mode: bool = False,
 ) -> bool:
     """Keep updated rows resident on the single-rank local_shm SGD path.
 
@@ -269,8 +273,20 @@ def _enable_native_gpu_cache_write_through(
     increment on resident rows. AdamW/AdaGrad-style optimizers carry state the
     cache does not have, and a second rank or a remote PS would break the
     "cache row equals PS row" invariant, so both keep per-key invalidation.
+
+    Write-through also assumes a single-threaded step: a concurrent cache fill
+    between ``EmbUpdateCached`` and ``ApplySgdUpdateBestEffortGpuCache`` can
+    read the already-updated PS value and then receive the same increment
+    again. Continuous mode overlaps steps with background prefetch fills, so it
+    keeps per-key invalidation instead.
     """
     if not cfg.enable_native_gpu_cache or int(world_size) != 1:
+        return False
+    if continuous_mode:
+        print(
+            "[rs_demo] native GPU cache write-through disabled under --continuous "
+            "(background fills can race the write-through update); keeping per-key invalidation"
+        )
         return False
     if type(sparse_optimizer) is not recstore.SparseSGD:
         return False
@@ -728,7 +744,7 @@ class RecStoreRunner(BenchmarkRunner):
                 cfg, client, world_size
             )
             native_gpu_cache_write_through = _enable_native_gpu_cache_write_through(
-                cfg, client, world_size, sparse_optimizer
+                cfg, client, world_size, sparse_optimizer, continuous_mode
             )
 
             if _maybe_warmup_gpu_local_shm_fast_path(cfg=cfg, client=client, device=device):
