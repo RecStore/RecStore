@@ -127,6 +127,56 @@ TEST(LocalShmRegionTest, CreateRejectsGeometryLargerThanDevShm) {
   EXPECT_EQ(errno, ENOENT);
 }
 
+TEST(LocalShmRegionTest, CreateOversizedRegionPreservesExistingRegion) {
+  struct statvfs vfs {};
+  ASSERT_EQ(statvfs("/dev/shm", &vfs), 0);
+  const uint64_t block_size =
+      vfs.f_frsize > 0 ? static_cast<uint64_t>(vfs.f_frsize)
+                       : static_cast<uint64_t>(vfs.f_bsize);
+  ASSERT_GT(block_size, 0u);
+  const uint64_t available_bytes =
+      static_cast<uint64_t>(vfs.f_bavail) * block_size;
+  constexpr uint32_t kSlotBytes = 64u * 1024u * 1024u;
+  const uint64_t required_slots = available_bytes / kSlotBytes + 2;
+  if (required_slots > std::numeric_limits<uint32_t>::max()) {
+    GTEST_SKIP() << "available /dev/shm is too large to exceed with uint32 "
+                    "slot_count";
+  }
+
+  const std::string region_name       = UniqueRegionName();
+  const std::string shm_name          = NormalizeRegionNameForShm(region_name);
+  constexpr uint32_t kSlotCount       = 2;
+  constexpr uint32_t kSmallSlotBytes  = 4096;
+  constexpr uint32_t kReadyQueueCount = 1;
+
+  ::shm_unlink(shm_name.c_str());
+
+  LocalShmRegion server_region;
+  ASSERT_TRUE(server_region.Create(
+      region_name, kSlotCount, kSmallSlotBytes, kReadyQueueCount));
+
+  // An oversized Create on an existing region must fail without unlinking the
+  // region owned by another process.
+  LocalShmRegion oversized_region;
+  EXPECT_FALSE(oversized_region.Create(
+      region_name,
+      static_cast<uint32_t>(required_slots),
+      kSlotBytes,
+      kReadyQueueCount));
+  EXPECT_FALSE(oversized_region.IsOpen());
+
+  LocalShmRegion attached_region;
+  EXPECT_TRUE(attached_region.Attach(
+      region_name, kSlotCount, kSmallSlotBytes, kReadyQueueCount));
+  EXPECT_EQ(attached_region.control()->magic, kLocalShmMagic);
+  EXPECT_EQ(attached_region.control()->slot_count, kSlotCount);
+  EXPECT_EQ(attached_region.control()->slot_buffer_bytes, kSmallSlotBytes);
+
+  attached_region.Close();
+  server_region.Close();
+  ::shm_unlink(shm_name.c_str());
+}
+
 TEST(LocalShmRegionTest, CreateRejectsOverflowingGeometry) {
   const std::string region_name = UniqueRegionName();
   const std::string shm_name    = NormalizeRegionNameForShm(region_name);
