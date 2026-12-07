@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include "storage/gpu_cache/gpu_cache_nohash.h"
 #include "storage/gpu_cache/nv_gpu_cache.hpp"
 
@@ -41,6 +43,10 @@ public:
 
   c10::intrusive_ptr<CacheQueryResult>
   Query(torch::Tensor keys, torch::Tensor values) {
+    // Serialize Query against Replace on this instance: get_kernel relies on
+    // host-side serialization, and this cache does not go through
+    // gpu::WithCache.
+    std::lock_guard<std::mutex> lock(mu_);
     // std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> Query(
     // torch::Tensor keys) {
     const cudaStream_t stream = at::cuda::getDefaultCUDAStream();
@@ -87,6 +93,7 @@ public:
   }
 
   void Replace(torch::Tensor keys, torch::Tensor values) {
+    std::lock_guard<std::mutex> lock(mu_);
     const cudaStream_t stream = at::cuda::getDefaultCUDAStream();
     TORCH_CHECK(keys.scalar_type() == torch::kLong,
                 "The tensor of requested indices must be of type int64.");
@@ -104,6 +111,7 @@ public:
   virtual ~GpuCache() = default;
 
 private:
+  std::mutex mu_;
   size_t emb_dim;
   gpu_cache::gpu_cache<key_t,
                        uint64_t,
