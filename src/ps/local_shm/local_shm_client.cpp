@@ -358,13 +358,15 @@ int LocalShmPSClient::PipelinedGetParameterFlat(
       const int64_t rows = std::min<int64_t>(slice_rows, num_rows - next_start);
       const uint32_t slice_queue =
           static_cast<uint32_t>((next_start / slice_rows) % queue_count);
+      // Take the free slot from the same shard queue this slice is submitted
+      // to, so the server worker that owns the slot also owns the request.
       const uint32_t queue_id = (base_queue + slice_queue) % queue_count;
       int slot                = -1;
       if (!inflight.empty() && window > 1) {
         // Extra slots are taken without waiting: if the region is saturated,
         // finish the requests already in flight instead of blocking all
         // readers out of their free queues.
-        slot = TryAcquireSlot(base_queue);
+        slot = TryAcquireSlot(queue_id);
         if (slot < 0) {
           break;
         }

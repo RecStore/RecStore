@@ -203,6 +203,42 @@ TEST_F(LocalShmPSClientTest,
   ASSERT_EQ(server.runtimes_.size(), 4u);
 }
 
+TEST_F(LocalShmPSClientTest, ZeroNumThreadsIsClampedAndWrittenBack) {
+  auto config = MakeLocalShmConfig(
+      MakeUniqueRegionName("recstore_local_shm_ps_client_zero_threads"));
+  config["cache_ps"]["num_threads"] = 0;
+
+  LocalShmParameterServer server;
+  server.Init(config);
+
+  // num_threads=0 is clamped to one worker and the clamp is written back so
+  // CachePS never receives the raw zero.
+  EXPECT_GE(server.cache_ps_num_threads(), 1u);
+  EXPECT_EQ(server.cache_ps_num_threads(), 1u);
+  EXPECT_EQ(server.region_->ready_queue_count(), 1u);
+  ASSERT_EQ(server.runtimes_.size(), 1u);
+}
+
+TEST_F(LocalShmPSClientTest, DefaultSlotCountAutoGrowsPastExplicitQueueCount) {
+  auto config = MakeLocalShmConfig(
+      MakeUniqueRegionName("recstore_local_shm_ps_client_auto_grow"),
+      /*ready_queue_count=*/80,
+      /*ready_queue_burst_limit=*/8,
+      /*slot_count=*/8,
+      /*slot_buffer_bytes=*/4096);
+  // Omit slot_count so Init takes the auto-grow path.
+  config["local_shm"].erase("slot_count");
+
+  LocalShmParameterServer server;
+  server.Init(config);
+
+  // The default slot count grows to cover all 80 queues, so the queue/slot
+  // mismatch warning never fires for auto-grown defaults.
+  EXPECT_EQ(server.region_->ready_queue_count(), 80u);
+  EXPECT_EQ(server.region_->slot_count(), 128u);
+  ASSERT_EQ(server.runtimes_.size(), 80u);
+}
+
 TEST_F(LocalShmPSClientTest, ThreadReadyQueueShardingDefaultsOnAndCanBePinned) {
   auto config = MakeLocalShmConfig(
       MakeUniqueRegionName("recstore_local_shm_ps_client_thread_queues"),

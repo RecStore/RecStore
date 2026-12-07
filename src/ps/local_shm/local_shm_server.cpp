@@ -426,19 +426,19 @@ void LocalShmParameterServer::Init(const json& config) {
     ready_queue_count = std::max<uint32_t>(
         1, std::min<uint32_t>(ready_queue_count, configured_num_threads));
   }
-  if (ready_queue_count > slot_count) {
-    // Explicit geometry is kept as-is; the client never waits on a free queue
-    // that cannot own a slot. Slots are dealt round-robin over the queues.
-    LOG(WARNING) << "LocalShmParameterServer: ready_queue_count="
-                 << ready_queue_count << " exceeds slot_count=" << slot_count
-                 << ", some free queues stay empty";
-  }
   if (!slot_count_configured) {
     // Keep every free queue populated when the default queue count grows, but
     // do not let a huge ready_queue_count allocate multi-GiB /dev/shm: slots
     // are slot_buffer_bytes each.
     slot_count = std::min<uint32_t>(
         128U, std::max<uint32_t>(slot_count, ready_queue_count * 4));
+  }
+  if (ready_queue_count > slot_count) {
+    // Explicit geometry is kept as-is; the client never waits on a free queue
+    // that cannot own a slot. Slots are dealt round-robin over the queues.
+    LOG(WARNING) << "LocalShmParameterServer: ready_queue_count="
+                 << ready_queue_count << " exceeds slot_count=" << slot_count
+                 << ", some free queues stay empty";
   }
 
   if (ready_queue_configured && num_threads_configured &&
@@ -452,7 +452,11 @@ void LocalShmParameterServer::Init(const json& config) {
                  << " because each ready queue runs a worker with a distinct "
                     "CachePS tid";
     cache_ps_config["num_threads"] = ready_queue_count;
-  } else if (!num_threads_configured) {
+  } else if (num_threads_configured) {
+    // configured_num_threads is clamped to at least 1, so write the clamp back
+    // before CachePS sees the raw configured value.
+    cache_ps_config["num_threads"] = configured_num_threads;
+  } else {
     cache_ps_config["num_threads"] = ready_queue_count;
   }
 
