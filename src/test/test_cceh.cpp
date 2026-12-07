@@ -1,5 +1,6 @@
 #include "storage/index/ssd/CCEH.h"
 #include "storage/index/ssd/ssd_extendible_hash_index.h"
+#include "storage/index/utils/hash.h"
 #include "test_io_uring_helper.h"
 #include "gtest/gtest.h"
 #include <algorithm>
@@ -13,6 +14,34 @@
 #include <vector>
 
 namespace {
+// Same seeds as CCEH.cpp: the test has to reproduce the probe windows and the
+// on-disk directory lookup to craft a segment layout by hand.
+constexpr size_t kCcehFSeed = 0xc70697UL;
+constexpr size_t kCcehSSeed = 0xc70697UL;
+
+size_t CcehFHash(Key_t key) {
+  return hash_funcs[0](&key, sizeof(Key_t), kCcehFSeed);
+}
+
+size_t CcehSHash(Key_t key) {
+  return hash_funcs[2](&key, sizeof(Key_t), kCcehSSeed);
+}
+
+size_t CcehFIdx(Key_t key) {
+  return (CcehFHash(key) % Segment::kNumGroups) * kNumPairPerCacheLine;
+}
+
+size_t CcehSIdx(Key_t key) {
+  return (CcehSHash(key) % Segment::kNumGroups) * kNumPairPerCacheLine;
+}
+
+bool InProbeWindow(size_t loc, size_t window_start) {
+  for (unsigned i = 0; i < kNumPairPerCacheLine * kNumCacheLine; ++i)
+    if (loc == (window_start + i) % Segment::kNumSlot)
+      return true;
+  return false;
+}
+
 std::string GetDirectIOTestFilePath() {
   const std::filesystem::path dir =
       std::filesystem::current_path() / "test_cceh_data";
@@ -60,6 +89,33 @@ ReadDirectoryHeader(const std::string& path, PageID_t header_page_id) {
            std::ios::beg);
   in.read(reinterpret_cast<char*>(&header), sizeof(header));
   return header;
+}
+
+DirectoryPage ReadDirectoryPage(const std::string& path, PageID_t page_id) {
+  DirectoryPage page{};
+  std::ifstream in(path, std::ios::binary);
+  in.seekg(static_cast<std::streamoff>(page_id) * PAGE_SIZE, std::ios::beg);
+  in.read(reinterpret_cast<char*>(&page), sizeof(page));
+  return page;
+}
+
+// Resolves the segment page that the on-disk directory maps `key` to, so a test
+// can craft a segment layout without touching CCEH internals.
+PageID_t ReadSegmentPageIdFor(const std::string& path, Key_t key) {
+  const RootPage root = ReadRootPage(path);
+  if (root.magic != RootPage::kMagic)
+    return INVALID_PAGE;
+  const DirectoryHeader header =
+      ReadDirectoryHeader(path, root.root_header_page_id);
+  if (header.depth == 0 || header.depth > DirectoryHeader::kMaxDepth)
+    return INVALID_PAGE;
+  const size_t x = CcehFHash(key) >> (8 * sizeof(size_t) - header.depth);
+  const size_t dir_page_index = x / DirectoryPage::kNumPointers;
+  if (dir_page_index >= DirectoryHeader::kMaxDirectoryPages)
+    return INVALID_PAGE;
+  const DirectoryPage pointers =
+      ReadDirectoryPage(path, header.dir_pages[dir_page_index]);
+  return pointers.segments[x % DirectoryPage::kNumPointers];
 }
 
 // Applies one BatchPutWithOld and checks every old handle against a model of
@@ -802,4 +858,120 @@ TEST_F(CCEHTest, BatchPutWithOldLargeBatchAcrossSplitsAndDoubling) {
   reopened.Get(static_cast<Key_t>(1000000), value, 0);
   EXPECT_EQ(value, static_cast<Value_t>(0) + 7);
   std::filesystem::remove(path);
+}
+
+// Regression test for the two-phase in-segment insert. A single-pass scan
+// claimed the first free f_idx slot before it looked for an existing copy of
+// the key later in the f_idx window or in the s_idx window, so updating a key
+// that lives in s_idx inserted a duplicate, returned kValueHandleNone instead
+// of the prior handle, and left the stale duplicate behind on delete.
+//
+// The index has no delete path yet, so the test crafts the same segment layout
+// a delete or a split leaves behind (the key only in s_idx, its former f_idx
+// slot INVALID) through the public I/O backend and then drives the real
+// BatchPutWithOld path over it.
+TEST_F(CCEHTest, BatchPutWithOldFindsKeyStoredInSecondaryWindow) {
+  const std::string path =
+      config.json_config_.at("file_path").get<std::string>();
+  CCEH cceh(config);
+
+  // Pick a key whose s_idx slot is outside its own f_idx window, so moving the
+  // copy into s_idx cannot put it back into the f_idx probe window.
+  Key_t key = 0;
+  for (Key_t candidate = 1; candidate < 100000; ++candidate) {
+    const size_t f_idx = CcehFIdx(candidate);
+    const size_t s_idx = CcehSIdx(candidate);
+    if (!InProbeWindow(s_idx, f_idx)) {
+      key = candidate;
+      break;
+    }
+  }
+  ASSERT_NE(key, static_cast<Key_t>(0))
+      << "no candidate key with a disjoint s_idx slot";
+
+  const Value_t old_value = 0x1111;
+  const Value_t new_value = 0x2222;
+  cceh.Put(key, old_value, 0);
+  Value_t got = 0;
+  cceh.Get(key, got, 0);
+  ASSERT_EQ(got, old_value);
+
+  const PageID_t segment_page_id = ReadSegmentPageIdFor(path, key);
+  ASSERT_NE(segment_page_id, INVALID_PAGE);
+  const size_t s_idx = CcehSIdx(key);
+
+  // Move the only stored copy of `key` into the s_idx window and leave its
+  // former f_idx slot INVALID.
+  size_t copies      = 0;
+  size_t source_loc  = 0;
+  Value_t stored_val = NONE;
+  {
+    auto* segment =
+        static_cast<Segment*>(cceh.io_backend->GetPage(segment_page_id));
+    ASSERT_NE(segment, nullptr);
+    for (size_t loc = 0; loc < Segment::kNumSlot; ++loc) {
+      if (segment->bucket[loc].key == key) {
+        ++copies;
+        source_loc = loc;
+      }
+    }
+    if (copies == 1) {
+      stored_val                        = segment->bucket[source_loc].value;
+      segment->bucket[source_loc].key   = INVALID;
+      segment->bucket[source_loc].value = NONE;
+      segment->bucket[s_idx].key        = key;
+      segment->bucket[s_idx].value      = stored_val;
+    }
+    cceh.io_backend->Unpin(segment_page_id, segment, copies == 1);
+  }
+  ASSERT_EQ(copies, 1u) << "key must be stored exactly once after Put";
+  ASSERT_EQ(stored_val, old_value);
+  ASSERT_TRUE(InProbeWindow(source_loc, CcehFIdx(key)));
+
+  cceh.Get(key, got, 0);
+  ASSERT_EQ(got, old_value) << "crafted s_idx layout must stay readable";
+
+  Key_t batch_key         = key;
+  Value_t batch_value     = new_value;
+  Value_t batch_old_value = 0xbadbadbadULL;
+  cceh.BatchPutWithOld(
+      base::ConstArray<Key_t>(&batch_key, 1),
+      &batch_value,
+      &batch_old_value,
+      0);
+
+  EXPECT_EQ(batch_old_value, old_value)
+      << "old handle of an s_idx key was lost";
+  cceh.Get(key, got, 0);
+  EXPECT_EQ(got, new_value);
+
+  // Exactly one copy of the key may exist: a duplicate written into the empty
+  // f_idx slot would shadow the s_idx copy. Clear the single copy afterwards to
+  // emulate the delete this index does not support yet.
+  size_t remaining = 0;
+  size_t copy_loc  = 0;
+  Value_t copy_val = NONE;
+  {
+    auto* segment =
+        static_cast<Segment*>(cceh.io_backend->GetPage(segment_page_id));
+    ASSERT_NE(segment, nullptr);
+    for (size_t loc = 0; loc < Segment::kNumSlot; ++loc) {
+      if (segment->bucket[loc].key == key) {
+        ++remaining;
+        copy_loc = loc;
+      }
+    }
+    if (remaining == 1) {
+      copy_val                        = segment->bucket[copy_loc].value;
+      segment->bucket[copy_loc].key   = INVALID;
+      segment->bucket[copy_loc].value = NONE;
+    }
+    cceh.io_backend->Unpin(segment_page_id, segment, remaining == 1);
+  }
+  EXPECT_EQ(remaining, 1u) << "BatchPutWithOld inserted a duplicate copy";
+  EXPECT_EQ(copy_val, new_value);
+  EXPECT_EQ(copy_loc, s_idx) << "the s_idx copy must be updated in place";
+
+  cceh.Get(key, got, 0);
+  EXPECT_EQ(got, NONE) << "a leftover duplicate copy survived the clear";
 }

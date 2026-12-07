@@ -89,26 +89,12 @@ struct DirectoryHeader {
   // Largest usable power-of-two directory depth. Each expansion doubles the
   // capacity, so depth 18 would need 512 directory pages and overflow
   // kMaxDirectoryPages. The real ceiling is therefore depth 17: 131072
-<<<<<<< HEAD
   // segments x 255 slots ~= 33.4M keys. The 510 x 512 = 261120-segment array
   // limit cannot be reached through doubling.
-=======
-  // segments x 255 slots ~= 33.4M keys.
->>>>>>> bf3442058 (fix(cceh): root-pointer header page, opt-in recovery, batched BatchPutWithOld)
   static constexpr size_t kMaxDepth = 17;
   static bool CanExpand(size_t depth, size_t max_depth = kMaxDepth) {
     return depth < max_depth;
   }
-<<<<<<< HEAD
-  // The reachable directory never uses more than 256 pages (depth 17), so the
-  // last two pointer slots are free for a recovery tag. The struct layout and
-  // all real pointer slots stay byte-identical to the original format.
-  static constexpr size_t kFormatVersionSlot = kMaxDirectoryPages - 2;
-  static constexpr size_t kRecoveryMagicSlot = kMaxDirectoryPages - 1;
-  static constexpr PageID_t kFormatVersion   = 1;
-  static constexpr PageID_t kRecoveryMagic = 0x4343454852454331ULL; // CCEHREC1
-=======
->>>>>>> bf3442058 (fix(cceh): root-pointer header page, opt-in recovery, batched BatchPutWithOld)
 
   size_t depth;
   size_t capacity;
@@ -224,10 +210,16 @@ private:
 
   // Caller holds dir_mutex exclusively. The header lives on an allocated page,
   // so serialising it never overwrites the root pointer page; the root page is
-  // only rewritten after the new header is durable.
-  void writeDirectoryHeaderAtLocked(PageID_t header_page_id);
+  // only rewritten after the new header is durable. The explicit arguments let
+  // a directory expansion write the new header and root pointer before the
+  // DRAM mirror is committed, so the mirror never runs ahead of the disk.
+  void writeDirectoryHeaderAtLocked(
+      PageID_t header_page_id,
+      size_t depth,
+      size_t capacity,
+      const std::vector<PageID_t>& dir_page_ids);
   void persistDirectoryHeaderLocked();
-  void persistRootPageLocked();
+  void persistRootPageLocked(PageID_t header_page_id);
   void writeDirectoryPageRangeLocked(size_t begin, size_t end);
   void writeDirectoryPagesLocked();
   void normalSplitLocked(
@@ -235,10 +227,16 @@ private:
   void expandDirectoryLocked(size_t x, PageID_t first, PageID_t second);
 
   void writeDirectoryHeaderAtAsyncLocked(
-      coroutine<void>::push_type& sink, int index, PageID_t header_page_id);
+      coroutine<void>::push_type& sink,
+      int index,
+      PageID_t header_page_id,
+      size_t depth,
+      size_t capacity,
+      const std::vector<PageID_t>& dir_page_ids);
   void persistDirectoryHeaderAsyncLocked(coroutine<void>::push_type& sink,
                                          int index);
-  void persistRootPageAsyncLocked(coroutine<void>::push_type& sink, int index);
+  void persistRootPageAsyncLocked(
+      coroutine<void>::push_type& sink, int index, PageID_t header_page_id);
   void writeDirectoryPageRangeAsyncLocked(
       coroutine<void>::push_type& sink, int index, size_t begin, size_t end);
   void normalSplitAsyncLocked(
