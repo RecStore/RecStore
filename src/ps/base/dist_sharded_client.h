@@ -47,6 +47,11 @@ namespace recstore {
 // distributed_client.max_payload_bytes_per_request.
 inline constexpr int64_t kDefaultShardRpcPayloadBudgetBytes = 1 * 1024 * 1024;
 inline constexpr int64_t kMinShardRpcPayloadBudgetBytes     = 64 * 1024;
+// Conservative row width used when a caller cannot report the embedding dim
+// (PrefetchParameter). 128 floats keeps the default 1 MiB budget near 1985
+// keys per chunk, so even a 4096-dim response stays below bRPC's 64 MiB
+// default -max_body_size.
+inline constexpr int64_t kUnknownEmbeddingDimFallback = 128;
 
 // ClientT is the single-shard client type (GRPCParameterClient /
 // BRPCParameterClient). It must expose GetParameter/PutParameter/
@@ -1067,14 +1072,15 @@ private:
   // Maximum keys one shard RPC may carry. max_keys_per_request_ is the hard
   // cap; the byte budget additionally shrinks the chunk for large embedding
   // dims so a single body never approaches bRPC's 64 MiB default. dim <= 0
-  // means the caller does not know the row width and only the hard cap
-  // applies.
+  // means the caller does not know the row width (PrefetchParameter), so the
+  // budget is computed with the conservative kUnknownEmbeddingDimFallback width
+  // instead of falling back to the raw key cap; smaller max_keys_per_request_
+  // and larger max_payload_bytes_per_request still apply.
   size_t EffectiveChunkKeys(int64_t dim) const {
-    if (dim <= 0) {
-      return static_cast<size_t>(max_keys_per_request_);
-    }
+    const int64_t effective_dim = dim > 0 ? dim : kUnknownEmbeddingDimFallback;
     const int64_t row_bytes =
-        static_cast<int64_t>(16) + dim * static_cast<int64_t>(sizeof(float));
+        static_cast<int64_t>(16) +
+        effective_dim * static_cast<int64_t>(sizeof(float));
     const int64_t by_bytes =
         std::max<int64_t>(1, shard_payload_budget_bytes_ / row_bytes);
     return static_cast<size_t>(
