@@ -895,6 +895,7 @@ add_recstore_unittest(
     recstore.unittest.test_embedding_collection
     recstore.unittest.test_embedding_read_path
     recstore.unittest.test_embeddingbag_prefetch_state
+    recstore.unittest.test_kvclient_encode_ids
     recstore.unittest.test_kvclient_native_distributed
     recstore.unittest.test_logical_shard_router
     recstore.unittest.test_prefetch_strict_mode
