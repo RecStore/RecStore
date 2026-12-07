@@ -1217,4 +1217,313 @@ TEST_F(OptimizerKvTest, RowWiseAdaGradFlatPersistsOnSsd) {
   EXPECT_EQ(engine->row_wise_in_place, 0);
 }
 
+// Verify RowWiseAdaGrad takes the zero-allocation DRAM fast path across all
+// production DRAM allocators (including default R2_SLAB where accumulators are
+// 4 bytes) for both UpdateFlat and Update reader paths with duplicate keys.
+TEST_F(OptimizerKvTest, RowWiseAdaGradDramFastPathWorksAcrossAllocators) {
+  constexpr int64_t kDim      = 8;
+  constexpr uint64_t kTableId = 25;
+  const std::vector<std::string> allocators{
+      "R2_SLAB", "PERSIST_LOOP_SLAB", "CONCURRENT_SLAB_MEMORY_POOL"};
+
+  for (const std::string& allocator : allocators) {
+    SCOPED_TRACE("allocator=" + allocator);
+    BaseKVConfig config = DramConfig(32, kDim, "rowwise-alloc-" + allocator);
+    config.json_config_["value"]["dram_allocator"]["type"] = allocator;
+    auto store      = std::make_unique<BlockingDramValueStore>(config);
+    auto* store_ptr = store.get();
+    auto engine     = std::make_unique<CountingComposite>(
+        std::make_unique<DramUnorderedMapIndex>(config),
+        std::move(store),
+        /*num_threads=*/2,
+        /*read_epochs=*/false,
+        /*retired_rows_limit=*/65536,
+        /*value_size_hint=*/static_cast<size_t>(kDim) * sizeof(float));
+
+    RowWiseAdaGrad optimizer(kLearningRate, kEpsilon);
+    EmbeddingTableConfig table_config{32, static_cast<uint64_t>(kDim)};
+    table_config.table_id = kTableId;
+    optimizer.Init({"table"}, table_config, engine.get());
+    const AdaGradKeys tags = MakeAdaGradKeys(kTableId);
+
+    std::unordered_map<uint64_t, AdaGradRow> expected;
+    for (uint64_t key = 1; key <= 4; ++key) {
+      AdaGradRow row;
+      row.param.assign(
+          static_cast<size_t>(kDim), 0.5f * static_cast<float>(key));
+      row.accum.assign(1, 0.25f * static_cast<float>(key));
+      expected.emplace(key, std::move(row));
+    }
+    SeedAdaGradRows(engine.get(), tags, expected);
+    store_ptr->allocations.store(0);
+
+    // Step 1: UpdateFlat with duplicate key.
+    {
+      const std::vector<uint64_t> raw_keys{1, 2, 1, 3};
+      std::vector<uint64_t> tagged;
+      std::vector<float> grads(raw_keys.size() * static_cast<size_t>(kDim));
+      for (size_t i = 0; i < raw_keys.size(); ++i) {
+        tagged.push_back(TaggedKey(raw_keys[i], tags.param));
+        for (int64_t col = 0; col < kDim; ++col) {
+          grads[i * static_cast<size_t>(kDim) + static_cast<size_t>(col)] =
+              0.1f * static_cast<float>(i + 1) -
+              0.02f * static_cast<float>(col);
+        }
+      }
+      optimizer.UpdateFlat(
+          "table",
+          tagged,
+          grads.data(),
+          static_cast<int64_t>(raw_keys.size()),
+          kDim,
+          0);
+      for (size_t i = 0; i < raw_keys.size(); ++i) {
+        ApplyReferenceRowWiseAdaGrad(
+            &expected[raw_keys[i]],
+            grads.data() + i * static_cast<size_t>(kDim),
+            kDim);
+      }
+      ExpectAdaGradRows(expected, engine.get(), tags);
+    }
+
+    // Step 2: Update (reader path) with duplicate key.
+    {
+      const std::vector<uint64_t> raw_keys{2, 4, 2};
+      std::vector<uint64_t> tagged;
+      std::vector<std::vector<float>> grads;
+      for (size_t i = 0; i < raw_keys.size(); ++i) {
+        tagged.push_back(TaggedKey(raw_keys[i], tags.param));
+        std::vector<float> g(static_cast<size_t>(kDim));
+        for (int64_t col = 0; col < kDim; ++col) {
+          g[static_cast<size_t>(col)] =
+              -0.05f * static_cast<float>(i + 1) +
+              0.03f * static_cast<float>(col);
+        }
+        grads.push_back(std::move(g));
+      }
+      auto buffer = MakeParameterReaderBuffer(tagged, grads);
+      const auto* reader =
+          reinterpret_cast<const ParameterCompressReader*>(buffer.data());
+      optimizer.Update("table", reader, 0);
+      for (size_t i = 0; i < raw_keys.size(); ++i) {
+        ApplyReferenceRowWiseAdaGrad(
+            &expected[raw_keys[i]], grads[i].data(), kDim);
+      }
+      ExpectAdaGradRows(expected, engine.get(), tags);
+    }
+
+    EXPECT_EQ(engine->row_wise_calls, 2);
+    EXPECT_EQ(engine->row_wise_in_place, 2);
+    EXPECT_EQ(store_ptr->allocations.load(), 0);
+  }
+}
+
+// Exercise AdamW::Update (reader path), empty batch step progression,
+// dimension-mismatch rejection, and multi-table tag isolation on the
+// read_epochs=true copied-read fallback path.
+TEST_F(OptimizerKvTest, AdamWCopiedReadsFallbackEdgeCases) {
+  constexpr int64_t kDim       = 6;
+  constexpr uint64_t kTableAId = 31;
+  constexpr uint64_t kTableBId = 32;
+  BaseKVConfig config          = DramConfig(32, kDim, "adamw-fallback-edges");
+  auto engine                  = std::make_unique<CountingComposite>(
+      std::make_unique<DramUnorderedMapIndex>(config),
+      std::make_unique<DramValueStore>(config),
+      /*num_threads=*/2,
+      /*read_epochs=*/true,
+      /*retired_rows_limit=*/65536,
+      /*value_size_hint=*/static_cast<size_t>(kDim) * sizeof(float));
+
+  AdamW optimizer(kLearningRate, kBeta1, kBeta2, kEpsilon, kWeightDecay);
+  EmbeddingTableConfig cfg_a{32, static_cast<uint64_t>(kDim)};
+  cfg_a.table_id = kTableAId;
+  EmbeddingTableConfig cfg_b{32, static_cast<uint64_t>(kDim)};
+  cfg_b.table_id = kTableBId;
+  optimizer.Init({"table_a"}, cfg_a, engine.get());
+  optimizer.Init({"table_b"}, cfg_b, engine.get());
+
+  const AdamWKeys tags_a = MakeAdamWKeys(kTableAId);
+  const AdamWKeys tags_b = MakeAdamWKeys(kTableBId);
+
+  std::unordered_map<uint64_t, RowState> expected_a;
+  std::unordered_map<uint64_t, RowState> expected_b;
+  for (uint64_t key = 1; key <= 3; ++key) {
+    RowState a;
+    a.param.assign(static_cast<size_t>(kDim), 0.2f * static_cast<float>(key));
+    a.first_moment.assign(static_cast<size_t>(kDim), 0.0f);
+    a.second_moment.assign(static_cast<size_t>(kDim), 0.0f);
+    expected_a.emplace(key, std::move(a));
+
+    RowState b;
+    b.param.assign(static_cast<size_t>(kDim), -0.4f * static_cast<float>(key));
+    b.first_moment.assign(static_cast<size_t>(kDim), 0.0f);
+    b.second_moment.assign(static_cast<size_t>(kDim), 0.0f);
+    expected_b.emplace(key, std::move(b));
+  }
+  SeedRows(engine.get(), tags_a, expected_a);
+  SeedRows(engine.get(), tags_b, expected_b);
+
+  float step_a = 0.0f;
+  // Step 1: AdamW::Update reader path with duplicate key (2, 2) and absent key
+  // (7).
+  {
+    const std::vector<uint64_t> raw_keys{2, 2, 7};
+    std::vector<uint64_t> tagged;
+    std::vector<std::vector<float>> grads;
+    for (size_t i = 0; i < raw_keys.size(); ++i) {
+      tagged.push_back(TaggedKey(raw_keys[i], tags_a.param));
+      std::vector<float> g(static_cast<size_t>(kDim));
+      for (int64_t col = 0; col < kDim; ++col) {
+        g[static_cast<size_t>(col)] =
+            0.15f * static_cast<float>(i + 1) - 0.01f * static_cast<float>(col);
+      }
+      grads.push_back(std::move(g));
+    }
+    auto buffer = MakeParameterReaderBuffer(tagged, grads);
+    const auto* reader =
+        reinterpret_cast<const ParameterCompressReader*>(buffer.data());
+    optimizer.Update("table_a", reader, 0);
+    step_a += 1.0f;
+    for (size_t i = 0; i < raw_keys.size(); ++i) {
+      ApplyReferenceAdamW(
+          &expected_a, raw_keys[i], grads[i].data(), kDim, step_a);
+    }
+    ExpectRowsMatch(expected_a, engine.get(), tags_a, kDim);
+    // table_b must be completely untouched.
+    ExpectRowsMatch(expected_b, engine.get(), tags_b, kDim);
+  }
+
+  // Step 2: empty UpdateFlat still advances table_a's step counter.
+  {
+    const std::vector<uint64_t> empty_keys;
+    const float dummy = 0.0f;
+    optimizer.UpdateFlat("table_a", empty_keys, &dummy, 0, kDim, 0);
+    step_a += 1.0f;
+  }
+
+  // Step 3: follow-up UpdateFlat observes the incremented step (step_a == 3).
+  {
+    const std::vector<uint64_t> tagged{TaggedKey(1, tags_a.param)};
+    const std::vector<float> grad(static_cast<size_t>(kDim), 0.3f);
+    optimizer.UpdateFlat("table_a", tagged, grad.data(), 1, kDim, 0);
+    step_a += 1.0f;
+    ApplyReferenceAdamW(&expected_a, 1, grad.data(), kDim, step_a);
+    ExpectRowsMatch(expected_a, engine.get(), tags_a, kDim);
+  }
+
+  // Wrong-table key tag and mismatched reader dim must throw.
+  {
+    const std::vector<uint64_t> wrong_tag{TaggedKey(1, tags_a.param)};
+    const std::vector<float> grad(static_cast<size_t>(kDim), 0.1f);
+    EXPECT_THROW(
+        optimizer.UpdateFlat("table_b", wrong_tag, grad.data(), 1, kDim, 0),
+        std::runtime_error);
+  }
+  {
+    const std::vector<float> short_grad{0.1f, 0.2f};
+    auto buffer =
+        MakeParameterReaderBuffer({TaggedKey(1, tags_a.param)}, {short_grad});
+    const auto* reader =
+        reinterpret_cast<const ParameterCompressReader*>(buffer.data());
+    EXPECT_THROW(optimizer.Update("table_a", reader, 0), std::runtime_error);
+  }
+  ExpectRowsMatch(expected_b, engine.get(), tags_b, kDim);
+}
+
+// Verify AdaGrad::Update rejects negative item->dim and that DRAM in-place
+// execution matches SSD COW writeback bit-for-bit on duplicate keys.
+TEST_F(OptimizerKvTest, AdaGradRejectsNegativeDimAndMatchesSsdParity) {
+  constexpr int64_t kDim      = 4;
+  constexpr uint64_t kTableId = 29;
+  auto dram_engine = MakeEngine(DramConfig(32, kDim, "adagrad-neg-dim-dram"));
+  AdaGrad neg_opt(kLearningRate, kEpsilon);
+  EmbeddingTableConfig cfg{32, static_cast<uint64_t>(kDim)};
+  cfg.table_id = kTableId;
+  neg_opt.Init({"table"}, cfg, dram_engine.get());
+  const AdaGradKeys tags = MakeAdaGradKeys(kTableId);
+
+  // Craft a reader item with negative dim directly.
+  auto buffer = MakeParameterReaderBuffer(
+      {TaggedKey(1, tags.param)}, {std::vector<float>{0.5f}});
+  auto* item = reinterpret_cast<ParameterCompressItem*>(
+      buffer.data() + sizeof(int) + sizeof(int));
+  item->dim = -1;
+  const auto* reader =
+      reinterpret_cast<const ParameterCompressReader*>(buffer.data());
+  EXPECT_THROW(neg_opt.Update("table", reader, 0), std::runtime_error);
+
+  std::string reason;
+  if (!test_utils::CanUseIoUring(&reason))
+    GTEST_SKIP() << reason;
+
+  // Compare DRAM fast path vs SSD fallback bit-for-bit across both optimizers.
+  for (bool row_wise : {false, true}) {
+    SCOPED_TRACE(row_wise ? "row_wise" : "full_adagrad");
+    auto dram = std::make_unique<CountingComposite>(
+        DramConfig(32, kDim, row_wise ? "parity-dram-rw" : "parity-dram-full"));
+    auto ssd = std::make_unique<CountingComposite>(
+        SsdConfig(32, kDim, row_wise ? "parity-ssd-rw" : "parity-ssd-full"));
+    std::unique_ptr<Optimizer> opt_dram =
+        row_wise
+            ? std::unique_ptr<Optimizer>(
+                  std::make_unique<RowWiseAdaGrad>(kLearningRate, kEpsilon))
+            : std::unique_ptr<Optimizer>(
+                  std::make_unique<AdaGrad>(kLearningRate, kEpsilon));
+    std::unique_ptr<Optimizer> opt_ssd =
+        row_wise
+            ? std::unique_ptr<Optimizer>(
+                  std::make_unique<RowWiseAdaGrad>(kLearningRate, kEpsilon))
+            : std::unique_ptr<Optimizer>(
+                  std::make_unique<AdaGrad>(kLearningRate, kEpsilon));
+    opt_dram->Init({"table"}, cfg, dram.get());
+    opt_ssd->Init({"table"}, cfg, ssd.get());
+
+    std::unordered_map<uint64_t, AdaGradRow> seed;
+    for (uint64_t key = 0; key < 4; ++key) {
+      AdaGradRow row;
+      row.param.assign(
+          static_cast<size_t>(kDim), 0.75f + 0.25f * static_cast<float>(key));
+      row.accum.assign(row_wise ? 1 : static_cast<size_t>(kDim), 0.1f);
+      seed.emplace(key, std::move(row));
+    }
+    SeedAdaGradRows(dram.get(), tags, seed);
+    SeedAdaGradRows(ssd.get(), tags, seed);
+
+    const std::vector<uint64_t> batch_keys{
+        TaggedKey(0, tags.param),
+        TaggedKey(2, tags.param),
+        TaggedKey(0, tags.param),
+        TaggedKey(3, tags.param)};
+    const std::vector<float> batch_grads{
+        0.5f,
+        -0.25f,
+        0.1f,
+        0.4f,
+        -0.3f,
+        0.2f,
+        0.6f,
+        -0.1f,
+        0.2f,
+        0.7f,
+        -0.5f,
+        0.15f,
+        0.8f,
+        0.1f,
+        -0.4f,
+        0.25f};
+    opt_dram->UpdateFlat("table", batch_keys, batch_grads.data(), 4, kDim, 0);
+    opt_ssd->UpdateFlat("table", batch_keys, batch_grads.data(), 4, kDim, 0);
+
+    for (uint64_t key = 0; key < 4; ++key) {
+      std::string dram_p, ssd_p, dram_a, ssd_a;
+      dram->Get(TaggedKey(key, tags.param), dram_p, 0);
+      ssd->Get(TaggedKey(key, tags.param), ssd_p, 0);
+      dram->Get(TaggedKey(key, tags.accum), dram_a, 0);
+      ssd->Get(TaggedKey(key, tags.accum), ssd_a, 0);
+      EXPECT_EQ(dram_p, ssd_p) << "param mismatch on key " << key;
+      EXPECT_EQ(dram_a, ssd_a) << "accum mismatch on key " << key;
+    }
+  }
+}
+
 } // namespace
