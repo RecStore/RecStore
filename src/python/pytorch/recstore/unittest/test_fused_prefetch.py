@@ -1,5 +1,7 @@
 import os
+import queue
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1123,6 +1125,65 @@ class TestFusedPrefetch(unittest.TestCase):
         with mock.patch.dict(os.environ, {"RECSTORE_VALIDATE_PREFETCH_SLOTS": ""}):
             with self.assertRaisesRegex(RuntimeError, "does not match"):
                 ebc(batch_b)
+
+    def test_concurrent_prepare_and_consume_stays_consistent(self):
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+            dict(name="t1", embedding_dim=4, num_embeddings=16, feature_names=["f2"]),
+        ]
+        fake = _FakeOps()
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=_FakeKVClient(fake),
+        )
+        features = self._build_features()
+        prepared_queue = queue.Queue()
+        errors = []
+        iterations = 200
+
+        def producer():
+            try:
+                for _ in range(iterations):
+                    prepared_queue.put(ebc.prepare_fused_prefetch(features))
+            except BaseException as error:  # noqa: BLE001 - surfaced by the test
+                errors.append(error)
+
+        def consumer():
+            try:
+                for _ in range(iterations):
+                    unique_ids, inverse, num_ids = prepared_queue.get(timeout=30)
+                    ebc.set_fused_prefetch_handle(
+                        int(fake.emb_prefetch(unique_ids)),
+                        num_ids=num_ids,
+                        fused_ids_cpu=unique_ids,
+                        fused_inverse=inverse,
+                        full_batch=True,
+                    )
+                    ebc._pop_current_fused_prefetch_slot()
+            except BaseException as error:  # noqa: BLE001 - surfaced by the test
+                errors.append(error)
+
+        producer_thread = threading.Thread(target=producer)
+        consumer_thread = threading.Thread(target=consumer)
+        producer_thread.start()
+        consumer_thread.start()
+        producer_thread.join(timeout=60)
+        consumer_thread.join(timeout=60)
+
+        self.assertFalse(producer_thread.is_alive())
+        self.assertFalse(consumer_thread.is_alive())
+        self.assertEqual(errors, [])
+        # Every prepared token is consumed and the map never grows unbounded.
+        self.assertEqual(len(ebc._prepared_batch_tokens), 0)
+        self.assertEqual(ebc._fused_prefetch_slots, [])
+
+        # An explicit reset also drains unconsumed tokens.
+        ebc.prepare_fused_prefetch(features)
+        self.assertGreater(len(ebc._prepared_batch_tokens), 0)
+        ebc.set_prefetch_handles({})
+        self.assertEqual(len(ebc._prepared_batch_tokens), 0)
 
     def test_stale_prepared_slot_raises_for_same_shape_cpu_batch(self):
         configs = [

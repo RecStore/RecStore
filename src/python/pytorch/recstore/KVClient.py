@@ -624,7 +624,16 @@ class RecStoreClient:
                 self._reject_out_of_range_raw_ids(name, ids)
             return ids
         encode_start = time.perf_counter()
-        tag_bits = tag << _KEY_TAG_SHIFT
+        # Torch scalars are int64: tags 128..255 would shift past bit 63 and
+        # overflow. Rebuild them as the same two's-complement bit pattern, so
+        # ``tag=128`` becomes ``-128`` (bit 63 set) and ``tag=255`` becomes
+        # ``-1`` (bits 56..63 set).
+        signed_tag = (
+            tag - (1 << _KEY_TAG_BITS)
+            if tag >= (1 << (_KEY_TAG_BITS - 1))
+            else tag
+        )
+        tag_bits = signed_tag << _KEY_TAG_SHIFT
         if ids.device.type == "cuda" and not _env_flag_enabled(
             "RECSTORE_VALIDATE_KEY_TAGS"
         ):
@@ -638,7 +647,9 @@ class RecStoreClient:
                 "sparse_encode_ids_ms", (time.perf_counter() - encode_start) * 1e3
             )
             return encoded
-        existing = ids.bitwise_right_shift(_KEY_TAG_SHIFT)
+        # Right-shifting a negative int64 is arithmetic, so bits 56..63 read
+        # back as -128..-1 for tags 128..255. Mask to the unsigned 8-bit tag.
+        existing = ids.bitwise_right_shift(_KEY_TAG_SHIFT).bitwise_and(_MAX_KEY_TAG)
         if bool((existing == tag).all().item()):
             self._perf_add(
                 "sparse_encode_ids_ms", (time.perf_counter() - encode_start) * 1e3

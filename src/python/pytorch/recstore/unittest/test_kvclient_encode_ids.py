@@ -4,7 +4,7 @@ from unittest import mock
 
 import torch
 
-from ..KVClient import RecStoreClient, _KEY_TAG_SHIFT
+from ..KVClient import RecStoreClient, _KEY_TAG_SHIFT, _MAX_KEY_ID
 
 
 class _FixedTagOps:
@@ -213,6 +213,95 @@ class TestEncodeIds(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "56-bit key space"):
                 self.client._encode_ids("t0", ids)
+
+    def _register_tagged_table(self, name: str, tag: int) -> None:
+        self.client._tensor_meta[name] = {
+            "tag": tag,
+            "shape": (8, 4),
+            "dtype": torch.float32,
+        }
+
+    def _assert_tagged_encoding(
+        self, name: str, tag: int, ids: torch.Tensor
+    ) -> None:
+        encoded = self.client._encode_ids(name, ids)
+        self.assertEqual(encoded.dtype, torch.int64)
+        self.assertTrue(
+            torch.equal(
+                encoded.bitwise_right_shift(_KEY_TAG_SHIFT).bitwise_and(0xFF).cpu(),
+                torch.full_like(ids.cpu(), tag),
+            )
+        )
+        self.assertTrue(
+            torch.equal(encoded.bitwise_and(_MAX_KEY_ID).cpu(), ids.cpu())
+        )
+        encoded_again = self.client._encode_ids(name, encoded)
+        self.assertTrue(torch.equal(encoded_again.cpu(), encoded.cpu()))
+
+    def test_cpu_encodes_high_tags_without_int64_overflow(self) -> None:
+        ids = torch.tensor([0, 1, 3, _MAX_KEY_ID], dtype=torch.int64)
+        for tag in (128, 200, 255):
+            with self.subTest(tag=tag):
+                self._register_tagged_table("high", tag)
+                self._assert_tagged_encoding("high", tag, ids)
+
+    def test_cpu_every_tag_keeps_its_unsigned_bit_pattern(self) -> None:
+        ids = torch.tensor([0, 1, _MAX_KEY_ID], dtype=torch.int64)
+        for tag in range(1, 256):
+            with self.subTest(tag=tag):
+                self._register_tagged_table("high", tag)
+                self._assert_tagged_encoding("high", tag, ids)
+
+    def test_cpu_high_tag_rejects_foreign_tags(self) -> None:
+        self._register_tagged_table("high", 128)
+        with self.assertRaisesRegex(RuntimeError, "already carry tag"):
+            self.client._encode_ids(
+                "high", torch.tensor([(1 << _KEY_TAG_SHIFT) | 7], dtype=torch.int64)
+            )
+        self._register_tagged_table("high", 255)
+        with self.assertRaisesRegex(RuntimeError, "already carry tag"):
+            self.client._encode_ids(
+                "high",
+                torch.tensor([(-(1 << 63)) | 7], dtype=torch.int64),
+            )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_cuda_high_tags_encode_without_readback_or_overflow(self) -> None:
+        ids = torch.tensor([0, 1, 3, _MAX_KEY_ID], dtype=torch.int64, device="cuda")
+        for tag in (128, 255):
+            with self.subTest(tag=tag):
+                self._register_tagged_table("high", tag)
+                with mock.patch.object(
+                    torch.Tensor,
+                    "item",
+                    side_effect=AssertionError("hot path must not read a scalar"),
+                ):
+                    self._assert_tagged_encoding("high", tag, ids)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_cuda_high_tag_validation_env_rejects_foreign_tags(self) -> None:
+        foreign = torch.tensor(
+            [(1 << _KEY_TAG_SHIFT) | 1], dtype=torch.int64, device="cuda"
+        )
+        self._register_tagged_table("high", 128)
+        with mock.patch.dict(
+            os.environ, {"RECSTORE_VALIDATE_KEY_TAGS": "1"}
+        ):
+            self._assert_tagged_encoding(
+                "high", 128, torch.tensor([0, 1, 3], dtype=torch.int64, device="cuda")
+            )
+            with self.assertRaisesRegex(RuntimeError, "already carry tag"):
+                self.client._encode_ids("high", foreign)
+
+        self._register_tagged_table("high", 255)
+        tagged_128 = torch.tensor(
+            [(-(1 << 63)) | 1], dtype=torch.int64, device="cuda"
+        )
+        with mock.patch.dict(
+            os.environ, {"RECSTORE_VALIDATE_KEY_TAGS": "1"}
+        ):
+            with self.assertRaisesRegex(RuntimeError, "already carry tag"):
+                self.client._encode_ids("high", tagged_128)
 
     def test_init_data_rejects_rows_outside_56_bit_space(self) -> None:
         self.client.ops = _FixedTagOps(tag=0)
