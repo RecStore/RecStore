@@ -1271,6 +1271,11 @@ public:
       LOG(ERROR) << "KVEngine checkpoint tracked a key with no value handle";
       return false;
     }
+    // The dump no longer needs the write lock: deferred retention keeps the
+    // snapshotted handles readable, and the non-deferred path still holds
+    // checkpoint_mu_ exclusively, so no writer can replace bytes in place.
+    if (online_lock.owns_lock())
+      online_lock.unlock();
     return WriteCheckpointFile(
         file, metadata, keys, deferred ? &handles : nullptr);
   }
@@ -2015,12 +2020,12 @@ private:
   }
 
   std::unique_lock<folly::SharedMutex> LockOnlineWrite() const {
-    std::unique_lock<folly::SharedMutex> lock(online_mu_, std::defer_lock);
-    if (online_store_ != nullptr) {
-      RethrowBackgroundError();
-      lock.lock();
-    }
-    return lock;
+    // Writers must serialize even when there is no online store: several
+    // index paths (notably BatchInsertKnownAbsent) are only correct for a
+    // single writer, and the engine has no other engine-level write lock.
+    // Readers keep using the lock-free/RCU paths.
+    RethrowBackgroundError();
+    return std::unique_lock<folly::SharedMutex>(online_mu_);
   }
 
   void RethrowBackgroundError() const {
