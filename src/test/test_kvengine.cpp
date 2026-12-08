@@ -361,6 +361,34 @@ public:
   }
 
 protected:
+  // Sets an environment variable for the test body and restores the previous
+  // value, so A/B switches never leak into sibling tests.
+  class ScopedEnvVar {
+  public:
+    ScopedEnvVar(const char* name, const char* value) : name_(name) {
+      const char* old = std::getenv(name_);
+      if (old != nullptr) {
+        old_value_ = old;
+        had_value_ = true;
+      }
+      setenv(name_, value, 1);
+    }
+    ~ScopedEnvVar() {
+      if (had_value_) {
+        setenv(name_, old_value_.c_str(), 1);
+      } else {
+        unsetenv(name_);
+      }
+    }
+    ScopedEnvVar(const ScopedEnvVar&)            = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+  private:
+    const char* name_;
+    std::string old_value_;
+    bool had_value_ = false;
+  };
+
   std::string CreateFixedLengthValue(const std::string& base_value) {
     std::string value = base_value;
     value.resize(128);
@@ -711,6 +739,161 @@ TEST_P(KVEngineCartesianTest, BatchGetFlatCopiesRowsAndZerosMissing) {
   EXPECT_EQ(stats.missing_rows, 1);
 }
 
+TEST_P(KVEngineCartesianTest, AsyncMissingInsertPublishesZeroRowsBeforeUpdate) {
+  if (value_type_ != "DRAM_VALUE_STORE") {
+    GTEST_SKIP() << "Async missing-row insert requires DRAM_VALUE_STORE";
+  }
+  ScopedEnvVar async_flag("RECSTORE_ASYNC_MISSING_INSERT", "1");
+
+  constexpr int64_t kDim     = 8;
+  const uint64_t missing_key = 5001;
+  const uint64_t barrier_key = 5002;
+  std::vector<float> seed(kDim, 5.0f);
+  std::vector<base::ConstArray<float>> seed_slices = {
+      base::ConstArray<float>(seed.data(), static_cast<int>(seed.size()))};
+  kv_engine_->BatchPut(
+      base::ConstArray<uint64_t>(&barrier_key, 1), &seed_slices, 0);
+
+  std::vector<float> out(kDim, -1.0f);
+  BaseKV::BatchGetFlatStats stats;
+  ASSERT_TRUE(kv_engine_->BatchGetFlat(
+      base::ConstArray<uint64_t>(&missing_key, 1),
+      out.data(),
+      1,
+      kDim,
+      0,
+      &stats));
+  EXPECT_EQ(stats.missing_rows, 1u);
+  for (float value : out) {
+    EXPECT_FLOAT_EQ(value, 0.0f);
+  }
+
+  // Any flat update is the publish barrier for the queued pre-insert.
+  std::vector<float> grads(kDim, 0.0f);
+  ASSERT_TRUE(kv_engine_->ApplySgdUpdateFlat(
+      base::ConstArray<uint64_t>(&barrier_key, 1),
+      grads.data(),
+      1,
+      kDim,
+      0.1f,
+      0,
+      0));
+
+  std::string value;
+  kv_engine_->Get(missing_key, value, 0);
+  ASSERT_EQ(value.size(), static_cast<size_t>(kDim) * sizeof(float));
+  const auto* floats = reinterpret_cast<const float*>(value.data());
+  for (int64_t col = 0; col < kDim; ++col) {
+    EXPECT_FLOAT_EQ(floats[col], 0.0f);
+  }
+}
+
+TEST_P(KVEngineCartesianTest, AsyncMissingInsertKeepsConcurrentPutValue) {
+  if (value_type_ != "DRAM_VALUE_STORE") {
+    GTEST_SKIP() << "Async missing-row insert requires DRAM_VALUE_STORE";
+  }
+  ScopedEnvVar async_flag("RECSTORE_ASYNC_MISSING_INSERT", "1");
+
+  constexpr int64_t kDim     = 8;
+  const uint64_t missing_key = 5101;
+  const uint64_t barrier_key = 5102;
+  std::vector<float> seed(kDim, 1.0f);
+  std::vector<base::ConstArray<float>> seed_slices = {
+      base::ConstArray<float>(seed.data(), static_cast<int>(seed.size()))};
+  kv_engine_->BatchPut(
+      base::ConstArray<uint64_t>(&barrier_key, 1), &seed_slices, 0);
+
+  std::vector<float> out(kDim, -1.0f);
+  ASSERT_TRUE(kv_engine_->BatchGetFlat(
+      base::ConstArray<uint64_t>(&missing_key, 1), out.data(), 1, kDim, 0));
+
+  // A real value lands before the worker publishes its zero row. The publish
+  // path re-checks the index, so whichever order wins keeps this value.
+  std::vector<float> put_row(kDim, 3.0f);
+  std::vector<base::ConstArray<float>> put_slices = {base::ConstArray<float>(
+      put_row.data(), static_cast<int>(put_row.size()))};
+  kv_engine_->BatchPut(
+      base::ConstArray<uint64_t>(&missing_key, 1), &put_slices, 0);
+
+  std::vector<float> grads(kDim, 0.0f);
+  ASSERT_TRUE(kv_engine_->ApplySgdUpdateFlat(
+      base::ConstArray<uint64_t>(&barrier_key, 1),
+      grads.data(),
+      1,
+      kDim,
+      0.1f,
+      0,
+      0));
+
+  std::string value;
+  kv_engine_->Get(missing_key, value, 0);
+  ASSERT_EQ(value.size(), static_cast<size_t>(kDim) * sizeof(float));
+  const auto* floats = reinterpret_cast<const float*>(value.data());
+  for (int64_t col = 0; col < kDim; ++col) {
+    EXPECT_FLOAT_EQ(floats[col], 3.0f);
+  }
+}
+
+TEST_P(KVEngineCartesianTest, AsyncMissingInsertDisabledLeavesRowsMissing) {
+  if (value_type_ != "DRAM_VALUE_STORE") {
+    GTEST_SKIP() << "Async missing-row insert requires DRAM_VALUE_STORE";
+  }
+  ScopedEnvVar async_flag("RECSTORE_ASYNC_MISSING_INSERT", "0");
+
+  constexpr int64_t kDim     = 8;
+  const uint64_t missing_key = 5201;
+  const uint64_t barrier_key = 5202;
+  std::vector<float> seed(kDim, 2.0f);
+  std::vector<base::ConstArray<float>> seed_slices = {
+      base::ConstArray<float>(seed.data(), static_cast<int>(seed.size()))};
+  kv_engine_->BatchPut(
+      base::ConstArray<uint64_t>(&barrier_key, 1), &seed_slices, 0);
+
+  std::vector<float> out(kDim, -1.0f);
+  ASSERT_TRUE(kv_engine_->BatchGetFlat(
+      base::ConstArray<uint64_t>(&missing_key, 1), out.data(), 1, kDim, 0));
+
+  std::vector<float> grads(kDim, 0.0f);
+  ASSERT_TRUE(kv_engine_->ApplySgdUpdateFlat(
+      base::ConstArray<uint64_t>(&barrier_key, 1),
+      grads.data(),
+      1,
+      kDim,
+      0.1f,
+      0,
+      0));
+
+  std::string value;
+  kv_engine_->Get(missing_key, value, 0);
+  EXPECT_TRUE(value.empty());
+}
+
+TEST_P(KVEngineCartesianTest, AsyncMissingInsertJoinsWorkerOnDestruction) {
+  if (value_type_ != "DRAM_VALUE_STORE") {
+    GTEST_SKIP() << "Async missing-row insert requires DRAM_VALUE_STORE";
+  }
+  ScopedEnvVar async_flag("RECSTORE_ASYNC_MISSING_INSERT", "1");
+
+  constexpr int64_t kDim = 8;
+  std::vector<uint64_t> keys(64);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    keys[i] = 5300 + i;
+  }
+  std::vector<float> out(keys.size() * kDim, -1.0f);
+  BaseKV::BatchGetFlatStats stats;
+  ASSERT_TRUE(kv_engine_->BatchGetFlat(
+      base::ConstArray<uint64_t>(keys.data(), keys.size()),
+      out.data(),
+      static_cast<int64_t>(keys.size()),
+      kDim,
+      0,
+      &stats));
+  EXPECT_EQ(stats.missing_rows, keys.size());
+  // Destroying the engine while a job is queued or in flight must join the
+  // worker without hanging or throwing.
+  kv_engine_.reset();
+}
+
 TEST_P(KVEngineCartesianTest, BatchGetFlatRejectsMismatchedDim) {
   const std::vector<uint64_t> keys            = {21};
   std::vector<float> row                      = {1.0f, 2.0f, 3.0f, 4.0f};
@@ -939,6 +1122,99 @@ TEST_P(KVEngineCartesianTest,
   const auto* floats = reinterpret_cast<const float*>(value.data());
   for (int64_t col = 0; col < kDim; ++col) {
     EXPECT_FLOAT_EQ(floats[col], -7.0f);
+  }
+}
+
+TEST_P(KVEngineCartesianTest,
+       ApplySgdUpdateFlatConcurrentMissesPublishOneEntry) {
+  if (value_type_ != "DRAM_VALUE_STORE") {
+    GTEST_SKIP() << "Direct flat SGD update requires DRAM_VALUE_STORE";
+  }
+
+  constexpr int64_t kDim = 32;
+  constexpr int kThreads = 8;
+  constexpr int kRounds  = 20;
+  constexpr float kLr    = 0.01f;
+  constexpr float kGrad  = 1.0f;
+  std::vector<uint64_t> keys;
+  for (uint64_t i = 0; i < 32; ++i) {
+    keys.push_back(9000 + i);
+  }
+  std::vector<float> grads(keys.size() * kDim, kGrad);
+  std::atomic<int> failures{0};
+
+  // All writers start from an empty index and race to publish the same rows.
+  // Two publishers would create a second index entry, leak a value row, and
+  // drop one batch of gradients.
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&]() {
+      for (int round = 0; round < kRounds; ++round) {
+        if (!kv_engine_->ApplySgdUpdateFlat(
+                base::ConstArray<uint64_t>(keys),
+                grads.data(),
+                static_cast<int64_t>(keys.size()),
+                kDim,
+                kLr,
+                0,
+                0)) {
+          ++failures;
+          return;
+        }
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  ASSERT_EQ(failures.load(), 0);
+
+  const float expected = -kLr * kGrad * static_cast<float>(kThreads * kRounds);
+  for (uint64_t key : keys) {
+    std::string value;
+    kv_engine_->Get(key, value, 0);
+    ASSERT_EQ(value.size(), sizeof(float) * kDim) << "key " << key;
+    const auto* floats = reinterpret_cast<const float*>(value.data());
+    for (int64_t col = 0; col < kDim; ++col) {
+      EXPECT_NEAR(floats[col], expected, 1e-4f) << "key " << key;
+    }
+  }
+
+  // clear() removes one entry per tracked key. A duplicated entry would
+  // survive and keep reporting the key as present.
+  kv_engine_->clear();
+  for (uint64_t key : keys) {
+    EXPECT_FALSE(kv_engine_->Exists(key, 0)) << "key " << key;
+  }
+}
+
+TEST_P(KVEngineCartesianTest, ApplySgdUpdateFlatRangeDrainsQueuedMissInsert) {
+  if (value_type_ != "DRAM_VALUE_STORE") {
+    GTEST_SKIP() << "Async missing-row insert requires DRAM_VALUE_STORE";
+  }
+  ScopedEnvVar async_flag("RECSTORE_ASYNC_MISSING_INSERT", "1");
+
+  constexpr int64_t kDim     = 32;
+  const uint64_t missing_key = 5201;
+  base::ConstArray<uint64_t> keys(&missing_key, 1);
+
+  // The read miss queues an async zero-row publication for this key.
+  std::vector<float> out(kDim, -1.0f);
+  ASSERT_TRUE(kv_engine_->BatchGetFlat(keys, out.data(), 1, kDim, 0));
+
+  // The range update rejects rows that are still missing, so it must drain
+  // the queued publication instead of racing it.
+  std::vector<float> grads(kDim, 2.0f);
+  ASSERT_TRUE(kv_engine_->ApplySgdUpdateFlatRange(
+      keys, grads.data(), 1, kDim, 0, kDim, 0.5f, 0));
+
+  std::string value;
+  kv_engine_->Get(missing_key, value, 0);
+  ASSERT_EQ(value.size(), static_cast<size_t>(kDim) * sizeof(float));
+  const auto* floats = reinterpret_cast<const float*>(value.data());
+  for (int64_t col = 0; col < kDim; ++col) {
+    EXPECT_FLOAT_EQ(floats[col], -1.0f);
   }
 }
 
