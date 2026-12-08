@@ -366,7 +366,6 @@ public:
       state.active.clear();
     }
     generation_ = NextGeneration();
-    total_malloc_.store(0, std::memory_order_relaxed);
   }
 
   char* BackingData() const override { return shm_file_->Data(); }

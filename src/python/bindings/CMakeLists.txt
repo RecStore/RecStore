@@ -54,6 +54,7 @@ target_link_libraries(_recstore_kv PRIVATE
   base
   base_memory
   extendible_hash
+  Folly::folly
   OpenMP::OpenMP_CXX
 )
 
