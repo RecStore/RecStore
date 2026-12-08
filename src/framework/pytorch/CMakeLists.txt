@@ -7,7 +7,10 @@ add_library(recstore_torch_ops SHARED
     op_base.cc
     op_flat.cc
     op_prefetch.cc
-    op_bagpipe.cc
+    cache/cache_bindings.cc
+    op_sparse_gradient_commit.cc
+    cache/tensor_adapter.cc
+    cache/bagpipe_bindings.cc
     op_profile.cc
     ../op.cc
     ../common/local_shm_kv_client_op.cc
@@ -16,7 +19,9 @@ add_library(recstore_torch_ops SHARED
     ../common/local_shm_op_component.cc
     ../common/ps_client_config_adapter.cc
     ../../ps/client_factory.cc
-    ${PROJECT_SOURCE_DIR}/src/ps/rdma/rc_options.cc
+    # rc_options.cc is deliberately not compiled here: it also lives in
+    # libwq_ps_client.so (which this target links), and a second copy makes
+    # gflags abort with a duplicate-registration error at import time.
     ${PROJECT_SOURCE_DIR}/src/ps/rdma/rdma_ps_client_adapter.cc
     boost_regex_cxx11_inst.cc
 )
@@ -24,7 +29,7 @@ add_library(recstore_torch_ops SHARED
 # CUDA-runtime host helpers live in a .cu so the family .cc files stay free of
 # CUDA includes and __has_include guards. CPU-only builds use a stub instead.
 if(ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
-    target_sources(recstore_torch_ops PRIVATE op_cuda_runtime.cu)
+    target_sources(recstore_torch_ops PRIVATE op_cuda_runtime.cu ../gpu/host_memory.cu)
     target_compile_options(recstore_torch_ops PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
     # The top-level set(CUDA_SEPARABLE_COMPILATION ON) is cleared by the
@@ -34,7 +39,7 @@ if(ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
     set_target_properties(recstore_torch_ops PROPERTIES
         CUDA_SEPARABLE_COMPILATION ON)
 else()
-    target_sources(recstore_torch_ops PRIVATE op_cuda_runtime_cpu.cc)
+    target_sources(recstore_torch_ops PRIVATE op_cuda_runtime_cpu.cc ../gpu/host_memory_cpu.cc)
 endif()
 
 target_compile_definitions(recstore_torch_ops PRIVATE _GLIBCXX_USE_CXX11_ABI=1)
@@ -51,9 +56,7 @@ target_include_directories(recstore_torch_ops PRIVATE
     ${PROJECT_SOURCE_DIR}/src/ps/grpc
 )
 
-option(USE_PERF_REPORT "Enable performance reporting in Debug mode" OFF)
-
-if(CMAKE_BUILD_TYPE MATCHES "Debug" AND USE_PERF_REPORT)
+if(USE_PERF_REPORT)
     target_compile_definitions(recstore_torch_ops PRIVATE ENABLE_PERF_REPORT)
     target_link_libraries(recstore_torch_ops PRIVATE report_client)
 endif()
@@ -75,11 +78,14 @@ target_link_libraries(recstore_torch_ops PRIVATE
 )
 
 if(TARGET framework_gpu_cache)
+    target_sources(recstore_torch_ops PRIVATE cache/gpu_cache_adapter.cu)
     target_compile_definitions(recstore_torch_ops PRIVATE RECSTORE_ENABLE_GPU_CACHE)
     target_link_libraries(recstore_torch_ops PRIVATE framework_gpu_cache)
 endif()
 
-target_link_options(recstore_torch_ops PRIVATE -Wl,--no-as-needed)
+# libunwind (pulled in by cpptrace) must not win the _Unwind_* symbols:
+# load libgcc_s first so C++ exceptions unwind with the libstdc++ runtime.
+target_link_options(recstore_torch_ops PRIVATE -Wl,--no-as-needed -lgcc_s)
 
 # Set the required C++ standard.
 set_target_properties(recstore_torch_ops PROPERTIES

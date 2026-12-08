@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <future>
 #include <mutex>
@@ -44,6 +45,7 @@ struct PrefetchBatch {
     response_readers_.resize(request_num);
     cqs_             = std::make_unique<grpc::CompletionQueue>();
     completed_count_ = 0;
+    failed_          = false;
   }
 
   PrefetchBatch(PrefetchBatch&& other) noexcept
@@ -54,8 +56,10 @@ struct PrefetchBatch {
         responses_(std::move(other.responses_)),
         response_readers_(std::move(other.response_readers_)),
         batch_size_(other.batch_size_),
-        cqs_(std::move(other.cqs_)),
-        completed_count_(other.completed_count_) {
+        completed_count_(other.completed_count_),
+        failed_(other.failed_),
+        error_(std::move(other.error_)),
+        cqs_(std::move(other.cqs_)) {
     other.batch_size_ = 0;
   }
   PrefetchBatch(const PrefetchBatch&)            = delete;
@@ -72,6 +76,11 @@ struct PrefetchBatch {
 
   int batch_size_;
   int completed_count_;
+  // Set when at least one batched RPC failed or the wait timed out. The
+  // response payload cannot be trusted afterwards; GetPrefetchResult reports
+  // the recorded error instead of returning partially zeroed rows.
+  bool failed_;
+  std::string error_;
   std::unique_ptr<grpc::CompletionQueue> cqs_;
 };
 
@@ -85,8 +94,18 @@ public:
 
   ~GRPCParameterClient() {}
 
+  int64_t ExchangeSparseGradientCommit(const std::string& table,
+                                       const std::string& payload) override;
+
   int GetParameter(const base::ConstArray<uint64_t>& keys,
                    base::RecTensor& values) override;
+
+  bool GetParameterFlatWithFound(
+      const base::ConstArray<uint64_t>& keys,
+      float* values,
+      uint8_t* found,
+      int64_t num_rows,
+      int64_t embedding_dim) override;
 
   int PutParameter(const base::ConstArray<uint64_t>& keys,
                    const base::RecTensor& values) override;
@@ -106,6 +125,9 @@ public:
   bool LoadCkpt(const std::vector<std::string>& model_config_path,
                 const std::vector<std::string>& emb_file_path);
 
+  // Transport-level GET retries this client has issued so far (cumulative).
+  int64_t GetParameterRetryCount() const { return get_param_retries_; }
+
   bool
   SaveCheckpoint(const std::string& path, const std::string& metadata) override;
   bool
@@ -116,12 +138,15 @@ public:
 
   int UpdateParameter(const std::string& table_name,
                       const base::ConstArray<uint64_t>& keys,
-                      const base::RecTensor& grads) override;
+                      const base::RecTensor& grads,
+                      float learning_rate = 0.0f) override;
 
   int InitEmbeddingTable(const std::string& table_name,
                          const recstore::EmbeddingTableConfig& config) override;
 
   uint64_t PrefetchParameter(const base::ConstArray<uint64_t>& keys) override;
+  // Returns true once the batch is terminal: either every response arrived or
+  // at least one RPC failed. GetPrefetchResult() reports which one it was.
   bool IsPrefetchDone(uint64_t prefetch_id) override;
   void WaitForPrefetch(uint64_t prefetch_id) override;
   bool
@@ -140,6 +165,7 @@ protected:
   std::vector<GetParameterRequest> get_param_requests_;
   std::vector<GetParameterResponse> get_param_responses_;
   std::vector<std::unique_ptr<grpc::ClientContext>> get_param_contexts_;
+  std::atomic<int64_t> get_param_retries_{0};
   std::vector<
       std::unique_ptr<grpc::ClientAsyncResponseReader<GetParameterResponse>>>
       get_param_resonse_readers_;
@@ -148,6 +174,14 @@ protected:
   std::unique_ptr<grpc::CompletionQueue> cq_;
 
 private:
+  // Shared request/response loop for GetParameter and
+  // GetParameterFlatWithFound. When found != nullptr each row is marked
+  // present iff the server returned a non-empty compressed item for it.
+  int GetParameterImpl(const base::ConstArray<uint64_t>& keys,
+                       float* dst,
+                       int64_t embedding_dim,
+                       uint8_t* found);
+
   std::mutex prefetch_mu_;
   std::unordered_map<uint64_t, struct PrefetchBatch> prefetch_batches_;
   // start from 1

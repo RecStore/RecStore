@@ -144,12 +144,15 @@ public:
   int TotalSlots() const;
   void RegisterLocalMemoryRegion(void* base, std::size_t bytes);
   int SlotIndex(int client_id, int qp_index, int slot_in_qp) const;
+  // Unchecked variants for callers that enumerate the configured slot space.
+  int SlotIndexUnchecked(int client_id, int qp_index, int slot_in_qp) const;
   void DecodeSlotIndex(
       int slot_index, int* client_id, int* qp_index, int* slot_in_qp) const;
   void* RequestSlot(int slot_index) const;
   RequestDescriptor* RequestDescriptorAt(int slot_index) const;
   char* RequestPayloadAt(int slot_index) const;
   CommitWord* RequestCommitAt(int slot_index) const;
+  CommitWord* RequestCommitAtUnchecked(int slot_index) const;
 
   struct ResponseView {
     void* slot         = nullptr; // Base address of the client response slot.
@@ -167,6 +170,10 @@ public:
   // rebuild, so a caller that captured it before posting can tell whether the
   // slot it is about to write still belongs to the same client generation.
   std::uint64_t ResponseEpoch(int client_id, int qp_index) const;
+  // Largest SGE count a response payload WR toward (client_id, qp_index) may
+  // carry. The device can grant fewer SGEs per WR than the requested cap, and a
+  // WR above the granted value is rejected by ibv_post_send() with EINVAL.
+  std::size_t MaxResponseSgesPerWr(int client_id, int qp_index) const;
   // Number of response payload posts refused because the lane was rebuilt after
   // the request was accepted (RcLaneRebuiltDuringResponse). A non-zero value is
   // direct evidence that the rebuild fence fired instead of merely that no bad
@@ -229,6 +236,8 @@ private:
 
   RcTransportConfig config_; // Transport sizing and namespace config.
   std::vector<Lane> lanes_;  // One verbs RC lane per qp_index.
+  // Local MR addresses survive QP rebuilds and are fixed until destruction.
+  std::vector<void*> request_slots_;
   // Fence observability: incremented by WriteResponsePayloadSg() when it
   // refuses to post into a rebuilt lane.
   std::atomic<std::uint64_t> response_rejected_epoch_count_{0};

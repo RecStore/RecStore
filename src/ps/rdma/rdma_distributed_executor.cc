@@ -33,6 +33,7 @@ RdmaDistributedExecutor::~RdmaDistributedExecutor() {
       LOG(ERROR) << "failed to release RDMA batch during shutdown: "
                  << error.what();
     }
+    RecycleReceiveBuffers(&batch.receive_buffers);
   }
   for (auto& [update_id, update] : pending_updates_) {
     (void)update_id;
@@ -55,12 +56,55 @@ petps::PetPSClient* RdmaDistributedExecutor::ClientAt(int client_index) const {
   return clients_[static_cast<std::size_t>(client_index)];
 }
 
+std::vector<char>
+RdmaDistributedExecutor::AcquireReceiveBuffer(std::size_t bytes) const {
+  {
+    std::lock_guard<std::mutex> guard(recv_pool_mu_);
+    for (auto it = recv_pool_.begin(); it != recv_pool_.end(); ++it) {
+      if (it->size() < bytes) {
+        continue;
+      }
+      std::vector<char> buffer = std::move(*it);
+      recv_pool_bytes_ -= buffer.size();
+      recv_pool_.erase(it);
+      return buffer;
+    }
+  }
+  // Cold path: first call for this size. The server overwrites the whole
+  // response before reporting kOk, so this zero-fill only exists because
+  // std::vector cannot grow without initializing.
+  return std::vector<char>(bytes, 0);
+}
+
+void RdmaDistributedExecutor::RecycleReceiveBuffers(
+    std::vector<std::vector<char>>* buffers) const {
+  if (buffers == nullptr || buffers->empty()) {
+    return;
+  }
+  // Idle buffers are capped by count and by bytes: peak count tracks in-flight
+  // chunks (bounded by max_keys_per_request), while the byte budget keeps large
+  // value sizes from turning the pool into a second copy of the table.
+  constexpr std::size_t kMaxPooledReceiveBuffers = 64;
+  constexpr std::size_t kMaxPooledReceiveBytes   = 64ull * 1024 * 1024;
+  std::lock_guard<std::mutex> guard(recv_pool_mu_);
+  for (auto& buffer : *buffers) {
+    if (recv_pool_.size() >= kMaxPooledReceiveBuffers ||
+        recv_pool_bytes_ + buffer.size() > kMaxPooledReceiveBytes) {
+      break;
+    }
+    recv_pool_bytes_ += buffer.size();
+    recv_pool_.push_back(std::move(buffer));
+  }
+  buffers->clear();
+}
+
 int RdmaDistributedExecutor::RegisterBatch(shard_routing::BatchRequest batch) {
   std::unique_lock<std::mutex> guard(batches_mu_);
   if (next_id_ < std::numeric_limits<int>::min() ||
       next_id_ > std::numeric_limits<int>::max()) {
     guard.unlock();
     ReleaseShardRpcs(&batch.shard_rpcs);
+    RecycleReceiveBuffers(&batch.receive_buffers);
     throw std::runtime_error("RDMA distributed batch handle space exhausted");
   }
   const int batch_id = static_cast<int>(next_id_);
@@ -68,6 +112,7 @@ int RdmaDistributedExecutor::RegisterBatch(shard_routing::BatchRequest batch) {
   if (batches_.find(batch_id) != batches_.end()) {
     guard.unlock();
     ReleaseShardRpcs(&batch.shard_rpcs);
+    RecycleReceiveBuffers(&batch.receive_buffers);
     throw std::runtime_error("duplicate RDMA distributed batch handle");
   }
   if (!batches_.emplace(batch_id, std::move(batch)).second) {
@@ -83,28 +128,100 @@ int RdmaDistributedExecutor::SubmitGetParameter(
     float* values,
     bool is_async,
     int async_req_id,
-    std::size_t max_in_flight) {
+    std::size_t max_in_flight,
+    bool write_status_word,
+    std::uint8_t* found) {
   if (values == nullptr || value_size <= 0 || max_in_flight == 0) {
     throw std::invalid_argument("invalid RDMA GET request");
   }
 
   shard_routing::BatchRequest batch;
-  batch.user_buffer     = values;
-  batch.total_key_count = total_key_count;
-  batch.value_size      = value_size;
-  shard_routing::WriteBatchStatus(&batch, value_size);
+  batch.user_buffer       = values;
+  batch.user_found        = found;
+  batch.with_found        = found != nullptr;
+  batch.total_key_count   = total_key_count;
+  batch.value_size        = value_size;
+  batch.write_status_word = write_status_word;
+  if (write_status_word) {
+    shard_routing::WriteBatchStatus(&batch, value_size);
+  }
   batch.receive_buffers.reserve(chunks.size());
   batch.shard_rpcs.reserve(chunks.size());
   std::vector<shard_routing::PendingShardRpc> window;
   window.reserve(std::min(max_in_flight, chunks.size()));
 
-  auto drain_window = [this, &batch, &window]() {
-    WaitShardRpcs(window);
-    ReleaseShardRpcs(&window);
-    for (auto& pending : window) {
-      batch.shard_rpcs.push_back(std::move(pending));
+  auto drain_window = [this, &batch, &window, is_async]() {
+    if (is_async) {
+      WaitShardRpcs(window);
+      ReleaseShardRpcs(&window);
+      for (auto& pending : window) {
+        batch.shard_rpcs.push_back(std::move(pending));
+      }
+      window.clear();
+      return;
+    }
+
+    // Sync GETs have no usable public handle until every window finishes, so
+    // merge each completed window before returning its slots. Borrowing the
+    // slot payload avoids the extra copy into a per-chunk staging buffer.
+    // ponytail: sync-only; async/prefetch keep their staging path until
+    // measured.
+    std::vector<const float*> payloads(window.size(), nullptr);
+    std::int32_t window_status =
+        static_cast<std::int32_t>(petps::RpcStatus::kOk);
+    std::exception_ptr first_error;
+    for (std::size_t i = 0; i < window.size(); ++i) {
+      auto& pending = window[i];
+      try {
+        std::int32_t status = static_cast<std::int32_t>(petps::RpcStatus::kOk);
+        const float* payload =
+            ClientAt(pending.client_index)
+                ->BorrowGetResultPayload(
+                    pending.rpc_id, nullptr, nullptr, &status);
+        if (payload == nullptr) {
+          throw std::runtime_error("RDMA GET result is no longer available");
+        }
+        payloads[i] = payload;
+        if (status != static_cast<std::int32_t>(petps::RpcStatus::kOk) &&
+            window_status == static_cast<std::int32_t>(petps::RpcStatus::kOk)) {
+          window_status = status;
+        }
+      } catch (...) {
+        if (first_error == nullptr) {
+          first_error = std::current_exception();
+        }
+      }
+    }
+
+    const bool batch_ok =
+        batch.status_code ==
+            static_cast<std::int32_t>(petps::RpcStatus::kPending) ||
+        batch.status_code == static_cast<std::int32_t>(petps::RpcStatus::kOk);
+    if (first_error == nullptr && batch_ok &&
+        window_status == static_cast<std::int32_t>(petps::RpcStatus::kOk)) {
+      for (std::size_t i = 0; i < window.size(); ++i) {
+        shard_routing::MergePendingRows(
+            window[i],
+            payloads[i],
+            batch.user_buffer,
+            batch.user_found,
+            batch.value_size);
+      }
+    } else if (first_error == nullptr && batch_ok) {
+      batch.status_code = window_status;
+    }
+
+    try {
+      ReleaseShardRpcs(&window);
+    } catch (...) {
+      if (first_error == nullptr) {
+        first_error = std::current_exception();
+      }
     }
     window.clear();
+    if (first_error != nullptr) {
+      std::rethrow_exception(first_error);
+    }
   };
 
   try {
@@ -121,11 +238,13 @@ int RdmaDistributedExecutor::SubmitGetParameter(
         }
       }
       auto* client = ClientAt(chunk.client_index);
-      batch.receive_buffers.emplace_back(
-          chunk.keys.size() * static_cast<std::size_t>(value_size) +
-              sizeof(std::int32_t),
-          0);
-      void* recv = batch.receive_buffers.back().data();
+      void* recv   = nullptr;
+      if (is_async) {
+        batch.receive_buffers.push_back(AcquireReceiveBuffer(
+            chunk.keys.size() * static_cast<std::size_t>(value_size) +
+            (batch.with_found ? chunk.keys.size() : 0) + sizeof(std::int32_t)));
+        recv = batch.receive_buffers.back().data();
+      }
       shard_routing::PendingShardRpc pending{
           chunk.shard_id,
           chunk.client_index,
@@ -133,13 +252,15 @@ int RdmaDistributedExecutor::SubmitGetParameter(
           chunk.positions,
           recv,
           chunk.keys.size(),
+          batch.with_found,
       };
       pending.rpc_id = client->GetParameter(
           base::ConstArray<std::uint64_t>(chunk.keys),
           static_cast<float*>(recv),
-          is_async,
+          /*isAsync=*/true,
           async_req_id,
-          value_size / static_cast<int>(sizeof(float)));
+          value_size / static_cast<int>(sizeof(float)),
+          batch.with_found);
       if (pending.rpc_id < 0) {
         throw std::runtime_error("failed to submit RDMA GET");
       }
@@ -149,17 +270,63 @@ int RdmaDistributedExecutor::SubmitGetParameter(
       }
     }
   } catch (...) {
-    ReleaseShardRpcs(&window);
-    ReleaseShardRpcs(&batch.shard_rpcs);
-    throw;
+    const auto error = std::current_exception();
+    // Accepted RPCs must finish or retire their lanes before slots are reused.
+    try {
+      if (is_async) {
+        WaitShardRpcs(window);
+      } else {
+        for (const auto& pending : window) {
+          (void)ClientAt(pending.client_index)
+              ->BorrowGetResultPayload(
+                  pending.rpc_id, nullptr, nullptr, nullptr);
+        }
+      }
+    } catch (...) {
+    }
+    try {
+      ReleaseShardRpcs(&window);
+    } catch (...) {
+    }
+    try {
+      ReleaseShardRpcs(&batch.shard_rpcs);
+    } catch (...) {
+    }
+    try {
+      RecycleReceiveBuffers(&batch.receive_buffers);
+    } catch (...) {
+    }
+    std::rethrow_exception(error);
   }
-  for (auto& pending : window) {
-    batch.shard_rpcs.push_back(std::move(pending));
+  if (is_async) {
+    for (auto& pending : window) {
+      batch.shard_rpcs.push_back(std::move(pending));
+    }
+  } else {
+    drain_window();
+    if (batch.status_code ==
+        static_cast<std::int32_t>(petps::RpcStatus::kPending)) {
+      batch.status_code = static_cast<std::int32_t>(petps::RpcStatus::kOk);
+    }
+    batch.assembled = true;
+    if (batch.write_status_word) {
+      shard_routing::WriteBatchStatus(&batch, value_size);
+    }
   }
 
   const int batch_id = RegisterBatch(std::move(batch));
   if (!is_async) {
-    WaitBatch(batch_id);
+    try {
+      WaitBatch(batch_id);
+    } catch (...) {
+      const auto error = std::current_exception();
+      try {
+        ReleaseBatch(batch_id);
+      } catch (...) {
+        // Preserve the wait failure; the caller never received this handle.
+      }
+      std::rethrow_exception(error);
+    }
   }
   return batch_id;
 }
@@ -175,7 +342,9 @@ bool RdmaDistributedExecutor::FinalizeBatch(
   if (batch->status_code == static_cast<std::int32_t>(petps::RpcStatus::kOk)) {
     shard_routing::MergeBatchRows(batch, batch->value_size);
   }
-  shard_routing::WriteBatchStatus(batch, batch->value_size);
+  if (batch->write_status_word) {
+    shard_routing::WriteBatchStatus(batch, batch->value_size);
+  }
   batch->assembled = true;
   return batch->status_code == static_cast<std::int32_t>(petps::RpcStatus::kOk);
 }
@@ -316,33 +485,24 @@ void RdmaDistributedExecutor::ReleasePrefetch(std::uint64_t prefetch_id) {
 
 void RdmaDistributedExecutor::WaitShardRpcs(
     const std::vector<shard_routing::PendingShardRpc>& shard_rpcs) const {
-  std::vector<bool> finished(shard_rpcs.size(), false);
-  std::size_t remaining = 0;
-  for (std::size_t i = 0; i < shard_rpcs.size(); ++i) {
-    finished[i] = shard_rpcs[i].released;
-    if (!finished[i]) {
-      ++remaining;
+  // Every RPC in this window is already submitted; waiting preserves overlap.
+  std::exception_ptr first_error;
+  for (const auto& pending : shard_rpcs) {
+    if (pending.released) {
+      continue;
+    }
+    try {
+      ClientAt(pending.client_index)->WaitRPCFinish(pending.rpc_id);
+    } catch (...) {
+      if (first_error == nullptr) {
+        first_error = std::current_exception();
+      }
     }
   }
-  while (remaining > 0) {
-    bool made_progress = false;
-    for (std::size_t i = 0; i < shard_rpcs.size(); ++i) {
-      if (finished[i]) {
-        continue;
-      }
-      const auto& pending = shard_rpcs[i];
-      auto* client        = ClientAt(pending.client_index);
-      if (!client->QueryRPCFinished(pending.rpc_id)) {
-        continue;
-      }
-      client->WaitRPCFinish(pending.rpc_id);
-      finished[i]   = true;
-      made_progress = true;
-      --remaining;
-    }
-    if (!made_progress) {
-      std::this_thread::yield();
-    }
+  // Later RPCs must also finish or retire before the caller releases the
+  // window.
+  if (first_error != nullptr) {
+    std::rethrow_exception(first_error);
   }
 }
 
@@ -468,7 +628,8 @@ std::uint64_t RdmaDistributedExecutor::SubmitUpdateParameterFlat(
     const float* grads,
     std::size_t embedding_dim,
     const std::vector<shard_routing::ShardChunk>& chunks,
-    std::size_t max_in_flight) {
+    std::size_t max_in_flight,
+    float learning_rate) {
   if ((keys.Size() > 0 && grads == nullptr) || embedding_dim == 0 ||
       max_in_flight == 0) {
     throw std::invalid_argument("invalid RDMA flat UPDATE request");
@@ -498,7 +659,8 @@ std::uint64_t RdmaDistributedExecutor::SubmitUpdateParameterFlat(
                     table_name,
                     base::ConstArray<std::uint64_t>(chunk.keys),
                     grads + chunk.positions.front() * embedding_dim,
-                    embedding_dim)
+                    embedding_dim,
+                    learning_rate)
               : client->SubmitUpdateParameterFlatGather(
                     table_name,
                     keys.Data(),
@@ -506,7 +668,8 @@ std::uint64_t RdmaDistributedExecutor::SubmitUpdateParameterFlat(
                     keys.Size(),
                     embedding_dim,
                     chunk.positions.data(),
-                    chunk.positions.size());
+                    chunk.positions.size(),
+                    learning_rate);
       if (rpc_id < 0) {
         throw std::runtime_error("failed to submit RDMA embedding update");
       }
@@ -550,7 +713,7 @@ int RdmaDistributedExecutor::WaitUpdateParameterFlat(std::uint64_t update_id) {
   return WaitUpdateRpcs(&update.shard_rpcs);
 }
 
-void RdmaDistributedExecutor::WaitBatch(int batch_id) {
+bool RdmaDistributedExecutor::WaitBatch(int batch_id) {
   std::vector<shard_routing::PendingShardRpc> shard_rpcs;
   {
     std::lock_guard<std::mutex> guard(batches_mu_);
@@ -559,7 +722,8 @@ void RdmaDistributedExecutor::WaitBatch(int batch_id) {
       throw std::runtime_error("unknown RDMA distributed batch handle");
     }
     if (it->second.assembled) {
-      return;
+      return it->second.status_code ==
+             static_cast<std::int32_t>(petps::RpcStatus::kOk);
     }
     shard_rpcs = it->second.shard_rpcs;
   }
@@ -569,7 +733,40 @@ void RdmaDistributedExecutor::WaitBatch(int batch_id) {
   if (it == batches_.end()) {
     throw std::runtime_error("RDMA distributed batch released while waiting");
   }
-  FinalizeBatch(&it->second);
+  return FinalizeBatch(&it->second);
+}
+
+bool RdmaDistributedExecutor::HasGetSlotCapacity(
+    const std::vector<shard_routing::ShardChunk>& chunks,
+    std::size_t max_in_flight) const {
+  if (max_in_flight == 0) {
+    return false;
+  }
+  std::vector<std::size_t> required(clients_.size(), 0);
+  for (const auto& chunk : chunks) {
+    auto& count = required.at(static_cast<std::size_t>(chunk.client_index));
+    // Each submission window has at most max_in_flight RPCs across all shards.
+    if (count < max_in_flight) {
+      ++count;
+    }
+  }
+  for (std::size_t client = 0; client < required.size(); ++client) {
+    if (required[client] > 0 && !ClientAt(static_cast<int>(client))
+                                     ->HasAvailableSlots(required[client])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void RdmaDistributedExecutor::DrainBatchSlots() {
+  std::lock_guard<std::mutex> guard(batches_mu_);
+  for (auto& entry : batches_) {
+    auto& batch = entry.second;
+    WaitShardRpcs(batch.shard_rpcs);
+    FinalizeBatch(&batch);
+    ReleaseShardRpcs(&batch.shard_rpcs);
+  }
 }
 
 void RdmaDistributedExecutor::ReleaseBatch(int batch_id) {
@@ -585,6 +782,7 @@ void RdmaDistributedExecutor::ReleaseBatch(int batch_id) {
     batches_.erase(it);
   }
   ReleaseShardRpcs(&batch.shard_rpcs);
+  RecycleReceiveBuffers(&batch.receive_buffers);
 }
 
 } // namespace recstore

@@ -2,10 +2,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -29,15 +31,33 @@ public:
   void Barrier(const std::string& ss, int k);
   void InitThread();
 
+  int64_t ExchangeSparseGradientCommit(const std::string& table,
+                                       const std::string& payload) override;
+  size_t SparseGradientCommitPayloadLimit() const override;
+  int SubmitSparseGradientCommit(const std::string& table,
+                                 const std::string& payload);
+  int64_t WaitSparseGradientCommit(int rpc_id);
+
   int GetParameter(const base::ConstArray<uint64_t>& keys,
                    base::RecTensor& values) override;
+  // `want_found` makes the server append a per-row hit mask to the response;
+  // `values` must then hold ResponseBufferBytes(keys.Size(), true) bytes and
+  // the mask lands right after the rows (see FixedSlotFoundMask).
   int GetParameter(base::ConstArray<uint64_t> keys,
                    float* values,
                    bool isAsync,
                    int async_req_id  = 0,
-                   int embedding_dim = 0);
+                   int embedding_dim = 0,
+                   bool want_found   = false);
+  bool GetParameterFlatWithFound(
+      const base::ConstArray<uint64_t>& keys,
+      float* values,
+      uint8_t* found,
+      int64_t num_rows,
+      int64_t embedding_dim) override;
 
-  std::size_t ResponseBufferBytes(std::size_t key_count) const;
+  std::size_t
+  ResponseBufferBytes(std::size_t key_count, bool with_found = false) const;
 
   void* GetReceiveBuffer(size_t size);
   // Return a GetReceiveBuffer() result to the pool once the owning batch has
@@ -50,8 +70,13 @@ public:
       std::size_t* response_bytes,
       std::int32_t* status_code);
   bool QueryRPCFinished(int rpc_id);
-  void WaitRPCFinish(int rpc_id);
+  // Returns the server status word. Callers must use the value instead of
+  // reading the slot's status buffer afterwards: the slot may already belong
+  // to another thread.
+  std::int32_t WaitRPCFinish(int rpc_id);
   void RevokeRPCResource(int rpc_id);
+  // Snapshot only: callers must serialize submissions around this check.
+  bool HasAvailableSlots(std::size_t required) const;
 
   int PutParameter(const std::vector<uint64_t>& keys,
                    const base::RecTensor& values);
@@ -65,17 +90,20 @@ public:
                          const recstore::EmbeddingTableConfig& config) override;
   int UpdateParameter(const std::string& table_name,
                       const base::ConstArray<uint64_t>& keys,
-                      const base::RecTensor& grads) override;
+                      const base::RecTensor& grads,
+                      float learning_rate = 0.0f) override;
   void Command(recstore::PSCommand command) override;
   uint64_t PrefetchParameter(const base::ConstArray<uint64_t>& keys) override;
   bool IsPrefetchDone(uint64_t prefetch_id) override;
   void WaitForPrefetch(uint64_t prefetch_id) override;
   bool
   GetPrefetchResult(uint64_t prefetch_id, base::RecTensor& values) override;
-  int SubmitUpdateParameterFlat(const std::string& table_name,
-                                base::ConstArray<uint64_t> keys,
-                                const float* grads,
-                                std::size_t embedding_dim);
+  int SubmitUpdateParameterFlat(
+      const std::string& table_name,
+      base::ConstArray<uint64_t> keys,
+      const float* grads,
+      std::size_t embedding_dim,
+      float learning_rate = 0.0f);
   int SubmitUpdateParameterFlatGather(
       const std::string& table_name,
       const std::uint64_t* keys,
@@ -83,7 +111,8 @@ public:
       std::size_t num_rows,
       std::size_t embedding_dim,
       const std::size_t* row_indices,
-      std::size_t row_count);
+      std::size_t row_count,
+      float learning_rate = 0.0f);
   int WaitUpdateParameter(int rpc_id);
   int FakePutParameter(base::ConstArray<uint64_t> keys, float* values);
 
@@ -97,6 +126,10 @@ private:
     RcClientQpView view;            // Local request/response slot view.
     std::uint64_t next_seq = 1;     // Monotonic request sequence for this lane.
     bool busy              = false; // True while one RPC is in flight.
+    // Receive target for the server-written status word. A slot hosts at most
+    // one in-flight RPC, so the buffer is reused with the slot instead of
+    // being allocated per RPC.
+    alignas(4) char status_buffer[sizeof(std::int32_t)] = {};
   };
 
   // Not copyable or movable: the lane state holds atomics and the vector that
@@ -111,6 +144,10 @@ private:
     std::atomic<bool> dirty{false};
     std::atomic<bool> dead{false};
     std::atomic<bool> rebuildable{false};
+    // True while the background worker owns the lane's QP. Submits, CQ
+    // harvest and revoke skip the lane until the worker clears it, so the
+    // rebuild may run without mu_ blocking every other lane.
+    std::atomic<bool> rebuilding{false};
     int rebuild_attempts     = 0; // Guarded by mu_.
     std::uint64_t generation = 0; // Guarded by mu_.
     // Bumped on every successful rebuild. A waiter snapshots it at submit time
@@ -131,8 +168,9 @@ private:
     std::uint64_t seq          = 0;       // Sequence number written into slot.
     float* recv_buffer         = nullptr; // User-visible response buffer.
     std::size_t key_count      = 0;       // Number of keys in this RPC.
-    std::size_t response_bytes = 0;       // Dense response payload bytes.
-    std::uint64_t lane_epoch   = 0;       // QpContext::epoch at submit time.
+    std::size_t response_bytes = 0;       // Response payload bytes (rows+mask).
+    std::size_t found_bytes    = 0; // Mask bytes included in response_bytes.
+    std::uint64_t lane_epoch   = 0; // QpContext::epoch at submit time.
     // Set when a lane rebuild discarded this RPC before its response arrived.
     // The entry is kept (not erased) so every waiter path reports an error
     // instead of a missing entry that looks like success; the slot was already
@@ -175,6 +213,12 @@ private:
   // interval; when the verdict is Dead the lane is retired and
   // ShardUnreachableError is thrown.
   void MaybeProbeShardHealth(int qp_index, std::int64_t waited_ms);
+  // Applies a shard health verdict to one lane. Dead retires the lane and
+  // throws; any other verdict only logs.
+  void ApplyShardHealthVerdict(int qp_index,
+                               const RdmaServerHealthSnapshot& snapshot,
+                               std::int64_t waited_ms,
+                               bool cached);
   // Marks the lane as unusable for its waiters: its slots are not reused and
   // its waiters fail fast. `reason` is wait_timeout, health_dead, drain_timeout
   // or cq_<class>. `rebuildable` tells the lazy-rebuild path whether a QP
@@ -185,10 +229,21 @@ private:
                      const RdmaServerHealthSnapshot* snapshot,
                      std::int64_t waited_ms,
                      bool rebuildable = false);
-  // Rebuilds a degraded lane's QP and, on success, returns it to service (frees
-  // its slots and marks its pending RPCs failed). Returns false when the
-  // rebuild failed or the budget is exhausted (which marks the lane Dead).
-  // Requires mu_.
+  // Reserves a rebuild attempt for a degraded lane and marks it rebuilding.
+  // Returns false when the lane is dead, already being rebuilt, not
+  // rebuildable, cooling down, or out of budget. Requires mu_.
+  bool BeginLaneRebuildLocked(int qp_index, bool schedule_async);
+  // Applies the outcome of a rebuild attempt. `error` is empty on success.
+  // Requires mu_ and a matching BeginLaneRebuildLocked().
+  void
+  FinishLaneRebuildLocked(int qp_index, bool rebuilt, const std::string& error);
+  // Rebuild worker: drains the queue and runs RebuildLane() outside mu_ so
+  // submits on healthy lanes keep moving.
+  void RebuildWorkerLoop();
+  void StartRebuildWorkerLocked();
+  // Rebuilds one degraded lane inline. Used by tests to force a rebuild of
+  // healthy lanes; production schedules through the worker instead. Requires
+  // mu_.
   bool TryRebuildLaneLocked(int qp_index);
   // Retires the lane on a CQ completion error and throws: peer-side failures
   // (retry exhaustion, flushes) surface as ShardUnreachableError, local or
@@ -204,7 +259,7 @@ private:
   // True when `rpc_id` was discarded by a lane rebuild. Requires mu_.
   bool RpcFailedLocked(int rpc_id) const;
   bool RequestPayloadFitsSlot(std::size_t payload_bytes) const;
-  float* AllocateStatusReceiveBufferLocked();
+  float* AllocateStatusReceiveBufferLocked(SlotContext* slot);
   void MaybeReportProfile();
   void FillGetDescriptor(
       RequestDescriptor* descriptor,
@@ -212,7 +267,8 @@ private:
       std::size_t key_count,
       std::size_t response_bytes,
       std::size_t value_size,
-      const RcClientQpView& view) const;
+      const RcClientQpView& view,
+      bool with_found = false) const;
   void FillPutDescriptor(RequestDescriptor* descriptor,
                          std::uint64_t seq,
                          std::size_t key_count,
@@ -247,7 +303,8 @@ private:
       std::size_t payload_bytes,
       float* recv_buffer,
       std::size_t key_count,
-      std::size_t response_bytes);
+      std::size_t response_bytes,
+      std::size_t found_bytes = 0);
 
   struct PrefetchState {
     int rpc_id            = -1;      // In-flight async GET handle.
@@ -278,7 +335,15 @@ private:
       receive_buffer_index_; // data() pointer -> receive_buffers_ index, used
                              // to return a buffer to the pool at revoke time.
   std::unordered_map<int, PendingRpc> pending_rpcs_; // In-flight RPC table.
-  std::mutex mu_; // Guards transport setup and pending RPC state.
+  mutable std::mutex mu_; // Guards transport setup and pending RPC state.
+  // Lane rebuild queue. Kept separate from mu_ so enqueueing cannot be
+  // delayed by an in-progress submit, and the worker can wait without mu_.
+  std::mutex rebuild_mu_;
+  std::condition_variable rebuild_cv_;
+  std::vector<int> rebuild_queue_;
+  std::atomic<bool> rebuild_stop_{false};
+  bool rebuild_worker_started_ = false;
+  std::thread rebuild_worker_;
   std::atomic<int> next_rpc_id_{1}; // Monotonic RPC handle generator.
   std::mutex prefetch_mu_;          // Guards the prefetch handle table.
   std::unordered_map<uint64_t, PrefetchState> prefetches_;

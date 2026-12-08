@@ -9,6 +9,7 @@
 #include "base/json.h"
 #include "base/log.h"
 #include "base/tensor.h"
+#include "ps/base/sparse_gradient_commit.h"
 
 namespace recstore {
 struct EmbeddingTableConfig {
@@ -81,7 +82,7 @@ inline void ScatterEmbeddingRows(const base::RecTensor& src,
   }
 }
 
-class BasePSClient {
+class BasePSClient : public SparseGradientCommitClient {
   json json_config_;
 
 public:
@@ -91,11 +92,28 @@ public:
   virtual int GetParameter(const base::ConstArray<uint64_t>& keys,
                            base::RecTensor& values) = 0;
 
+  // Optional per-row hit mask for flat reads: found[row] is 1 when the key is
+  // present. Backends without this capability return false.
+  virtual bool GetParameterFlatWithFound(
+      const base::ConstArray<uint64_t>& keys,
+      float* values,
+      uint8_t* found,
+      int64_t num_rows,
+      int64_t embedding_dim) {
+    (void)keys;
+    (void)values;
+    (void)found;
+    (void)num_rows;
+    (void)embedding_dim;
+    return false;
+  }
+
   virtual int PutParameter(const base::ConstArray<uint64_t>& keys,
-                           const base::RecTensor& values)   = 0;
+                           const base::RecTensor& values) = 0;
   virtual int UpdateParameter(const std::string& table_name,
                               const base::ConstArray<uint64_t>& keys,
-                              const base::RecTensor& grads) = 0;
+                              const base::RecTensor& grads,
+                              float learning_rate = 0.0f) = 0;
 
   virtual int InitEmbeddingTable(const std::string& table_name,
                                  const EmbeddingTableConfig& config) = 0;
@@ -129,10 +147,12 @@ public:
   virtual uint64_t SubmitUpdateParameterAsync(
       const std::string& table_name,
       const base::ConstArray<uint64_t>& keys,
-      const base::RecTensor& grads) {
+      const base::RecTensor& grads,
+      float learning_rate = 0.0f) {
     (void)table_name;
     (void)keys;
     (void)grads;
+    (void)learning_rate;
     throw std::runtime_error("Async update is not supported by this backend");
   }
   virtual int WaitUpdateParameter(uint64_t update_id) {

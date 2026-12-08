@@ -45,11 +45,36 @@ DEFINE_int32(rdma_lane_rebuild_poll_ms,
              "Server-side interval between client lane-generation checks in "
              "milliseconds");
 DEFINE_int32(
+    rdma_lane_rebuild_poll_max_ms,
+    500,
+    "Upper bound for the idle backoff of the server-side lane-generation "
+    "check. Each quiet check doubles the interval from "
+    "--rdma_lane_rebuild_poll_ms up to this value; a rebuild resets it. Bounds "
+    "the GetMeta load of an idle deployment while keeping the handshake inside "
+    "--rdma_lane_rebuild_wait_ms");
+DEFINE_int32(
+    rdma_lane_rebuild_poll_timeout_ms,
+    100,
+    "Deadline for the GetMeta call issued by the server-side lane rebuild "
+    "poll. The poll runs on a data-plane polling thread, so it must not "
+    "inherit the 30s control-plane timeout");
+DEFINE_int32(
     rdma_lane_rebuild_cooldown_ms,
     1000,
     "Minimum interval between rebuild attempts on the same lane, so a "
     "sustained outage does not burn the rebuild budget on every acquire in "
     "milliseconds");
+DEFINE_int32(
+    rdma_op_retry_max_attempts,
+    2,
+    "Retries for idempotent synchronous GET/PUT after a shard-unreachable "
+    "error. Each retry acquires a new lane/slot; UPDATE never retries. "
+    "0 disables retries");
+DEFINE_int32(
+    rdma_op_retry_backoff_ms,
+    800,
+    "Base backoff between idempotent GET/PUT retries; doubles per retry up "
+    "to 2000 ms so a lane rebuild has time to finish");
 DEFINE_int32(rdma_rc_profile_interval_ms,
              0,
              "RC write profiling summary interval in milliseconds; 0 disables "
@@ -74,6 +99,26 @@ DEFINE_int32(
     "Interval between rebuild-fence counter reports on the server stderr "
     "(`event=rebuild_fence_stats`). 0 disables the reports, which is the "
     "production default; test drivers enable them to assert the fence fired");
+DEFINE_int32(
+    rdma_rc_server_completion_failure_threshold,
+    1,
+    "Consecutive response-completion failures on one lane before the server "
+    "marks it unhealthy and answers later requests with kLaneUnhealthy. One "
+    "failed completion already strands its request, so the default marks the "
+    "lane immediately; raise it only to tolerate intermittent post failures");
+DEFINE_int32(
+    rdma_rc_server_fail_completion_count,
+    0,
+    "Test-only: fail this many response completions with a synthesized "
+    "exception so the lane-unhealthy path can be driven deterministically. "
+    "0 disables the injection");
+DEFINE_int32(
+    rdma_rc_server_ready_delay_ms,
+    0,
+    "Test-only: delay the server's READY publication by this many "
+    "milliseconds after the polling threads start. Lets a client reach "
+    "WaitServer with the peer QPs already connected, then time out and retry. "
+    "0 keeps the production behavior of publishing immediately");
 DEFINE_int32(rdma_rc_client_id_base,
              -1,
              "Logical RC write client id base for this OS process. A negative "
@@ -140,7 +185,7 @@ DEFINE_string(rdma_control_plane_host,
 DEFINE_string(rdma_rc_fake_get_mode,
               "none",
               "Benchmark-only fake GET mode: none, status_only, index_only, "
-              "or payload_memset");
+              "payload_memset, or throw (test-only handler fault injection)");
 DEFINE_bool(rdma_rc_skip_client_copy,
             false,
             "Benchmark-only option to skip copying GET response payload from "

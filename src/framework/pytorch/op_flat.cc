@@ -2,238 +2,30 @@
 
 #include <torch/extension.h>
 
+#include <atomic>
+
 #include "framework/pytorch/op_internal.h"
 
 namespace recstore {
 namespace framework {
 namespace {
 
-static torch::Tensor BackendLocalLookupFlat(
-    const std::shared_ptr<KVClientOp>& kv_op,
-    const torch::Tensor& cpu_keys,
-    const torch::Device& result_device,
-    bool result_on_cuda,
-    int64_t embedding_dim,
-    const std::chrono::steady_clock::time_point& total_start,
-    bool record_profile = true) {
-  const int64_t num_keys   = cpu_keys.size(0);
-  base::RecTensor rec_keys = ToRecTensor(cpu_keys, base::DataType::UINT64);
-  if (kv_op->CurrentPSBackend() != "local_shm") {
-    auto cpu_values =
-        result_on_cuda
-            ? torch::empty({num_keys, embedding_dim},
-                           PinnedCpuOptions(torch::kFloat32))
-            : torch::empty({num_keys, embedding_dim},
-                           torch::TensorOptions()
-                               .device(torch::kCPU)
-                               .dtype(torch::kFloat32));
-    base::RecTensor rec_values =
-        ToRecTensor(cpu_values, base::DataType::FLOAT32);
-    kv_op->LocalLookupFlat(rec_keys, rec_values);
-    if (record_profile) {
-      g_last_local_lookup_flat_profile[kLookupTotalMs] = ElapsedMs(total_start);
-    }
-    if (result_on_cuda) {
-      return cpu_values.to(result_device, /*non_blocking=*/true);
-    }
-    return cpu_values;
-  }
-
-  if (!result_on_cuda) {
-    auto cpu_values = torch::empty(
-        {num_keys, embedding_dim},
-        torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32));
-    base::RecTensor rec_values =
-        ToRecTensor(cpu_values, base::DataType::FLOAT32);
-    kv_op->LocalLookupFlat(rec_keys, rec_values);
-    if (record_profile) {
-      g_last_local_lookup_flat_profile[kLookupTotalMs] = ElapsedMs(total_start);
-    }
-    return cpu_values;
-  }
-
-  LocalShmFlatGetHandle handle;
-  const auto submit_start = SteadyNow();
-  TORCH_CHECK(
-      kv_op->SubmitLocalLookupFlat(rec_keys, embedding_dim, &handle) == 0,
-      "Failed to submit local_shm flat lookup.");
-  if (record_profile) {
-    g_last_local_lookup_flat_profile[kLookupSubmitMs] = ElapsedMs(submit_start);
-  }
-  const auto wait_start = SteadyNow();
-  const int wait_ret    = kv_op->WaitLocalLookupFlat(&handle);
-  if (record_profile) {
-    g_last_local_lookup_flat_profile[kLookupWaitMs] = ElapsedMs(wait_start);
-  }
-  if (wait_ret != 0) {
-    kv_op->ReleaseLocalLookupFlat(&handle);
-    TORCH_CHECK(false, "Failed to wait for local_shm flat lookup.");
-  }
-  const float* payload_values = handle.values;
-  const int64_t payload_rows  = handle.num_rows;
-  const int64_t payload_dim   = handle.embedding_dim;
-  const std::size_t payload_bytes =
-      static_cast<std::size_t>(handle.output_bytes);
-  const int64_t expected_bytes =
-      num_keys * embedding_dim * static_cast<int64_t>(sizeof(float));
-  if (payload_values == nullptr || payload_rows != num_keys ||
-      payload_dim != embedding_dim ||
-      static_cast<int64_t>(payload_bytes) != expected_bytes) {
-    kv_op->ReleaseLocalLookupFlat(&handle);
-    TORCH_CHECK(false,
-                "local_shm flat lookup returned unexpected payload metadata.");
-  }
-  const auto pin_start = SteadyNow();
-  const bool payload_is_pinned =
-      EnsurePinnedLocalShmPayload(payload_values, payload_bytes);
-  if (record_profile) {
-    g_last_local_lookup_flat_profile[kLookupPayloadPinMs] =
-        ElapsedMs(pin_start);
-  }
-  if (payload_is_pinned) {
-    try {
-      LocalShmFlatGetHandle handle_for_release = handle;
-      auto cpu_view                            = torch::from_blob(
-          const_cast<float*>(payload_values),
-          {num_keys, embedding_dim},
-          [kv_op, handle_for_release](void* /*unused*/) mutable {
-            kv_op->ReleaseLocalLookupFlat(&handle_for_release);
-          },
-          PinnedCpuOptions(torch::kFloat32));
-      const auto h2d_start = SteadyNow();
-      auto result          = cpu_view.to(result_device, /*non_blocking=*/true);
-      if (record_profile) {
-        g_last_local_lookup_flat_profile[kLookupValuesH2DEnqueueMs] =
-            ElapsedMs(h2d_start);
-        g_last_local_lookup_flat_profile[kLookupTotalMs] =
-            ElapsedMs(total_start);
-      }
-      return result;
-    } catch (...) {
-      kv_op->ReleaseLocalLookupFlat(&handle);
-      throw;
-    }
-  }
-
-  auto cpu_values = torch::empty(
-      {num_keys, embedding_dim}, PinnedCpuOptions(torch::kFloat32));
-  const auto fallback_copy_start = SteadyNow();
-  std::memcpy(cpu_values.data_ptr<float>(), payload_values, payload_bytes);
-  if (record_profile) {
-    g_last_local_lookup_flat_profile[kLookupFallbackCopyMs] =
-        ElapsedMs(fallback_copy_start);
-  }
-  kv_op->ReleaseLocalLookupFlat(&handle);
-  const auto h2d_start = SteadyNow();
-  auto result          = cpu_values.to(result_device, /*non_blocking=*/true);
-  if (record_profile) {
-    g_last_local_lookup_flat_profile[kLookupValuesH2DEnqueueMs] =
-        ElapsedMs(h2d_start);
-    g_last_local_lookup_flat_profile[kLookupTotalMs] = ElapsedMs(total_start);
-  }
-  return result;
-}
+// Opt-in write-through for the local flat update. When it applies, resident
+// rows receive the same NaN-free in-place SGD the PS just applied instead of
+// being evicted, so hot keys stay in HBM. Off by default: it is only exact for
+// a unique-key SGD update, and only the caller knows the optimizer and rank
+// layout behind that guarantee.
+std::atomic<bool> g_local_update_write_through{false};
 
 torch::Tensor
 local_lookup_flat_torch(const torch::Tensor& keys, int64_t embedding_dim) {
-  ResetLocalLookupFlatProfile();
-#ifdef RECSTORE_ENABLE_GPU_CACHE
-  gpu::ResetLastGpuCacheProfile();
-#endif
-  const auto total_start = SteadyNow();
-  const bool is_cuda     = keys.is_cuda();
-  auto orig_device       = keys.device();
-
-  TORCH_CHECK(keys.dim() == 1, "Keys tensor must be 1-dimensional");
-  TORCH_CHECK(keys.scalar_type() == torch::kInt64,
-              "Keys tensor must have dtype int64");
-  TORCH_CHECK(keys.is_contiguous(), "Keys tensor must be contiguous");
-  TORCH_CHECK(embedding_dim > 0, "Embedding dimension must be positive");
-
-  auto kv_op = GetConcreteKVClientOp();
-  TORCH_CHECK(IsLocalFastPathBackend(kv_op->CurrentPSBackend()),
-              "local_lookup_flat requires local_shm or hierkv backend, but "
-              "current backend is ",
-              kv_op->CurrentPSBackend());
-
-  const int64_t num_keys = keys.size(0);
-  if (num_keys == 0) {
-    return torch::empty(
-        {0, embedding_dim}, torch::TensorOptions().dtype(torch::kFloat32));
-  }
-
-#ifdef RECSTORE_ENABLE_GPU_CACHE
-  const bool can_use_gpu_cache = gpu::CanUseGpuCache(keys, embedding_dim);
-  const bool bypass_gpu_cache_lookup =
-      can_use_gpu_cache && ShouldBypassGpuCacheLookup(num_keys);
-  if (bypass_gpu_cache_lookup) {
-    MarkGpuCacheLookupBypassed();
-  }
-  if (can_use_gpu_cache && !bypass_gpu_cache_lookup) {
-    EnsureGpuCacheSafeForLookup();
-    try {
-      auto cache_result = gpu::QueryGpuCache(keys, embedding_dim);
-      RecordGpuCacheLookupOutcome(
-          num_keys,
-          static_cast<double>(num_keys - cache_result.missing_count),
-          static_cast<double>(num_keys));
-      if (cache_result.missing_count == 0) {
-        g_last_local_lookup_flat_profile[kLookupTotalMs] =
-            ElapsedMs(total_start);
-        return cache_result.values;
-      }
-
-      const auto backend_start = SteadyNow();
-      auto miss_values         = BackendLocalLookupFlat(
-          kv_op,
-          cache_result.missing_keys_cpu.contiguous(),
-          orig_device,
-          /*result_on_cuda=*/false,
-          embedding_dim,
-          total_start);
-      const double backend_ms = ElapsedMs(backend_start);
-      gpu::AddGpuCacheBackendLookupMs(backend_ms);
-      auto miss_keys_cuda =
-          cache_result.missing_keys_cpu.to(orig_device, /*non_blocking=*/false);
-      auto miss_values_cuda =
-          miss_values.to(orig_device, /*non_blocking=*/false);
-      gpu::FillGpuCache(miss_keys_cuda, miss_values_cuda);
-      gpu::ScatterMissValues(&cache_result.values,
-                             cache_result.missing_positions_cpu,
-                             miss_values_cuda);
-      g_last_local_lookup_flat_profile[kLookupTotalMs] = ElapsedMs(total_start);
-      return cache_result.values;
-    } catch (const std::exception& e) {
-      LOG(WARNING)
-          << "GPU cache lookup failed; clearing cache and falling back: "
-          << e.what();
-      SafeClearGpuCacheNoThrow();
-      gpu::ResetLastGpuCacheProfile();
-    } catch (...) {
-      LOG(WARNING)
-          << "GPU cache lookup failed; clearing cache and falling back: "
-          << "unknown exception";
-      SafeClearGpuCacheNoThrow();
-      gpu::ResetLastGpuCacheProfile();
-    }
-  }
-#endif
-
-  torch::Tensor cpu_keys = keys;
-  if (is_cuda) {
-    const auto stage_start = SteadyNow();
-    cpu_keys               = StageCudaTensorToPinnedCpu(keys, torch::kInt64);
-    g_last_local_lookup_flat_profile[kLookupKeysStageMs] =
-        ElapsedMs(stage_start);
-  }
-
-  return BackendLocalLookupFlat(
-      kv_op, cpu_keys, orig_device, is_cuda, embedding_dim, total_start);
+  return std::get<0>(CachedReadTorch(keys, embedding_dim, true));
 }
 
 void local_update_flat_torch(const std::string& table_name,
                              const torch::Tensor& keys,
-                             const torch::Tensor& grads) {
+                             const torch::Tensor& grads,
+                             double learning_rate = 0.0) {
   ResetLocalUpdateFlatProfile();
 #ifdef RECSTORE_ENABLE_GPU_CACHE
   gpu::ResetLastGpuCacheProfile();
@@ -253,10 +45,7 @@ void local_update_flat_torch(const std::string& table_name,
               "Keys and grads tensors must have the same number of entries");
 
   auto kv_op = GetConcreteKVClientOp();
-  TORCH_CHECK(IsLocalFastPathBackend(kv_op->CurrentPSBackend()),
-              "local_update_flat requires local_shm or hierkv backend, but "
-              "current backend is ",
-              kv_op->CurrentPSBackend());
+  kv_op->RequireLocalBackend();
 
   if (keys.size(0) == 0) {
     g_last_local_update_flat_profile[kUpdateTotalMs] = ElapsedMs(total_start);
@@ -301,24 +90,67 @@ void local_update_flat_torch(const std::string& table_name,
   base::RecTensor rec_keys  = ToRecTensor(cpu_keys, base::DataType::UINT64);
   base::RecTensor rec_grads = ToRecTensor(cpu_grads, base::DataType::FLOAT32);
 
-  const auto shm_call_start = SteadyNow();
-  try {
-    kv_op->LocalUpdateFlat(table_name, rec_keys, rec_grads);
-  } catch (...) {
+  // Write-through needs the PS to apply a learning rate this call can also
+  // apply to the cache, device-resident keys and grads, and a cache that
+  // covers this table's dimension. Anything else keeps per-key invalidation.
+  //
+  // It also requires a single-threaded step: a cache fill that runs between
+  // EmbUpdateCached and ApplySgdUpdateBestEffortGpuCache can read the already
+  // updated PS row and then receive this increment again (double update).
+  // Continuous mode keeps per-key invalidation for that reason. Lookahead
+  // prefetch (prefetch_depth > 0) is likewise unsafe: it reads pre-update PS
+  // rows and later replaces resident rows with them, which write-through never
+  // invalidates.
+  bool write_through = false;
 #ifdef RECSTORE_ENABLE_GPU_CACHE
-    if (gpu::IsGpuCacheEnabled()) {
-      SafeClearGpuCacheNoThrow();
-      gpu::ResetLastGpuCacheProfile();
-    }
+  write_through =
+      g_local_update_write_through.load(std::memory_order_relaxed) &&
+      learning_rate > 0.0 && keys.is_cuda() && grads.is_cuda() &&
+      keys.device() == grads.device() &&
+      torch_cache::CanUseGpuCache(keys, grads.size(1));
 #endif
-    throw;
-  }
+
+  const auto shm_call_start = SteadyNow();
+  kv_op->EmbUpdateCached(
+      table_name,
+      rec_keys,
+      rec_grads,
+      write_through ? CacheUpdateActions{} : CacheActions(keys, grads.size(1)),
+      true,
+      static_cast<float>(learning_rate));
   g_last_local_update_flat_profile[kUpdateShmCallMs] =
       ElapsedMs(shm_call_start);
 
 #ifdef RECSTORE_ENABLE_GPU_CACHE
-  MaintainGpuCacheAfterUpdateNoThrow(keys, grads, grads.size(1));
+  if (write_through) {
+    try {
+      // Same value -= lr * grad the server applied, on resident keys only.
+      // Absent keys stay absent, so nothing stale survives.
+      torch_cache::ApplySgdUpdateBestEffortGpuCache(keys, grads, learning_rate);
+    } catch (...) {
+      // Never leave a resident row holding a value the PS does not have.
+      torch_cache::ClearGpuCache();
+      throw;
+    }
+  }
 #endif
+
+  // Client-side split of the same round trip. The server half
+  // (kUpdateServerBackendMs) comes back in the slot header, so the remainder
+  // is slot acquire + copy + wake latency.
+  const auto last_request = GetLastLocalShmRequestProfile();
+  if (last_request.opcode == static_cast<uint32_t>(LocalOpcode::kUpdateFlat)) {
+    g_last_local_update_flat_profile[kUpdateSlotAcquireMs] =
+        last_request.acquire_slot_us / 1000.0;
+    g_last_local_update_flat_profile[kUpdateCopyEnqueueMs] =
+        last_request.enqueue_us / 1000.0;
+    g_last_local_update_flat_profile[kUpdateWaitMs] =
+        last_request.wait_us / 1000.0;
+    g_last_local_update_flat_profile[kUpdateServerQueueWaitMs] =
+        last_request.server_queue_wait_us / 1000.0;
+    g_last_local_update_flat_profile[kUpdateServerBackendMs] =
+        last_request.server_backend_us / 1000.0;
+  }
 
   g_last_local_update_flat_profile[kUpdateTotalMs] = ElapsedMs(total_start);
 }
@@ -333,13 +165,36 @@ bool warmup_local_lookup_flat_cuda_region_torch() {
   return EnsurePinnedLocalShmPayload(payload_base, payload_bytes);
 }
 
+void set_local_update_flat_gpu_cache_write_through_torch(bool enabled) {
+  SetLocalUpdateFlatGpuCacheWriteThrough(enabled);
+}
+
+bool is_local_update_flat_gpu_cache_write_through_torch() {
+  return g_local_update_write_through.load(std::memory_order_relaxed);
+}
+
 } // namespace
+
+void SetLocalUpdateFlatGpuCacheWriteThrough(bool enabled) {
+#ifdef RECSTORE_ENABLE_GPU_CACHE
+  g_local_update_write_through.store(enabled, std::memory_order_relaxed);
+#else
+  TORCH_CHECK(!enabled,
+              "local_update_flat write-through requires a GPU cache build");
+#endif
+}
 
 void RegisterFlatOps(torch::Library& m) {
   m.def("local_lookup_flat", local_lookup_flat_torch);
-  m.def("local_update_flat", local_update_flat_torch);
+  m.def("local_update_flat(str table_name, Tensor keys, Tensor grads, "
+        "float learning_rate=0.0) -> ()",
+        local_update_flat_torch);
   m.def("warmup_local_lookup_flat_cuda_region",
         warmup_local_lookup_flat_cuda_region_torch);
+  m.def("set_local_update_flat_gpu_cache_write_through",
+        set_local_update_flat_gpu_cache_write_through_torch);
+  m.def("is_local_update_flat_gpu_cache_write_through",
+        is_local_update_flat_gpu_cache_write_through_torch);
 }
 
 } // namespace framework

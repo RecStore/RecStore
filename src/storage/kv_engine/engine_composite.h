@@ -2,18 +2,27 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <folly/SharedMutex.h>
+#include <folly/synchronization/Rcu.h>
 
 #include "base/factory.h"
 #include "storage/index/dram/extendible_hash_index.h"
@@ -21,20 +30,42 @@
 #include "storage/index/dram/unordered_map_index.h"
 #include "storage/index/utils/hash.h"
 #include "storage/kv_engine/base_kv.h"
+#include "storage/kv_engine/checkpoint_format.h"
 #include "storage/value_store/dram_value_store.h"
 #include "storage/value_store/hybrid_value_store.h"
 #include "storage/value_store/ssd_value_store.h"
 
 class KVEngineComposite : public BaseKV {
+  struct OnlineSnapshot {
+    uint64_t key;
+    uint64_t handle;
+    std::vector<char> data;
+  };
+  struct OnlineJob {
+    uint64_t generation;
+    std::vector<OnlineSnapshot> hot;
+  };
+
 public:
   KVEngineComposite(std::unique_ptr<Index> index,
                     std::unique_ptr<ValueStore> value_store,
-                    int num_threads = 0)
+                    int num_threads             = 0,
+                    bool read_epochs            = false,
+                    uint64_t retired_rows_limit = 65536,
+                    size_t value_size_hint      = 0)
       : BaseKV(BaseKVConfig{}),
         index_(std::move(index)),
         value_store_(std::move(value_store)),
         num_threads_(std::max(num_threads, 1)),
-        checkpoint_keys_by_thread_(static_cast<size_t>(num_threads_)) {}
+        default_value_size_hint_(value_size_hint),
+        checkpoint_keys_by_thread_(static_cast<size_t>(num_threads_)) {
+    read_epochs_ = read_epochs;
+    if (retired_rows_limit == 0)
+      throw std::invalid_argument("retired row limit must be positive");
+    retired_rows_limit_ = retired_rows_limit;
+    if (read_epochs_)
+      background_thread_ = std::thread([this] { BackgroundLoop(); });
+  }
 
   explicit KVEngineComposite(const BaseKVConfig& config) : BaseKV(config) {
     config_                      = config;
@@ -50,28 +81,84 @@ public:
         static_cast<size_t>(std::max(num_threads_, 1)));
     default_value_size_hint_ =
         j.at("value").value("default_value_size_hint", 0);
+    read_epochs_      = j.value("read_epochs", false);
+    const auto& value = j.at("value");
+    if (default_value_size_hint_ > 0 && value.contains("dram_allocator")) {
+      retired_rows_limit_ = std::max<uint64_t>(
+          1024,
+          value.at("dram_allocator").at("capacity_bytes").get<uint64_t>() /
+              default_value_size_hint_ / 64);
+    }
+    if (j.contains("read_epoch_retire_limit_rows")) {
+      const auto& limit = j.at("read_epoch_retire_limit_rows");
+      if (!limit.is_number_integer() || limit.get<int64_t>() <= 0) {
+        throw std::invalid_argument(
+            "read_epoch_retire_limit_rows must be positive");
+      }
+      retired_rows_limit_ = limit.get<uint64_t>();
+    }
     if (!index_ || !value_store_) {
       throw std::runtime_error("failed to create KVEngine components");
     }
+    auto* hybrid = dynamic_cast<HybridValueStore*>(value_store_.get());
+    const bool async_admission =
+        j.at("value").contains("tiering") &&
+        j.at("value").at("tiering").value("async_admission", false);
+    if (async_admission &&
+        (hybrid == nullptr || !hybrid->OnlinePlacementEnabled())) {
+      throw std::invalid_argument("async admission requires online admission");
+    }
+    if (hybrid != nullptr && hybrid->OnlinePlacementEnabled()) {
+      if (default_value_size_hint_ == 0 ||
+          default_value_size_hint_ % sizeof(float) != 0) {
+        throw std::invalid_argument(
+            "online admission requires fixed-size float rows");
+      }
+      online_store_       = hybrid;
+      online_residents_   = hybrid->DramProfileKeys();
+      online_ghost_limit_ = std::max<size_t>(online_residents_.size() / 20, 1);
+      online_async_       = async_admission;
+    }
+    if (online_async_ || read_epochs_)
+      background_thread_ = std::thread([this] { BackgroundLoop(); });
   }
 
+  ~KVEngineComposite() override {
+    if (background_thread_.joinable()) {
+      {
+        std::lock_guard<std::mutex> lock(background_mu_);
+        background_stop_ = true;
+      }
+      background_cv_.notify_all();
+      background_thread_.join();
+      if (background_error_) {
+        LOG(ERROR) << "online admission stopped after a background failure";
+      }
+    }
+    if (read_epochs_)
+      read_domain_.synchronize();
+  }
+
+  bool HasConcurrentOwnedReads() const override { return read_epochs_; }
+
+  void DrainBackgroundWork() override { WaitForBackgroundWork(); }
+
   void Get(const uint64_t key, std::string& value, unsigned tid) override {
-    (void)tid;
-    Value_t handle = kValueHandleNone;
-    index_->Get(key, handle);
-    if (handle == kValueHandleNone) {
-      value.clear();
-      return;
+    bool cold = false;
+    std::vector<OnlineSnapshot> snapshots;
+    uint64_t generation = 0;
+    std::unique_lock<folly::rcu_domain> read_epoch;
+    {
+      auto online_lock = LockOnlineRead();
+      read_epoch       = LockReadEpoch();
+      Value_t handle   = kValueHandleNone;
+      ReadValue(key, value, &cold, &handle);
+      CaptureSnapshot(snapshots, key, handle, value.data(), value.size(), 1);
+      generation = online_generation_;
     }
-    if (const char* ptr = value_store_->DirectPtr(handle)) {
-      value.resize(value_store_->SlotCapacity(handle));
-      std::memcpy(value.data(), ptr, value.size());
-      return;
+    if (online_store_ != nullptr && cold) {
+      MaybeAdmit({key}, tid, 1, std::move(snapshots), generation);
     }
-    value.resize(value_store_->SlotCapacity(handle));
-    const size_t actual =
-        value_store_->Read(handle, value.data(), value.size());
-    value.resize(actual);
   }
 
   bool Exists(const uint64_t key, unsigned tid) override {
@@ -84,6 +171,9 @@ public:
   void Put(const uint64_t key,
            const std::string_view& value,
            unsigned tid) override {
+    WaitForRetirementBudget();
+    auto online_lock = LockOnlineWrite();
+    BumpOnlineGeneration();
     std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     PutInternal(key, value.data(), value.size(), tid, true);
   }
@@ -98,27 +188,14 @@ public:
     if (keys.Size() == 0) {
       return;
     }
+    WaitForRetirementBudget();
+    auto online_lock = LockOnlineWrite();
+    BumpOnlineGeneration();
     std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
 
-    std::unordered_set<uint64_t> seen_keys;
-    seen_keys.reserve(static_cast<size_t>(keys.Size()));
-    bool has_duplicate_key = false;
     for (int i = 0; i < keys.Size(); ++i) {
-      if (!seen_keys.insert(keys[i]).second) {
-        has_duplicate_key = true;
-        break;
-      }
-    }
-    if (has_duplicate_key) {
-      for (int i = 0; i < keys.Size(); ++i) {
-        const auto& item = (*values)[i];
-        PutInternal(keys[i],
-                    item.Data(),
-                    static_cast<size_t>(item.Size()) * sizeof(float),
-                    tid,
-                    false);
-      }
-      return;
+      const auto& item = (*values)[i];
+      ValidateOnlineRowSize(static_cast<size_t>(item.Size()) * sizeof(float));
     }
 
     struct PutItem {
@@ -127,20 +204,32 @@ public:
     };
     std::vector<PutItem> items;
     items.reserve(static_cast<size_t>(keys.Size()));
+    std::unordered_map<uint64_t, size_t> positions;
+    positions.reserve(static_cast<size_t>(keys.Size()));
 
     for (int i = 0; i < keys.Size(); ++i) {
-      const auto& item  = (*values)[i];
-      const void* data  = item.Data();
-      const size_t size = static_cast<size_t>(item.Size()) * sizeof(float);
-      items.push_back(PutItem{keys[i], ValueStore::WriteSpec{data, size}});
+      const auto& item    = (*values)[i];
+      const void* data    = item.Data();
+      const size_t size   = static_cast<size_t>(item.Size()) * sizeof(float);
+      const auto inserted = positions.emplace(keys[i], items.size());
+      if (inserted.second) {
+        items.push_back(PutItem{keys[i], ValueStore::WriteSpec{data, size}});
+      } else {
+        // Assignment is last-wins without turning duplicate batches into
+        // individual SSD writes.
+        items[inserted.first->second].spec = ValueStore::WriteSpec{data, size};
+      }
     }
 
+    std::vector<uint64_t> batch_keys;
     std::vector<ValueStore::WriteSpec> specs;
+    batch_keys.reserve(items.size());
     specs.reserve(items.size());
     for (const auto& item : items) {
+      batch_keys.push_back(item.key);
       specs.push_back(item.spec);
     }
-    const auto new_handles = value_store_->BatchAllocAndWrite(specs);
+    auto new_handles = value_store_->BatchAllocAndWrite(batch_keys, specs);
     if (new_handles.size() != items.size()) {
       LOG(FATAL) << "KVEngine::BatchPut allocation result size mismatch";
     }
@@ -151,19 +240,31 @@ public:
       }
     }
 
+    std::vector<Value_t> old_handles(items.size(), kValueHandleNone);
+    index_->BatchPutWithOld(
+        base::ConstArray<uint64_t>(batch_keys),
+        new_handles.data(),
+        old_handles.data(),
+        tid);
+    size_t retired_count = 0;
     for (size_t i = 0; i < items.size(); ++i) {
-      Value_t old_handle = index_->Put(items[i].key, new_handles[i], tid);
-      if (old_handle != kValueHandleNone) {
-        value_store_->Retire(old_handle);
-      }
+      const Value_t old_handle = old_handles[i];
+      if (old_handle == kValueHandleNone)
+        TrackKey(items[i].key, tid);
+      if (old_handle != kValueHandleNone && old_handle != new_handles[i])
+        old_handles[retired_count++] = old_handle;
     }
-    TrackKeys(keys, tid);
+    old_handles.resize(retired_count);
+    RetireHandles(std::move(old_handles));
   }
 
   uint64_t BatchDelete(base::ConstArray<uint64_t> keys, unsigned tid) override {
     if (keys.Size() == 0) {
       return 0;
     }
+    WaitForRetirementBudget();
+    auto online_lock = LockOnlineWrite();
+    BumpOnlineGeneration();
     std::unique_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     return DeleteKeysLocked(keys, tid);
   }
@@ -171,6 +272,8 @@ public:
   void BatchGet(base::ConstArray<uint64_t> keys,
                 std::vector<base::ConstArray<float>>* values,
                 unsigned tid) override {
+    auto online_lock = LockOnlineRead();
+    auto read_epoch  = LockReadEpoch();
     (void)tid;
     values->resize(keys.Size());
     thread_local std::vector<Value_t> handles;
@@ -192,10 +295,19 @@ public:
         continue;
       }
       if (const char* ptr = value_store_->DirectPtr(handles[i])) {
-        const size_t bytes = value_store_->SlotCapacity(handles[i]);
-        (*values)[i]       = base::ConstArray<float>(
-            reinterpret_cast<float*>(const_cast<char*>(ptr)),
-            bytes / sizeof(float));
+        const size_t bytes =
+            online_store_ != nullptr
+                ? default_value_size_hint_
+                : value_store_->SlotCapacity(handles[i]);
+        if (online_store_ != nullptr || read_epochs_) {
+          buffers[i].resize(bytes / sizeof(float));
+          std::memcpy(buffers[i].data(), ptr, bytes);
+          (*values)[i] = base::ConstArray<float>(buffers[i]);
+        } else {
+          (*values)[i] = base::ConstArray<float>(
+              reinterpret_cast<float*>(const_cast<char*>(ptr)),
+              bytes / sizeof(float));
+        }
         continue;
       }
       batch_handles.push_back(handles[i]);
@@ -220,27 +332,52 @@ public:
             base::ConstArray<float>(buffers[idx].data(), buffers[idx].size());
       }
     }
+    if (online_store_ != nullptr && !batch_indices.empty()) {
+      std::vector<uint64_t> cold_keys;
+      std::vector<OnlineSnapshot> snapshots;
+      for (size_t row : batch_indices) {
+        cold_keys.push_back(keys[row]);
+        CaptureSnapshot(
+            snapshots,
+            keys[row],
+            handles[row],
+            (*values)[row].Data(),
+            (*values)[row].Size() * sizeof(float),
+            keys.Size());
+      }
+      const uint64_t generation = online_generation_;
+      online_lock.unlock();
+      MaybeAdmit(cold_keys, tid, keys.Size(), std::move(snapshots), generation);
+    }
   }
 
-  bool BatchGetFlat(base::ConstArray<uint64_t> keys,
-                    float* values,
-                    int64_t num_rows,
-                    int64_t embedding_dim,
-                    unsigned tid,
-                    BatchGetFlatStats* stats = nullptr) override {
+  bool BatchGetFlat(
+      base::ConstArray<uint64_t> keys,
+      float* values,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      unsigned tid,
+      BatchGetFlatStats* stats = nullptr,
+      uint8_t* found           = nullptr) override {
     if (values == nullptr || num_rows < 0 || embedding_dim <= 0 ||
         keys.Size() != static_cast<size_t>(num_rows)) {
       return false;
     }
+    auto online_lock       = LockOnlineRead();
+    auto read_epoch        = LockReadEpoch();
     const size_t row_bytes = static_cast<size_t>(embedding_dim) * sizeof(float);
     thread_local std::vector<Value_t> handles;
-    thread_local std::vector<char> read_buffer;
     handles.assign(keys.Size(), kValueHandleNone);
     const auto index_lookup_start =
         stats != nullptr ? std::chrono::steady_clock::now()
                          : std::chrono::steady_clock::time_point{};
     if (keys.Size() > 0) {
       index_->BatchGet(keys, handles.data(), tid);
+    }
+    if (found != nullptr) {
+      for (size_t row = 0; row < handles.size(); ++row) {
+        found[row] = handles[row] != kValueHandleNone;
+      }
     }
     if (stats != nullptr) {
       stats->index_lookup_ns = static_cast<std::uint64_t>(
@@ -254,7 +391,7 @@ public:
     const auto row_copy_start =
         stats != nullptr ? std::chrono::steady_clock::now()
                          : std::chrono::steady_clock::time_point{};
-    if (default_value_size_hint_ == row_bytes &&
+    if (online_store_ == nullptr && default_value_size_hint_ == row_bytes &&
         value_store_->ReadFlatFixedRows(
             handles.data(),
             static_cast<size_t>(num_rows),
@@ -271,6 +408,10 @@ public:
       }
       return true;
     }
+    std::vector<uint64_t> batch_handles;
+    std::vector<size_t> batch_rows;
+    batch_handles.reserve(static_cast<size_t>(num_rows));
+    batch_rows.reserve(static_cast<size_t>(num_rows));
     for (int64_t row = 0; row < num_rows; ++row) {
       const Value_t handle = handles[static_cast<size_t>(row)];
       float* dst           = values + row * embedding_dim;
@@ -289,7 +430,8 @@ public:
         continue;
       }
       if (const char* ptr = value_store_->DirectPtr(handle)) {
-        if (default_value_size_hint_ != row_bytes) {
+        if (default_value_size_hint_ != row_bytes ||
+            !value_store_->GetLayoutId().plain()) {
           const size_t slot_bytes = value_store_->SlotCapacity(handle);
           if (slot_bytes != row_bytes) {
             LOG(ERROR) << "KVEngine::BatchGetFlat row size mismatch row=" << row
@@ -301,17 +443,29 @@ public:
         }
         std::memcpy(dst, ptr, row_bytes);
       } else {
-        read_buffer.resize(row_bytes + sizeof(float));
-        const size_t actual =
-            value_store_->Read(handle, read_buffer.data(), read_buffer.size());
-        if (actual != row_bytes) {
+        batch_handles.push_back(handle);
+        batch_rows.push_back(static_cast<size_t>(row));
+      }
+    }
+    if (!batch_handles.empty()) {
+      std::vector<ValueStore::ReadResult> batch_results;
+      value_store_->BatchRead(batch_handles, batch_results);
+      if (batch_results.size() != batch_rows.size()) {
+        LOG(ERROR) << "KVEngine::BatchGetFlat result size mismatch";
+        return false;
+      }
+      for (size_t i = 0; i < batch_rows.size(); ++i) {
+        const size_t row   = batch_rows[i];
+        const auto& result = batch_results[i];
+        if (result.data.size() != row_bytes) {
           LOG(ERROR) << "KVEngine::BatchGetFlat read size mismatch row=" << row
                      << " key=" << keys[static_cast<int>(row)]
                      << " expected_bytes=" << row_bytes
-                     << " actual_bytes=" << actual;
+                     << " actual_bytes=" << result.data.size();
           return false;
         }
-        std::memcpy(dst, read_buffer.data(), row_bytes);
+        std::memcpy(
+            values + row * embedding_dim, result.data.data(), row_bytes);
       }
     }
     if (stats != nullptr) {
@@ -321,6 +475,23 @@ public:
               std::chrono::steady_clock::now() - row_copy_start)
               .count());
       stats->missing_rows = missing_rows;
+    }
+    if (online_store_ != nullptr && !batch_rows.empty()) {
+      std::vector<uint64_t> cold_keys;
+      std::vector<OnlineSnapshot> snapshots;
+      for (size_t row : batch_rows) {
+        cold_keys.push_back(keys[row]);
+        CaptureSnapshot(
+            snapshots,
+            keys[row],
+            handles[row],
+            values + row * embedding_dim,
+            row_bytes,
+            keys.Size());
+      }
+      const uint64_t generation = online_generation_;
+      online_lock.unlock();
+      MaybeAdmit(cold_keys, tid, keys.Size(), std::move(snapshots), generation);
     }
     return true;
   }
@@ -333,71 +504,51 @@ public:
       int64_t value_offset,
       int64_t value_dim,
       unsigned tid,
-      BatchGetFlatStats* stats   = nullptr,
-      bool collect_profile       = true,
+      BatchGetFlatStats* stats = nullptr,
+      bool collect_profile     = true,
       int64_t* missing_positions = nullptr) override {
-    if (values == nullptr || num_rows < 0 || row_dim <= 0 || value_offset < 0 ||
-        value_dim <= 0 || value_offset > row_dim ||
-        value_dim > row_dim - value_offset ||
-        keys.Size() != static_cast<size_t>(num_rows)) {
-      return false;
+    MissingPositionsOutput missing;
+    MissingPositionsOutput* missing_output = nullptr;
+    if (missing_positions != nullptr) {
+      missing.positions = reinterpret_cast<uint64_t*>(missing_positions);
+      missing.capacity  = static_cast<size_t>(num_rows);
+      missing_output    = &missing;
     }
-    const size_t stored_row_bytes =
-        static_cast<size_t>(row_dim) * sizeof(float);
-    if (default_value_size_hint_ != stored_row_bytes) {
-      return false;
-    }
-    const size_t source_offset_bytes =
-        static_cast<size_t>(value_offset) * sizeof(float);
-    const size_t output_row_bytes =
-        static_cast<size_t>(value_dim) * sizeof(float);
-    thread_local std::vector<Value_t> handles;
-    handles.assign(keys.Size(), kValueHandleNone);
-    const bool profile_enabled = stats != nullptr && collect_profile;
-    if (stats != nullptr) {
-      stats->index_lookup_ns = 0;
-      stats->zero_fill_ns    = 0;
-      stats->row_copy_ns     = 0;
-      stats->missing_rows    = 0;
-    }
-    const auto index_lookup_start =
-        profile_enabled ? std::chrono::steady_clock::now()
-                        : std::chrono::steady_clock::time_point{};
-    if (keys.Size() > 0) {
-      index_->BatchGet(keys, handles.data(), tid);
-    }
-    if (profile_enabled) {
-      stats->index_lookup_ns = static_cast<std::uint64_t>(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::steady_clock::now() - index_lookup_start)
-              .count());
-    }
+    return BatchGetFlatRangeImpl(
+        keys,
+        values,
+        num_rows,
+        row_dim,
+        value_offset,
+        value_dim,
+        tid,
+        missing_output,
+        stats,
+        collect_profile);
+  }
 
-    uint64_t missing_rows = 0;
-    const auto row_copy_start =
-        profile_enabled ? std::chrono::steady_clock::now()
-                        : std::chrono::steady_clock::time_point{};
-    if (!value_store_->ReadFlatFixedRowSlices(
-            handles.data(),
-            static_cast<size_t>(num_rows),
-            values,
-            stored_row_bytes,
-            source_offset_bytes,
-            output_row_bytes,
-            &missing_rows,
-            missing_positions)) {
-      return false;
-    }
-    if (stats != nullptr) {
-      if (profile_enabled) {
-        stats->row_copy_ns = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - row_copy_start)
-                .count());
-      }
-      stats->missing_rows = missing_rows;
-    }
-    return true;
+  bool BatchGetFlatRangeWithMissing(
+      base::ConstArray<uint64_t> keys,
+      float* values,
+      int64_t num_rows,
+      int64_t row_dim,
+      int64_t value_offset,
+      int64_t value_dim,
+      unsigned tid,
+      MissingPositionsOutput* missing,
+      BatchGetFlatStats* stats = nullptr,
+      bool collect_profile     = true) override {
+    return BatchGetFlatRangeImpl(
+        keys,
+        values,
+        num_rows,
+        row_dim,
+        value_offset,
+        value_dim,
+        tid,
+        missing,
+        stats,
+        collect_profile);
   }
 
   bool BatchGetIndexedFlat(
@@ -491,12 +642,16 @@ public:
       unsigned tid,
       std::vector<DirectFixedRow>* rows,
       BatchGetFlatStats* stats = nullptr) override {
+    if (online_store_ != nullptr || read_epochs_) {
+      return false;
+    }
     if (rows == nullptr || num_rows < 0 || embedding_dim <= 0 ||
         keys.Size() != static_cast<size_t>(num_rows)) {
       return false;
     }
     const size_t row_bytes = static_cast<size_t>(embedding_dim) * sizeof(float);
-    if (default_value_size_hint_ != row_bytes) {
+    if (default_value_size_hint_ != row_bytes ||
+        !value_store_->GetLayoutId().plain()) {
       return false;
     }
     thread_local std::vector<Value_t> handles;
@@ -537,7 +692,7 @@ public:
   }
 
   RDMABackingRegion GetRDMABackingRegion() const override {
-    if (!value_store_) {
+    if (!value_store_ || read_epochs_) {
       return {};
     }
     return RDMABackingRegion{
@@ -551,17 +706,26 @@ public:
       int64_t embedding_dim,
       float learning_rate,
       uint8_t tag,
-      unsigned tid) override {
+      unsigned tid,
+      UpdateFlatStats* stats = nullptr) override {
+    if (read_epochs_ && online_store_ == nullptr)
+      return false;
     if (grads == nullptr || keys.Size() != static_cast<size_t>(num_rows) ||
         embedding_dim <= 0) {
       return false;
     }
+    using clock = std::chrono::steady_clock;
+    WaitForRetirementBudget();
+    auto read_epoch  = LockReadEpoch();
+    auto online_lock = LockOnlineWrite();
+    BumpOnlineGeneration();
     std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     const int tag_bits      = static_cast<int>(sizeof(tag) * 8);
     const int shift         = static_cast<int>(sizeof(uint64_t) * 8) - tag_bits;
     const uint64_t key_mask = ~0ULL >> tag_bits;
     const size_t row_bytes = static_cast<size_t>(embedding_dim) * sizeof(float);
 
+    const auto tag_start = clock::now();
     thread_local std::vector<uint64_t> tagged_keys;
     tagged_keys.resize(static_cast<size_t>(num_rows));
     for (int64_t r = 0; r < num_rows; ++r) {
@@ -569,37 +733,139 @@ public:
           (static_cast<uint64_t>(tag) << shift) |
           (keys[static_cast<size_t>(r)] & key_mask);
     }
+    if (stats != nullptr) {
+      stats->tag_ns = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              clock::now() - tag_start)
+              .count());
+    }
 
     thread_local std::vector<DirectFixedRow> rows;
+    base::ConstArray<uint64_t> tagged(tagged_keys);
+    BatchGetFlatStats get_stats;
+    const auto batch_get_start = clock::now();
     if (!BatchGetDirectFixedRows(
-            base::ConstArray<uint64_t>(tagged_keys),
+            tagged,
             num_rows,
             embedding_dim,
             tid,
-            &rows)) {
-      return false;
+            &rows,
+            stats != nullptr ? &get_stats : nullptr)) {
+      std::vector<uint64_t> cold_keys;
+      std::vector<OnlineSnapshot> snapshots;
+      ApplySgdMixedRows(
+          tagged_keys,
+          grads,
+          embedding_dim,
+          learning_rate,
+          tid,
+          &cold_keys,
+          &snapshots,
+          stats);
+      const uint64_t generation = online_generation_;
+      checkpoint_lock.unlock();
+      if (online_lock.owns_lock())
+        online_lock.unlock();
+      if (online_store_ != nullptr && !cold_keys.empty()) {
+        MaybeAdmit(cold_keys,
+                   tid,
+                   tagged_keys.size(),
+                   std::move(snapshots),
+                   generation);
+      }
+      return true;
+    }
+    if (stats != nullptr) {
+      stats->batch_get_ns = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              clock::now() - batch_get_start)
+              .count());
+      stats->index_lookup_ns = get_stats.index_lookup_ns;
+      stats->store_read_ns =
+          stats->batch_get_ns > get_stats.index_lookup_ns
+              ? stats->batch_get_ns - get_stats.index_lookup_ns
+              : 0;
+      stats->missing_rows = get_stats.missing_rows;
     }
 
-    std::vector<float> missing_row(static_cast<size_t>(embedding_dim));
+    const auto loop_start = clock::now();
+    if (checkpoint_retention_active_.load(std::memory_order_relaxed)) {
+      // A dump still holds the handles snapshotted before it released
+      // checkpoint_mu_, so nothing may be rewritten in place.
+      ApplySgdUpdateFlatRetained(
+          tagged_keys,
+          grads,
+          rows,
+          num_rows,
+          embedding_dim,
+          learning_rate,
+          row_bytes,
+          tid);
+      if (stats != nullptr) {
+        stats->writeback_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                clock::now() - loop_start)
+                .count());
+      }
+      return true;
+    }
+    // Missing rows are buffered and published after the loop: a key that
+    // repeats in one batch must accumulate its gradients, otherwise each
+    // occurrence overwrites the previous one. Hits still update in place.
+    thread_local std::vector<uint64_t> missing_keys;
+    thread_local std::vector<float> missing_values;
+    thread_local std::unordered_map<uint64_t, size_t> missing_positions;
+    missing_keys.clear();
+    missing_values.clear();
+    missing_positions.clear();
+    const size_t row_dim = static_cast<size_t>(embedding_dim);
     for (int64_t r = 0; r < num_rows; ++r) {
       const auto& row   = rows[static_cast<size_t>(r)];
       const float* grad = grads + r * embedding_dim;
       if (row.missing) {
-        for (int64_t c = 0; c < embedding_dim; ++c) {
-          missing_row[static_cast<size_t>(c)] = -learning_rate * grad[c];
+        const auto inserted = missing_positions.emplace(
+            tagged_keys[static_cast<size_t>(r)], missing_keys.size());
+        if (inserted.second) {
+          missing_keys.push_back(tagged_keys[static_cast<size_t>(r)]);
+          missing_values.resize(missing_values.size() + row_dim, 0.0f);
         }
-        PutInternal(tagged_keys[static_cast<size_t>(r)],
-                    missing_row.data(),
-                    row_bytes,
-                    tid,
-                    false);
+        float* value = missing_values.data() + inserted.first->second * row_dim;
+#pragma omp simd
+        for (int64_t c = 0; c < embedding_dim; ++c)
+          value[c] -= learning_rate * grad[c];
         continue;
       }
 
       float* value = reinterpret_cast<float*>(const_cast<char*>(row.data));
 #pragma omp simd
-      for (int64_t c = 0; c < embedding_dim; ++c) {
+      for (int64_t c = 0; c < embedding_dim; ++c)
         value[c] -= learning_rate * grad[c];
+    }
+    if (stats != nullptr) {
+      // Miss inserts are timed in the publication loop below.
+      stats->writeback_ns = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              clock::now() - loop_start)
+              .count());
+    }
+    for (size_t i = 0; i < missing_keys.size(); ++i) {
+      const auto miss_start =
+          stats != nullptr ? clock::now() : clock::time_point{};
+      PutInternalStats miss_stats;
+      PutInternal(missing_keys[i],
+                  missing_values.data() + i * row_dim,
+                  row_bytes,
+                  tid,
+                  false,
+                  stats != nullptr ? &miss_stats : nullptr);
+      if (stats != nullptr) {
+        stats->missing_write_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                clock::now() - miss_start)
+                .count());
+        stats->missing_alloc_ns += miss_stats.alloc_ns;
+        stats->missing_index_ns += miss_stats.index_ns;
+        stats->missing_track_ns += miss_stats.track_ns;
       }
     }
     return true;
@@ -614,13 +880,19 @@ public:
       int64_t update_dim,
       float learning_rate,
       unsigned tid) override {
+    if (read_epochs_ && online_store_ == nullptr)
+      return false;
+    if (online_store_ != nullptr) {
+      return false;
+    }
     if (grads == nullptr || keys.Size() != static_cast<size_t>(num_rows) ||
         row_dim <= 0 || update_offset < 0 || update_dim <= 0 ||
         update_offset > row_dim || update_dim > row_dim - update_offset) {
       return false;
     }
     const size_t row_bytes = static_cast<size_t>(row_dim) * sizeof(float);
-    if (default_value_size_hint_ != row_bytes) {
+    if (default_value_size_hint_ != row_bytes ||
+        !value_store_->GetLayoutId().plain()) {
       return false;
     }
 
@@ -635,8 +907,26 @@ public:
           direct_row.size != row_bytes) {
         return false;
       }
+    }
+    if (checkpoint_retention_active_.load(std::memory_order_relaxed)) {
+      // See ApplySgdUpdateFlat: a dump may still read the snapshotted handle.
+      ApplySgdUpdateFlatRangeRetained(
+          keys,
+          grads,
+          rows,
+          num_rows,
+          row_dim,
+          update_offset,
+          update_dim,
+          learning_rate,
+          row_bytes,
+          tid);
+      return true;
+    }
+    for (int64_t row = 0; row < num_rows; ++row) {
       float* value =
-          reinterpret_cast<float*>(const_cast<char*>(direct_row.data)) +
+          reinterpret_cast<float*>(
+              const_cast<char*>(rows[static_cast<size_t>(row)].data)) +
           update_offset;
       const float* grad = grads + row * update_dim;
 #pragma omp simd
@@ -665,6 +955,9 @@ public:
     if (keys.Size() == 0) {
       return;
     }
+    WaitForRetirementBudget();
+    auto online_lock = LockOnlineWrite();
+    BumpOnlineGeneration();
     std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     const char* data = reinterpret_cast<const char*>(value);
     std::vector<ValueStore::WriteSpec> specs;
@@ -672,9 +965,15 @@ public:
     for (int i = 0; i < keys.Size(); ++i) {
       specs.push_back(ValueStore::WriteSpec{data + i * value_size, value_size});
     }
-    const auto prepare_end        = clock::now();
-    std::vector<uint64_t> handles = value_store_->BatchAllocAndWrite(specs);
-    const auto alloc_end          = clock::now();
+    std::vector<uint64_t> bulk_keys;
+    bulk_keys.reserve(static_cast<size_t>(keys.Size()));
+    for (int i = 0; i < keys.Size(); ++i) {
+      bulk_keys.push_back(keys[i]);
+    }
+    const auto prepare_end = clock::now();
+    std::vector<uint64_t> handles =
+        value_store_->BatchAllocAndWrite(bulk_keys, specs);
+    const auto alloc_end = clock::now();
     if (handles.size() != static_cast<size_t>(keys.Size())) {
       LOG(FATAL) << "KVEngine::BulkLoad allocation result size mismatch";
     }
@@ -713,6 +1012,9 @@ public:
       unsigned tid,
       BulkLoadStats* stats = nullptr,
       DirectFixedRow* inserted_rows = nullptr) override {
+    if (online_store_ != nullptr) {
+      return false;
+    }
     using clock            = std::chrono::steady_clock;
     const auto total_start = clock::now();
     if (row_indices == nullptr || values == nullptr || num_rows < 0 ||
@@ -721,7 +1023,8 @@ public:
     }
     const size_t row_bytes =
         sizeof(int64_t) + static_cast<size_t>(value_dim) * sizeof(float);
-    if (default_value_size_hint_ != row_bytes) {
+    if (default_value_size_hint_ != row_bytes ||
+        !value_store_->GetLayoutId().plain()) {
       return false;
     }
 
@@ -738,6 +1041,11 @@ public:
       }
       char* row = const_cast<char*>(value_store_->DirectPtr(handle));
       if (row == nullptr) {
+        value_store_->Free(handle);
+        for (uint64_t allocated : handles) {
+          if (allocated != kValueHandleNone)
+            value_store_->Free(allocated);
+        }
         return false;
       }
       std::memcpy(row, row_indices + row_index, sizeof(int64_t));
@@ -774,82 +1082,55 @@ public:
 
   bool SaveCheckpoint(const std::string& file,
                       const std::string& metadata) override {
-    std::unique_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
+    DrainBackgroundWork();
+    // A dump no longer holds checkpoint_mu_ for its whole run, so concurrent
+    // saves are serialized here instead of by that lock.
+    std::lock_guard<std::mutex> save_guard(checkpoint_save_mu_);
+    auto online_lock = LockOnlineWrite();
     if (file.empty()) {
       LOG(ERROR) << "KVEngine checkpoint path is empty";
       return false;
     }
 
+    std::unique_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     std::vector<uint64_t> keys = CollectCheckpointKeys();
-
-    const std::filesystem::path checkpoint_path(file);
-    std::filesystem::path temp_path(file);
-    temp_path += ".tmp";
-    std::error_code error;
-    std::filesystem::remove(temp_path, error);
-
-    std::ofstream output(temp_path, std::ios::binary | std::ios::trunc);
-    if (!output) {
-      LOG(ERROR) << "Failed to open checkpoint temp file: " << temp_path;
-      return false;
-    }
-
-    const uint64_t metadata_size = static_cast<uint64_t>(metadata.size());
-    const uint64_t record_count  = static_cast<uint64_t>(keys.size());
-    uint64_t checksum            = kCheckpointChecksumSeed;
-    UpdateChecksum(&checksum, kCheckpointMagic.data(), kCheckpointMagic.size());
-    UpdateChecksumPod(&checksum, kCheckpointVersion);
-    UpdateChecksumPod(&checksum, metadata_size);
-    UpdateChecksumPod(&checksum, record_count);
-    UpdateChecksum(&checksum, metadata.data(), metadata.size());
-    bool write_ok =
-        WriteBytes(output, kCheckpointMagic.data(), kCheckpointMagic.size()) &&
-        WritePod(output, kCheckpointVersion) &&
-        WritePod(output, metadata_size) && WritePod(output, record_count) &&
-        WriteBytes(output, metadata.data(), metadata.size());
-    for (const uint64_t key : keys) {
-      std::string value;
-      Get(key, value, 0);
-      if (!Exists(key, 0)) {
-        LOG(ERROR) << "KVEngine checkpoint tracked key is missing: " << key;
-        write_ok = false;
-        break;
+    // Alloc-on-write stores keep a published handle's bytes until Retire(), so
+    // the dump can run on a handle snapshot without blocking commits. The
+    // deferral below keeps replaced handles readable for the whole dump.
+    const bool deferred = value_store_->RetainsValueBytesUntilRetire();
+    std::vector<Value_t> handles;
+    bool missing_key = false;
+    if (deferred) {
+      BeginCheckpointRetention();
+      handles.resize(keys.size(), kValueHandleNone);
+      for (size_t i = 0; i < keys.size(); ++i) {
+        index_->Get(keys[i], handles[i]);
+        missing_key = missing_key || handles[i] == kValueHandleNone;
       }
-      const uint64_t value_size = static_cast<uint64_t>(value.size());
-      UpdateChecksumPod(&checksum, key);
-      UpdateChecksumPod(&checksum, value_size);
-      UpdateChecksum(&checksum, value.data(), value.size());
-      write_ok =
-          write_ok && WritePod(output, key) && WritePod(output, value_size) &&
-          WriteBytes(output, value.data(), value.size());
-      if (!write_ok) {
-        break;
+      checkpoint_lock.unlock();
+    }
+    // Ends deferred retirement on every exit, write failures included.
+    struct RetentionScope {
+      explicit RetentionScope(KVEngineComposite* owner) : engine(owner) {}
+      ~RetentionScope() {
+        if (engine != nullptr)
+          engine->EndCheckpointRetirement();
       }
-    }
-    write_ok = write_ok && WritePod(output, checksum);
-    output.flush();
-    write_ok = write_ok && output.good();
-    output.close();
-    write_ok = write_ok && !output.fail();
-    if (!write_ok) {
-      LOG(ERROR) << "Failed to write checkpoint temp file: " << temp_path;
-      std::filesystem::remove(temp_path, error);
+      KVEngineComposite* engine;
+    } retention_scope(deferred ? this : nullptr);
+    if (missing_key) {
+      LOG(ERROR) << "KVEngine checkpoint tracked a key with no value handle";
       return false;
     }
-
-    error.clear();
-    std::filesystem::rename(temp_path, checkpoint_path, error);
-    if (error) {
-      LOG(ERROR) << "Failed to publish checkpoint " << checkpoint_path << ": "
-                 << error.message();
-      std::filesystem::remove(temp_path, error);
-      return false;
-    }
-    return true;
+    return WriteCheckpointFile(
+        file, metadata, keys, deferred ? &handles : nullptr);
   }
 
   bool LoadCheckpoint(const std::string& file,
                       const std::string& expected_metadata) override {
+    DrainBackgroundWork();
+    auto online_lock = LockOnlineWrite();
+    BumpOnlineGeneration();
     std::unique_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     if (HasCheckpointRecords()) {
       LOG(ERROR) << "KVEngine checkpoint load requires an empty engine";
@@ -881,10 +1162,18 @@ public:
         !ReadPod(input, &version, &remaining) ||
         !ReadPod(input, &metadata_size, &remaining) ||
         !ReadPod(input, &record_count, &remaining) ||
-        magic != kCheckpointMagic || version != kCheckpointVersion ||
+        magic != kCheckpointMagic ||
+        (version != kCheckpointVersion && version != 2) ||
         metadata_size > remaining ||
         metadata_size > std::numeric_limits<size_t>::max()) {
       LOG(ERROR) << "Invalid or truncated checkpoint header: " << file;
+      return false;
+    }
+    ValueStore::LayoutId file_layout;
+    if (version == kCheckpointVersion &&
+        (!ReadPod(input, &file_layout.strategy, &remaining) ||
+         !ReadPod(input, &file_layout.checksum, &remaining))) {
+      LOG(ERROR) << "Truncated checkpoint layout identity: " << file;
       return false;
     }
 
@@ -894,7 +1183,21 @@ public:
       return false;
     }
     if (metadata != expected_metadata) {
-      LOG(ERROR) << "Checkpoint metadata mismatch: " << file;
+      // Print both sides: after an optimizer key-layout change the stored
+      // metadata lacks the new marker, and a bare "mismatch" hides why.
+      LOG(ERROR) << "Checkpoint metadata mismatch: " << file << " (stored="
+                 << metadata << " expected=" << expected_metadata << ")";
+      return false;
+    }
+    const ValueStore::LayoutId layout_id = value_store_->GetLayoutId();
+    if (version == 2) {
+      if (!layout_id.plain()) {
+        LOG(ERROR) << "Checkpoint has no SSD layout identity: " << file;
+        return false;
+      }
+    } else if (file_layout.strategy != layout_id.strategy ||
+               file_layout.checksum != layout_id.checksum) {
+      LOG(ERROR) << "Checkpoint SSD layout identity mismatch: " << file;
       return false;
     }
     if (remaining < sizeof(uint64_t)) {
@@ -913,6 +1216,10 @@ public:
     UpdateChecksumPod(&checksum, version);
     UpdateChecksumPod(&checksum, metadata_size);
     UpdateChecksumPod(&checksum, record_count);
+    if (version == kCheckpointVersion) {
+      UpdateChecksumPod(&checksum, file_layout.strategy);
+      UpdateChecksumPod(&checksum, file_layout.checksum);
+    }
     UpdateChecksum(&checksum, metadata.data(), metadata.size());
     std::vector<std::pair<uint64_t, std::string>> records;
     records.reserve(static_cast<size_t>(record_count));
@@ -971,6 +1278,9 @@ public:
   }
 
   void clear() override {
+    DrainBackgroundWork();
+    auto online_lock = LockOnlineWrite();
+    BumpOnlineGeneration();
     std::unique_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     const std::vector<uint64_t> keys = CollectCheckpointKeys();
     if (!keys.empty()) {
@@ -989,10 +1299,1070 @@ public:
   }
 
   std::string ExtraResultFields() const override {
-    return value_store_ ? value_store_->ExtraResultFields() : "";
+    if (read_epochs_)
+      WaitForBackgroundWork();
+    auto online_lock = LockOnlineRead();
+    const std::string fields =
+        (value_store_ ? value_store_->ExtraResultFields() : "") +
+        sgd_read_time_.Fields("tier_sgd_read") +
+        sgd_write_time_.Fields("tier_sgd_write") +
+        migration_read_time_.Fields("tier_migration_read") +
+        migration_prepare_time_.Fields("tier_migration_prepare") +
+        migration_publish_time_.Fields("tier_migration_publish") +
+        " read_epochs=" + std::to_string(read_epochs_) +
+        " retired_rows_pending=" +
+        std::to_string(retired_rows_pending_.load()) +
+        " retired_rows_peak=" + std::to_string(retired_rows_peak_.load()) +
+        " retired_rows_limit=" + std::to_string(retired_rows_limit_) +
+        retirement_wait_time_.Fields("retirement_wait") +
+        reclamation_free_time_.Fields("reclamation_free") +
+        reclamation_time_.Fields("reclamation");
+    if (online_store_ == nullptr)
+      return fields;
+    return fields +
+           " online_promoted_rows=" + std::to_string(online_promoted_rows_) +
+           " online_migration_read_rows=" +
+           std::to_string(online_migration_read_rows_) +
+           " online_exchange_batches=" +
+           std::to_string(online_exchange_batches_) +
+           " online_capacity_rejects=" +
+           std::to_string(online_capacity_rejects_) +
+           " online_async=" + std::to_string(online_async_) +
+           " online_submitted_jobs=" + std::to_string(online_submitted_jobs_) +
+           " online_stale_jobs=" + std::to_string(online_stale_jobs_) +
+           " online_queue_drops=" + std::to_string(online_queue_drops_) +
+           " online_ghost_keys=" + std::to_string(online_ghost_.size()) +
+           " online_ghost_limit=" + std::to_string(online_ghost_limit_);
+  }
+
+  void ResetStats() override {
+    DrainBackgroundWork();
+    DrainBackgroundWork();
+    retirement_wait_time_.Reset();
+    reclamation_free_time_.Reset();
+    reclamation_time_.Reset();
+    auto online_lock = LockOnlineWrite();
+    sgd_read_time_.Reset();
+    sgd_write_time_.Reset();
+    migration_read_time_.Reset();
+    migration_prepare_time_.Reset();
+    migration_publish_time_.Reset();
+    if (online_store_ != nullptr) {
+      online_promoted_rows_       = 0;
+      online_migration_read_rows_ = 0;
+      online_exchange_batches_    = 0;
+      online_capacity_rejects_    = 0;
+      online_submitted_jobs_ = online_stale_jobs_ = online_queue_drops_ = 0;
+    }
+    if (value_store_) {
+      value_store_->ResetStats();
+    }
   }
 
 private:
+  void WaitForRetirementBudget() {
+    if (!read_epochs_ || retired_rows_pending_.load() < retired_rows_limit_)
+      return;
+    const auto begin = std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> lock(background_mu_);
+    reclaim_requested_ = true;
+    background_cv_.notify_all();
+    // Wait before taking publication locks: readers and the reclaimer must
+    // remain free to finish. In-flight batches can overshoot this row
+    // threshold.
+    background_cv_.wait(lock, [this] {
+      return background_error_ ||
+             retired_rows_pending_.load() < retired_rows_limit_;
+    });
+    if (background_error_)
+      std::rethrow_exception(background_error_);
+    lock.unlock();
+    retirement_wait_time_.Record(begin);
+  }
+
+  std::unique_lock<folly::rcu_domain> LockReadEpoch() const {
+    RethrowBackgroundError();
+    std::unique_lock<folly::rcu_domain> lock(read_domain_, std::defer_lock);
+    if (read_epochs_)
+      lock.lock();
+    return lock;
+  }
+
+  void WaitForBackgroundWork() const {
+    if (!online_async_ && !read_epochs_)
+      return;
+    std::unique_lock<std::mutex> lock(background_mu_);
+    background_cv_.wait(lock, [this] {
+      return background_error_ ||
+             (!background_active_ && !background_pending_ &&
+              !reclaim_requested_ && retired_rows_pending_.load() == 0);
+    });
+    if (background_error_)
+      std::rethrow_exception(background_error_);
+  }
+
+  bool DeferCheckpointRetirement(std::vector<uint64_t>& handles) {
+    std::lock_guard<std::mutex> lock(checkpoint_retire_mu_);
+    if (!checkpoint_retention_active_.load(std::memory_order_relaxed))
+      return false;
+    checkpoint_deferred_retire_.insert(
+        checkpoint_deferred_retire_.end(), handles.begin(), handles.end());
+    return true;
+  }
+
+  // A checkpoint that dumps snapshotted handles drops the write lock, so a
+  // mutation may replace a handle it still has to read. Deferring retirement
+  // keeps those slots alive until the dump finishes; the store must promise
+  // bytes stay put until Retire() for this to be used.
+  void BeginCheckpointRetention() {
+    std::lock_guard<std::mutex> lock(checkpoint_retire_mu_);
+    checkpoint_retention_active_.store(true, std::memory_order_relaxed);
+  }
+
+  void EndCheckpointRetirement() {
+    std::vector<uint64_t> deferred;
+    {
+      std::lock_guard<std::mutex> lock(checkpoint_retire_mu_);
+      checkpoint_retention_active_.store(false, std::memory_order_relaxed);
+      deferred.swap(checkpoint_deferred_retire_);
+    }
+    RetireHandles(std::move(deferred));
+  }
+
+  void RetireHandle(uint64_t handle) {
+    if (handle == kValueHandleNone)
+      return;
+    if (!read_epochs_ &&
+        !checkpoint_retention_active_.load(std::memory_order_relaxed)) {
+      value_store_->Retire(handle);
+      return;
+    }
+    RetireHandles({handle});
+  }
+
+  void RetireHandles(std::vector<uint64_t> handles) {
+    handles.erase(std::remove(handles.begin(), handles.end(), kValueHandleNone),
+                  handles.end());
+    if (handles.empty())
+      return;
+    if (checkpoint_retention_active_.load(std::memory_order_relaxed) &&
+        DeferCheckpointRetirement(handles)) {
+      return;
+    }
+    if (!read_epochs_) {
+      for (uint64_t handle : handles)
+        value_store_->Retire(handle);
+      return;
+    }
+    const size_t count = handles.size();
+    uint64_t pending   = 0;
+    {
+      std::unique_lock<std::mutex> lock(background_mu_);
+      if (background_error_)
+        std::rethrow_exception(background_error_);
+      try {
+        retired_handles_.insert(
+            retired_handles_.end(), handles.begin(), handles.end());
+      } catch (...) {
+        // Publication already happened. Preserve allocations until destruction
+        // rather than reusing a value that may still have readers.
+        background_error_ = std::current_exception();
+        background_pending_.reset();
+        background_stop_ = true;
+        lock.unlock();
+        background_cv_.notify_all();
+        throw;
+      }
+      pending            = retired_rows_pending_.fetch_add(count) + count;
+      reclaim_requested_ = true;
+    }
+    uint64_t peak = retired_rows_peak_.load();
+    while (peak < pending &&
+           !retired_rows_peak_.compare_exchange_weak(peak, pending)) {
+    }
+    background_cv_.notify_all();
+  }
+
+  bool BatchGetFlatRangeImpl(
+      base::ConstArray<uint64_t> keys,
+      float* values,
+      int64_t num_rows,
+      int64_t row_dim,
+      int64_t value_offset,
+      int64_t value_dim,
+      unsigned tid,
+      MissingPositionsOutput* missing,
+      BatchGetFlatStats* stats,
+      bool collect_profile) {
+    if (missing != nullptr) {
+      missing->count = 0;
+    }
+    if (online_store_ != nullptr) {
+      return false;
+    }
+    if (values == nullptr || num_rows < 0 || row_dim <= 0 || value_offset < 0 ||
+        value_dim <= 0 || value_offset > row_dim ||
+        value_dim > row_dim - value_offset ||
+        keys.Size() != static_cast<size_t>(num_rows)) {
+      return false;
+    }
+
+    if (missing != nullptr) {
+      if (missing->capacity < static_cast<size_t>(num_rows) ||
+          (num_rows > 0 && missing->positions == nullptr)) {
+        return false;
+      }
+    }
+
+    auto read_epoch = LockReadEpoch();
+    const size_t stored_row_bytes =
+        static_cast<size_t>(row_dim) * sizeof(float);
+    if (default_value_size_hint_ != stored_row_bytes) {
+      return false;
+    }
+
+    const size_t source_offset_bytes =
+        static_cast<size_t>(value_offset) * sizeof(float);
+    const size_t output_row_bytes =
+        static_cast<size_t>(value_dim) * sizeof(float);
+
+    thread_local std::vector<Value_t> handles;
+    handles.assign(keys.Size(), kValueHandleNone);
+
+    const bool profile_enabled = stats != nullptr && collect_profile;
+    if (stats != nullptr) {
+      stats->index_lookup_ns = 0;
+      stats->zero_fill_ns    = 0;
+      stats->row_copy_ns     = 0;
+      stats->missing_rows    = 0;
+    }
+
+    if (num_rows == 0) {
+      return true;
+    }
+
+    const auto index_lookup_start =
+        profile_enabled ? std::chrono::steady_clock::now()
+                        : std::chrono::steady_clock::time_point{};
+    if (keys.Size() > 0) {
+      index_->BatchGet(keys, handles.data(), tid);
+    }
+    if (profile_enabled) {
+      stats->index_lookup_ns = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - index_lookup_start)
+              .count());
+    }
+
+    uint64_t missing_rows = 0;
+    const auto row_copy_start =
+        profile_enabled ? std::chrono::steady_clock::now()
+                        : std::chrono::steady_clock::time_point{};
+    if (!value_store_->ReadFlatFixedRowSlices(
+            handles.data(),
+            static_cast<size_t>(num_rows),
+            values,
+            stored_row_bytes,
+            source_offset_bytes,
+            output_row_bytes,
+            &missing_rows,
+            missing == nullptr
+                ? nullptr
+                : reinterpret_cast<int64_t*>(missing->positions))) {
+      return false;
+    }
+    if (stats != nullptr) {
+      if (profile_enabled) {
+        stats->row_copy_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - row_copy_start)
+                .count());
+      }
+      stats->missing_rows = missing_rows;
+    }
+
+    if (missing != nullptr) {
+      missing->count = static_cast<size_t>(missing_rows);
+    }
+
+    return true;
+  }
+
+  struct TieringTime {
+    std::atomic<uint64_t> total_ns{0}, max_ns{0}, calls{0};
+
+    void Record(std::chrono::steady_clock::time_point begin) {
+      const uint64_t elapsed = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - begin)
+              .count());
+      total_ns.fetch_add(elapsed, std::memory_order_relaxed);
+      calls.fetch_add(1, std::memory_order_relaxed);
+      uint64_t maximum = max_ns.load(std::memory_order_relaxed);
+      while (maximum < elapsed &&
+             !max_ns.compare_exchange_weak(
+                 maximum, elapsed, std::memory_order_relaxed)) {
+      }
+    }
+
+    void Reset() {
+      total_ns.store(0, std::memory_order_relaxed);
+      max_ns.store(0, std::memory_order_relaxed);
+      calls.store(0, std::memory_order_relaxed);
+    }
+
+    std::string Fields(const std::string& name) const {
+      return " " + name + "_ns=" + std::to_string(total_ns.load()) + " " +
+             name + "_max_ns=" + std::to_string(max_ns.load()) + " " + name +
+             "_calls=" + std::to_string(calls.load());
+    }
+  };
+
+  // A dump may still read handles snapshotted before it released
+  // checkpoint_mu_, so every rewritten row is published as a new allocation.
+  // Repeated keys accumulate in one copy and publish once; copying per
+  // occurrence would let the last gradient overwrite the earlier ones.
+  void ApplySgdUpdateFlatRetained(
+      const std::vector<uint64_t>& keys,
+      const float* grads,
+      const std::vector<DirectFixedRow>& rows,
+      int64_t num_rows,
+      int64_t dim,
+      float learning_rate,
+      size_t row_bytes,
+      unsigned tid) {
+    thread_local std::vector<size_t> group_of;
+    thread_local std::vector<uint64_t> group_keys;
+    thread_local std::vector<float> group_values;
+    thread_local std::unordered_map<uint64_t, size_t> group_index;
+    const size_t row_dim = static_cast<size_t>(dim);
+    group_of.resize(static_cast<size_t>(num_rows));
+    group_keys.clear();
+    group_values.clear();
+    group_index.clear();
+    group_index.reserve(static_cast<size_t>(num_rows));
+    for (int64_t r = 0; r < num_rows; ++r) {
+      const size_t row    = static_cast<size_t>(r);
+      const auto inserted = group_index.emplace(keys[row], group_keys.size());
+      if (inserted.second) {
+        group_keys.push_back(keys[row]);
+        const size_t base = group_values.size();
+        group_values.resize(base + row_dim, 0.0f);
+        if (!rows[row].missing) {
+          std::memcpy(group_values.data() + base, rows[row].data, row_bytes);
+        }
+      }
+      group_of[row] = inserted.first->second;
+    }
+    for (int64_t r = 0; r < num_rows; ++r) {
+      const size_t row  = static_cast<size_t>(r);
+      float* value      = group_values.data() + group_of[row] * row_dim;
+      const float* grad = grads + r * dim;
+#pragma omp simd
+      for (int64_t c = 0; c < dim; ++c)
+        value[c] -= learning_rate * grad[c];
+    }
+    for (size_t group = 0; group < group_keys.size(); ++group) {
+      PutInternal(group_keys[group],
+                  group_values.data() + group * row_dim,
+                  row_bytes,
+                  tid,
+                  false);
+    }
+  }
+
+  void ApplySgdUpdateFlatRangeRetained(
+      base::ConstArray<uint64_t> keys,
+      const float* grads,
+      const std::vector<DirectFixedRow>& rows,
+      int64_t num_rows,
+      int64_t row_dim,
+      int64_t update_offset,
+      int64_t update_dim,
+      float learning_rate,
+      size_t row_bytes,
+      unsigned tid) {
+    thread_local std::vector<size_t> group_of;
+    thread_local std::vector<uint64_t> group_keys;
+    thread_local std::vector<float> group_values;
+    thread_local std::unordered_map<uint64_t, size_t> group_index;
+    const size_t dim = static_cast<size_t>(row_dim);
+    group_of.resize(static_cast<size_t>(num_rows));
+    group_keys.clear();
+    group_values.clear();
+    group_index.clear();
+    group_index.reserve(static_cast<size_t>(num_rows));
+    for (int64_t r = 0; r < num_rows; ++r) {
+      const size_t row    = static_cast<size_t>(r);
+      const uint64_t key  = keys[r];
+      const auto inserted = group_index.emplace(key, group_keys.size());
+      if (inserted.second) {
+        group_keys.push_back(key);
+        const size_t base = group_values.size();
+        group_values.resize(base + dim, 0.0f);
+        std::memcpy(group_values.data() + base, rows[row].data, row_bytes);
+      }
+      group_of[row] = inserted.first->second;
+    }
+    for (int64_t r = 0; r < num_rows; ++r) {
+      const size_t row = static_cast<size_t>(r);
+      float* value     = group_values.data() + group_of[row] * dim +
+                     static_cast<size_t>(update_offset);
+      const float* grad = grads + r * update_dim;
+#pragma omp simd
+      for (int64_t column = 0; column < update_dim; ++column) {
+        value[column] -= learning_rate * grad[column];
+      }
+    }
+    for (size_t group = 0; group < group_keys.size(); ++group) {
+      PutInternal(group_keys[group],
+                  group_values.data() + group * dim,
+                  row_bytes,
+                  tid,
+                  false);
+    }
+  }
+
+  void ApplySgdMixedRows(
+      const std::vector<uint64_t>& keys,
+      const float* grads,
+      int64_t dim,
+      float learning_rate,
+      unsigned tid,
+      std::vector<uint64_t>* cold_keys,
+      std::vector<OnlineSnapshot>* snapshots,
+      UpdateFlatStats* stats) {
+    const size_t row_bytes = static_cast<size_t>(dim) * sizeof(float);
+    ValidateOnlineRowSize(row_bytes);
+    std::vector<uint64_t> unique_keys;
+    std::vector<size_t> row_indices;
+    std::unordered_map<uint64_t, size_t> positions;
+    positions.reserve(keys.size());
+    for (uint64_t key : keys) {
+      const auto inserted = positions.emplace(key, unique_keys.size());
+      if (inserted.second)
+        unique_keys.push_back(key);
+      row_indices.push_back(inserted.first->second);
+    }
+    std::vector<Value_t> handles(unique_keys.size(), kValueHandleNone);
+    index_->BatchGet(
+        base::ConstArray<uint64_t>(unique_keys), handles.data(), tid);
+    const bool retained =
+        checkpoint_retention_active_.load(std::memory_order_relaxed);
+    std::vector<float*> pointers(unique_keys.size());
+    std::vector<std::vector<float>> missing(unique_keys.size());
+    // A dump keeps the snapshotted handles readable, so DRAM rows are updated
+    // in copies and published as new allocations while it runs.
+    std::vector<std::vector<float>> dram_copies(
+        retained ? unique_keys.size() : 0);
+    std::vector<uint64_t> ssd_handles;
+    std::vector<size_t> ssd_rows;
+    for (size_t i = 0; i < unique_keys.size(); ++i) {
+      if (handles[i] == kValueHandleNone) {
+        missing[i].assign(static_cast<size_t>(dim), 0.0f);
+        pointers[i] = missing[i].data();
+      } else if (const char* ptr = value_store_->DirectPtr(handles[i])) {
+        if (value_store_->SlotCapacity(handles[i]) < row_bytes) {
+          throw std::runtime_error("SGD row dimension exceeds DRAM value size");
+        }
+        if (retained) {
+          dram_copies[i].resize(static_cast<size_t>(dim));
+          std::memcpy(dram_copies[i].data(), ptr, row_bytes);
+          pointers[i] = dram_copies[i].data();
+        } else {
+          pointers[i] = reinterpret_cast<float*>(const_cast<char*>(ptr));
+        }
+      } else {
+        ssd_handles.push_back(handles[i]);
+        ssd_rows.push_back(i);
+        cold_keys->push_back(unique_keys[i]);
+      }
+    }
+    std::vector<ValueStore::ReadResult> ssd_values;
+    if (!ssd_handles.empty()) {
+      const auto begin = std::chrono::steady_clock::now();
+      value_store_->BatchRead(ssd_handles, ssd_values);
+      sgd_read_time_.Record(begin);
+    }
+    if (ssd_values.size() != ssd_rows.size())
+      throw std::runtime_error("SGD read count mismatch");
+    std::vector<std::vector<float>> ssd_floats(ssd_rows.size());
+    for (size_t i = 0; i < ssd_rows.size(); ++i) {
+      if (ssd_values[i].data.size() != row_bytes)
+        throw std::runtime_error("SGD SSD row size mismatch");
+      ssd_floats[i].resize(static_cast<size_t>(dim));
+      std::memcpy(ssd_floats[i].data(), ssd_values[i].data.data(), row_bytes);
+      pointers[ssd_rows[i]] = ssd_floats[i].data();
+    }
+    // Duplicate keys share a destination and apply gradients in input order.
+    for (size_t row = 0; row < keys.size(); ++row) {
+      float* value      = pointers[row_indices[row]];
+      const float* grad = grads + row * dim;
+#pragma omp simd
+      for (int64_t column = 0; column < dim; ++column) {
+        value[column] -= learning_rate * grad[column];
+      }
+    }
+    std::vector<ValueStore::WriteSpec> updates;
+    for (const auto& value : ssd_floats)
+      updates.push_back({value.data(), row_bytes});
+    if (retained) {
+      // Publishing a fresh handle keeps the dump's snapshot bytes intact; the
+      // old slots stay readable until the retention window closes.
+      for (size_t i = 0; i < unique_keys.size(); ++i) {
+        if (!dram_copies[i].empty()) {
+          PutInternal(
+              unique_keys[i], dram_copies[i].data(), row_bytes, tid, false);
+        }
+      }
+      if (!ssd_handles.empty()) {
+        const auto begin = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < ssd_rows.size(); ++i) {
+          PutInternal(unique_keys[ssd_rows[i]],
+                      ssd_floats[i].data(),
+                      row_bytes,
+                      tid,
+                      false);
+        }
+        sgd_write_time_.Record(begin);
+      }
+    } else if (!ssd_handles.empty()) {
+      // BatchGet's SSD results are copies, so every modified cold row needs
+      // explicit writeback before a subsequent read or promotion can see it.
+      const auto begin = std::chrono::steady_clock::now();
+      value_store_->BatchWrite(ssd_handles, updates);
+      sgd_write_time_.Record(begin);
+    }
+    for (size_t i = 0; i < unique_keys.size(); ++i) {
+      if (handles[i] != kValueHandleNone)
+        continue;
+      PutInternal(unique_keys[i], missing[i].data(), row_bytes, tid, false);
+      if (stats != nullptr)
+        ++stats->missing_rows;
+    }
+    for (size_t i = 0; i < ssd_rows.size(); ++i) {
+      const size_t row = ssd_rows[i];
+      CaptureSnapshot(
+          *snapshots,
+          unique_keys[row],
+          handles[row],
+          ssd_floats[i].data(),
+          row_bytes,
+          keys.size());
+    }
+  }
+
+  std::shared_lock<folly::SharedMutex> LockOnlineRead() const {
+    std::shared_lock<folly::SharedMutex> lock(online_mu_, std::defer_lock);
+    if (online_store_ != nullptr) {
+      RethrowBackgroundError();
+      lock.lock();
+    }
+    return lock;
+  }
+
+  std::unique_lock<folly::SharedMutex> LockOnlineWrite() const {
+    std::unique_lock<folly::SharedMutex> lock(online_mu_, std::defer_lock);
+    if (online_store_ != nullptr) {
+      RethrowBackgroundError();
+      lock.lock();
+    }
+    return lock;
+  }
+
+  void RethrowBackgroundError() const {
+    if (!online_async_ && !read_epochs_)
+      return;
+    std::lock_guard<std::mutex> lock(background_mu_);
+    if (background_error_)
+      std::rethrow_exception(background_error_);
+  }
+
+  void BumpOnlineGeneration() {
+    if (online_store_ != nullptr)
+      ++online_generation_;
+  }
+
+  static size_t AdmissionBudget(size_t rows) {
+    return std::min<size_t>(256, 16 * std::max<size_t>(1, (rows + 499) / 500));
+  }
+
+  void CaptureSnapshot(
+      std::vector<OnlineSnapshot>& snapshots,
+      uint64_t key,
+      uint64_t handle,
+      const void* data,
+      size_t size,
+      size_t request_rows) const {
+    if (!online_async_ || handle == kValueHandleNone ||
+        snapshots.size() >= AdmissionBudget(request_rows) ||
+        online_ghost_.count(key) == 0 ||
+        value_store_->DirectPtr(handle) != nullptr)
+      return;
+    if (size != default_value_size_hint_)
+      throw std::runtime_error("online snapshot size mismatch");
+    for (const auto& snapshot : snapshots)
+      if (snapshot.key == key)
+        return;
+    const char* begin = static_cast<const char*>(data);
+    snapshots.push_back({key, handle, std::vector<char>(begin, begin + size)});
+  }
+
+  void BackgroundLoop() {
+    for (;;) {
+      std::unique_ptr<OnlineJob> job;
+      std::vector<uint64_t> retired;
+      {
+        std::unique_lock<std::mutex> lock(background_mu_);
+        background_cv_.wait(lock, [this] {
+          return background_stop_ || background_pending_ || reclaim_requested_;
+        });
+        if (!background_pending_ && !reclaim_requested_)
+          return;
+        job = std::move(background_pending_);
+        retired.swap(retired_handles_);
+        reclaim_requested_ = false;
+        background_active_ = true;
+      }
+      try {
+        if (job)
+          RunBackgroundJob(*job);
+        if (!retired.empty()) {
+          const auto begin = std::chrono::steady_clock::now();
+          // Every queued publication precedes this grace period. Readers of
+          // those versions must finish before any of their slots can be reused.
+          read_domain_.synchronize();
+          const auto free_begin = std::chrono::steady_clock::now();
+          // Admission retains its read epoch and validates under background_mu_
+          // before enqueue. Retirement of that source follows its publication
+          // under the same mutex. Run the job before freeing this retired
+          // batch.
+          std::sort(retired.begin(), retired.end());
+          for (uint64_t handle : retired)
+            value_store_->Free(handle);
+          reclamation_free_time_.Record(free_begin);
+          reclamation_time_.Record(begin);
+        }
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(background_mu_);
+        background_error_ = std::current_exception();
+        background_pending_.reset();
+        background_stop_ = true;
+      }
+      {
+        std::lock_guard<std::mutex> lock(background_mu_);
+        retired_rows_pending_.fetch_sub(retired.size());
+        background_active_ = false;
+      }
+      background_cv_.notify_all();
+    }
+  }
+
+  void RunBackgroundJob(OnlineJob& job) {
+    std::vector<uint64_t> victim_keys, hot_keys, old_handles;
+    std::vector<size_t> victim_slots;
+    std::vector<std::vector<char>> victim_data;
+    {
+      auto lock = LockOnlineWrite();
+      if (job.generation != online_generation_) {
+        ++online_stale_jobs_;
+        return;
+      }
+      job.hot.erase(std::remove_if(job.hot.begin(),
+                                   job.hot.end(),
+                                   [&](const auto& hot) {
+                                     Value_t current = kValueHandleNone;
+                                     index_->Get(hot.key, current, 0);
+                                     return current != hot.handle;
+                                   }),
+                    job.hot.end());
+      if (job.hot.empty()) {
+        ++online_stale_jobs_;
+        return;
+      }
+      for (size_t scanned = 0; scanned < online_residents_.size() &&
+                               victim_keys.size() < job.hot.size();
+           ++scanned) {
+        const size_t slot  = online_cursor_++ % online_residents_.size();
+        const uint64_t key = online_residents_[slot];
+        Value_t handle     = kValueHandleNone;
+        index_->Get(key, handle, 0);
+        if (handle == kValueHandleNone)
+          continue;
+        const char* ptr = value_store_->DirectPtr(handle);
+        if (ptr == nullptr)
+          continue;
+        victim_slots.push_back(slot);
+        victim_keys.push_back(key);
+        old_handles.push_back(handle);
+        victim_data.emplace_back(ptr, ptr + default_value_size_hint_);
+      }
+    }
+    const size_t count = victim_keys.size();
+    if (count == 0)
+      return;
+    std::vector<ValueStore::WriteSpec> victim_specs, hot_specs;
+    for (const auto& value : victim_data)
+      victim_specs.push_back({value.data(), value.size()});
+    for (size_t i = 0; i < count; ++i) {
+      hot_keys.push_back(job.hot[i].key);
+      old_handles.push_back(job.hot[i].handle);
+      hot_specs.push_back({job.hot[i].data.data(), job.hot[i].data.size()});
+    }
+    // Private copies need no engine guard. A foreground mutation invalidates
+    // the entire batch before it can publish either side of the exchange.
+    const auto prepare_begin = std::chrono::steady_clock::now();
+    auto replacements = online_store_->PrepareExchange(victim_specs, hot_specs);
+    migration_prepare_time_.Record(prepare_begin);
+    bool published = false;
+    try {
+      auto lock = LockOnlineWrite();
+      if (replacements.empty()) {
+        online_capacity_rejects_ += count;
+        return;
+      }
+      if (job.generation != online_generation_) {
+        ++online_stale_jobs_;
+      } else {
+        std::vector<uint64_t> keys = victim_keys;
+        keys.insert(keys.end(), hot_keys.begin(), hot_keys.end());
+        for (size_t i = 0; i < keys.size(); ++i) {
+          Value_t current = kValueHandleNone;
+          index_->Get(keys[i], current, 0);
+          if (current != old_handles[i])
+            throw std::logic_error("online generation missed a mutation");
+        }
+        std::vector<Value_t> retired(keys.size(), kValueHandleNone);
+        const auto publish_begin = std::chrono::steady_clock::now();
+        online_store_->ExchangeDramKeys(victim_keys, hot_keys);
+        index_->BatchPutWithOld(
+            base::ConstArray<uint64_t>(keys),
+            replacements.data(),
+            retired.data(),
+            0);
+        published = true;
+        // A completed migration preserves values. Only foreground mutations
+        // invalidate other snapshots; source handles detect moved rows.
+        for (size_t i = 0; i < count; ++i) {
+          CHECK_EQ(retired[i], old_handles[i]);
+          CHECK_EQ(retired[i + count], old_handles[i + count]);
+          online_residents_[victim_slots[i]] = hot_keys[i];
+          online_ghost_.erase(hot_keys[i]);
+        }
+        for (uint64_t handle : retired)
+          RetireHandle(handle);
+        online_promoted_rows_ += count;
+        ++online_exchange_batches_;
+        migration_publish_time_.Record(publish_begin);
+      }
+    } catch (...) {
+      if (!published)
+        for (uint64_t handle : replacements)
+          value_store_->Free(handle);
+      throw;
+    }
+    if (!published)
+      for (uint64_t handle : replacements)
+        value_store_->Free(handle);
+  }
+
+  void ValidateOnlineRowSize(size_t size) const {
+    if (online_store_ != nullptr && size != default_value_size_hint_) {
+      throw std::invalid_argument(
+          "online admission requires the configured fixed row size");
+    }
+  }
+
+  void ReadValue(uint64_t key,
+                 std::string& value,
+                 bool* cold          = nullptr,
+                 Value_t* out_handle = nullptr) {
+    Value_t handle = kValueHandleNone;
+    index_->Get(key, handle);
+    if (out_handle != nullptr)
+      *out_handle = handle;
+    ReadValueByHandle(handle, value, cold);
+  }
+
+  void
+  ReadValueByHandle(Value_t handle, std::string& value, bool* cold = nullptr) {
+    if (handle == kValueHandleNone) {
+      value.clear();
+      return;
+    }
+    if (online_store_ == nullptr && !read_epochs_) {
+      value_store_->ReadValue(handle, value);
+      return;
+    }
+    if (const char* ptr = value_store_->DirectPtr(handle)) {
+      value.resize(online_store_ != nullptr
+                       ? default_value_size_hint_
+                       : value_store_->SlotCapacity(handle));
+      std::memcpy(value.data(), ptr, value.size());
+      return;
+    }
+    if (cold != nullptr)
+      *cold = true;
+    value.resize(value_store_->SlotCapacity(handle));
+    value.resize(value_store_->Read(handle, value.data(), value.size()));
+  }
+
+  // Runs under the checkpoint write lock when handles is null (the store
+  // rewrites values in place, so the dump has to stay serialized).
+  bool WriteCheckpointFile(const std::string& file,
+                           const std::string& metadata,
+                           const std::vector<uint64_t>& keys,
+                           const std::vector<Value_t>* handles) {
+    const std::filesystem::path checkpoint_path(file);
+    std::filesystem::path temp_path(file);
+    temp_path += ".tmp";
+    std::error_code error;
+    std::filesystem::remove(temp_path, error);
+
+    std::ofstream output(temp_path, std::ios::binary | std::ios::trunc);
+    if (!output) {
+      LOG(ERROR) << "Failed to open checkpoint temp file: " << temp_path;
+      return false;
+    }
+
+    const uint64_t metadata_size = static_cast<uint64_t>(metadata.size());
+    const uint64_t record_count  = static_cast<uint64_t>(keys.size());
+    uint64_t checksum            = kCheckpointChecksumSeed;
+    UpdateChecksum(&checksum, kCheckpointMagic.data(), kCheckpointMagic.size());
+    UpdateChecksumPod(&checksum, kCheckpointVersion);
+    UpdateChecksumPod(&checksum, metadata_size);
+    UpdateChecksumPod(&checksum, record_count);
+    const ValueStore::LayoutId layout_id = value_store_->GetLayoutId();
+    UpdateChecksumPod(&checksum, layout_id.strategy);
+    UpdateChecksumPod(&checksum, layout_id.checksum);
+    UpdateChecksum(&checksum, metadata.data(), metadata.size());
+    bool write_ok =
+        WriteBytes(output, kCheckpointMagic.data(), kCheckpointMagic.size()) &&
+        WritePod(output, kCheckpointVersion) &&
+        WritePod(output, metadata_size) && WritePod(output, record_count) &&
+        WritePod(output, layout_id.strategy) &&
+        WritePod(output, layout_id.checksum) &&
+        WriteBytes(output, metadata.data(), metadata.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const uint64_t key = keys[i];
+      std::string value;
+      if (handles != nullptr) {
+        ReadValueByHandle((*handles)[i], value);
+      } else {
+        ReadValue(key, value);
+        if (!Exists(key, 0)) {
+          LOG(ERROR) << "KVEngine checkpoint tracked key is missing: " << key;
+          write_ok = false;
+          break;
+        }
+      }
+      const uint64_t value_size = static_cast<uint64_t>(value.size());
+      UpdateChecksumPod(&checksum, key);
+      UpdateChecksumPod(&checksum, value_size);
+      UpdateChecksum(&checksum, value.data(), value.size());
+      write_ok =
+          write_ok && WritePod(output, key) && WritePod(output, value_size) &&
+          WriteBytes(output, value.data(), value.size());
+      if (!write_ok) {
+        break;
+      }
+    }
+    write_ok = write_ok && WritePod(output, checksum);
+    output.flush();
+    write_ok = write_ok && output.good();
+    output.close();
+    write_ok = write_ok && !output.fail();
+    if (!write_ok) {
+      LOG(ERROR) << "Failed to write checkpoint temp file: " << temp_path;
+      std::filesystem::remove(temp_path, error);
+      return false;
+    }
+
+    error.clear();
+    std::filesystem::rename(temp_path, checkpoint_path, error);
+    if (error) {
+      LOG(ERROR) << "Failed to publish checkpoint " << checkpoint_path << ": "
+                 << error.message();
+      std::filesystem::remove(temp_path, error);
+      return false;
+    }
+    return true;
+  }
+
+  void MaybeAdmit(const std::vector<uint64_t>& cold_keys,
+                  unsigned tid,
+                  size_t request_rows,
+                  std::vector<OnlineSnapshot> snapshots = {},
+                  uint64_t generation                   = 0) {
+    auto online_lock = LockOnlineWrite();
+    // LOCAL_SHM may combine many 500-row windows into a single request.
+    const size_t budget = AdmissionBudget(request_rows);
+    std::vector<uint64_t> hot_keys, hot_handles;
+    std::unordered_set<uint64_t> seen;
+    for (uint64_t key : cold_keys) {
+      if (!seen.insert(key).second || online_store_->DramKeyEligible(key))
+        continue;
+      Value_t handle = kValueHandleNone;
+      index_->Get(key, handle, tid);
+      if (handle == kValueHandleNone ||
+          value_store_->DirectPtr(handle) != nullptr)
+        continue;
+      if (online_ghost_.count(key) == 0) {
+        const uint64_t token = ++online_ghost_token_;
+        online_ghost_[key]   = token;
+        online_ghost_fifo_.emplace_back(key, token);
+        while (online_ghost_fifo_.size() > online_ghost_limit_) {
+          const auto expired = online_ghost_fifo_.front();
+          online_ghost_fifo_.pop_front();
+          auto found = online_ghost_.find(expired.first);
+          if (found != online_ghost_.end() && found->second == expired.second) {
+            online_ghost_.erase(found);
+          }
+        }
+        continue;
+      }
+      hot_keys.push_back(key);
+      hot_handles.push_back(handle);
+      if (hot_keys.size() == budget)
+        break;
+    }
+    if (hot_keys.empty())
+      return;
+    if (online_async_) {
+      if (generation != online_generation_) {
+        ++online_stale_jobs_;
+        return;
+      }
+      auto job        = std::make_unique<OnlineJob>();
+      job->generation = generation;
+      for (size_t i = 0; i < hot_keys.size(); ++i) {
+        auto found = std::find_if(
+            snapshots.begin(), snapshots.end(), [&](const auto& snapshot) {
+              return snapshot.key == hot_keys[i] &&
+                     snapshot.handle == hot_handles[i];
+            });
+        if (found != snapshots.end())
+          job->hot.push_back(std::move(*found));
+      }
+      if (job->hot.empty())
+        return;
+      {
+        std::lock_guard<std::mutex> lock(background_mu_);
+        if (background_pending_ &&
+            background_pending_->generation != generation) {
+          background_pending_.reset();
+          ++online_stale_jobs_;
+        }
+        if (background_pending_) {
+          for (auto& hot : job->hot) {
+            auto& pending = background_pending_->hot;
+            if (pending.size() == 256) {
+              ++online_queue_drops_;
+              break;
+            }
+            if (std::none_of(
+                    pending.begin(), pending.end(), [&](const auto& row) {
+                      return row.key == hot.key;
+                    })) {
+              pending.push_back(std::move(hot));
+            }
+          }
+        } else {
+          background_pending_ = std::move(job);
+          ++online_submitted_jobs_;
+        }
+      }
+      background_cv_.notify_one();
+      return;
+    }
+
+    std::vector<uint64_t> victim_keys, victim_handles;
+    std::vector<size_t> victim_slots;
+    std::vector<std::vector<char>> victim_data;
+    for (size_t scanned = 0; scanned < online_residents_.size() &&
+                             victim_keys.size() < hot_keys.size();
+         ++scanned) {
+      const size_t slot  = online_cursor_++ % online_residents_.size();
+      const uint64_t key = online_residents_[slot];
+      Value_t handle     = kValueHandleNone;
+      index_->Get(key, handle, tid);
+      if (handle == kValueHandleNone)
+        continue;
+      const char* ptr = value_store_->DirectPtr(handle);
+      if (ptr == nullptr)
+        continue;
+      victim_slots.push_back(slot);
+      victim_keys.push_back(key);
+      victim_handles.push_back(handle);
+      victim_data.emplace_back(ptr, ptr + default_value_size_hint_);
+    }
+    const size_t count = victim_keys.size();
+    if (count == 0)
+      return;
+    hot_keys.resize(count);
+    hot_handles.resize(count);
+    std::vector<ValueStore::ReadResult> hot_data;
+    online_migration_read_rows_ += count;
+    // Re-read after acquiring the write lock: a sparse update may have
+    // replaced the value between the foreground read and this admission.
+    const auto read_begin = std::chrono::steady_clock::now();
+    value_store_->BatchRead(hot_handles, hot_data);
+    migration_read_time_.Record(read_begin);
+    if (hot_data.size() != count)
+      throw std::runtime_error("online read count mismatch");
+    std::vector<uint64_t> keys = victim_keys;
+    keys.insert(keys.end(), hot_keys.begin(), hot_keys.end());
+    std::vector<ValueStore::WriteSpec> specs;
+    for (const auto& value : victim_data)
+      specs.push_back({value.data(), value.size()});
+    for (const auto& value : hot_data) {
+      if (value.data.size() != default_value_size_hint_) {
+        throw std::runtime_error("online value size mismatch");
+      }
+      specs.push_back({value.data.data(), value.data.size()});
+    }
+    std::vector<Value_t> old(keys.size(), kValueHandleNone);
+    online_store_->ExchangeDramKeys(victim_keys, hot_keys);
+    std::vector<uint64_t> replacements;
+    const auto prepare_begin = std::chrono::steady_clock::now();
+    try {
+      replacements = value_store_->BatchAllocAndWrite(keys, specs);
+    } catch (...) {
+      online_store_->ExchangeDramKeys(hot_keys, victim_keys);
+      throw;
+    }
+    migration_prepare_time_.Record(prepare_begin);
+    bool valid = replacements.size() == keys.size();
+    for (size_t i = 0; i < replacements.size(); ++i) {
+      valid =
+          valid && replacements[i] != kValueHandleNone &&
+          (value_store_->DirectPtr(replacements[i]) != nullptr) == (i >= count);
+    }
+    if (!valid) {
+      for (uint64_t handle : replacements)
+        value_store_->Free(handle);
+      online_store_->ExchangeDramKeys(hot_keys, victim_keys);
+      online_capacity_rejects_ += count;
+      return;
+    }
+    const auto publish_begin = std::chrono::steady_clock::now();
+    index_->BatchPutWithOld(
+        base::ConstArray<uint64_t>(keys), replacements.data(), old.data(), tid);
+    for (size_t i = 0; i < count; ++i) {
+      CHECK_EQ(old[i], victim_handles[i]);
+      CHECK_EQ(old[i + count], hot_handles[i]);
+      online_residents_[victim_slots[i]] = hot_keys[i];
+      online_ghost_.erase(hot_keys[i]);
+    }
+    // Both new copies are complete before publication. All readers hold a
+    // shared guard through their copy, so retiring these handles is safe.
+    for (uint64_t handle : old)
+      RetireHandle(handle);
+    online_promoted_rows_ += count;
+    ++online_exchange_batches_;
+    migration_publish_time_.Record(publish_begin);
+  }
+
   static bool WriteBytes(std::ofstream& output, const void* data, size_t size) {
     if (size >
         static_cast<size_t>((std::numeric_limits<std::streamsize>::max)())) {
@@ -1100,7 +2470,7 @@ private:
       if (!index_->Delete(key)) {
         continue;
       }
-      value_store_->Retire(handle);
+      RetireHandle(handle);
       deleted_keys.insert(key);
     }
     if (!deleted_keys.empty()) {
@@ -1118,38 +2488,115 @@ private:
     return static_cast<uint64_t>(deleted_keys.size());
   }
 
+  struct PutInternalStats {
+    std::uint64_t alloc_ns = 0;
+    std::uint64_t index_ns = 0;
+    std::uint64_t track_ns = 0;
+  };
+
   void PutInternal(uint64_t key,
                    const void* data,
                    size_t size,
                    unsigned tid,
-                   bool emit_fence) {
+                   bool emit_fence,
+                   PutInternalStats* stats = nullptr) {
+    ValidateOnlineRowSize(size);
     (void)tid;
     (void)emit_fence;
-    Value_t new_handle = value_store_->AllocAndWrite(data, size);
+    using clock = std::chrono::steady_clock;
+    const auto alloc_start =
+        stats != nullptr ? clock::now() : clock::time_point{};
+    Value_t new_handle = value_store_->AllocAndWrite(key, data, size);
     if (new_handle == kValueHandleNone) {
       LOG(FATAL) << "KVEngine value allocation failed, key=" << key
                  << " size=" << size;
       return;
     }
+    const auto index_start =
+        stats != nullptr ? clock::now() : clock::time_point{};
     Value_t old_handle = index_->Put(key, new_handle, tid);
-    if (old_handle != kValueHandleNone) {
-      value_store_->Retire(old_handle);
+    if (old_handle != kValueHandleNone && old_handle != new_handle) {
+      RetireHandle(old_handle);
     }
-    TrackKey(key, tid);
+    const auto track_start =
+        stats != nullptr ? clock::now() : clock::time_point{};
+    // Checkpoint tracking already contains overwritten keys. Delete removes
+    // them under the exclusive checkpoint lock, so reinsertion tracks again.
+    if (old_handle == kValueHandleNone) {
+      TrackKey(key, tid);
+    }
+    if (stats != nullptr) {
+      const auto end = clock::now();
+      stats->alloc_ns += static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              index_start - alloc_start)
+              .count());
+      stats->index_ns += static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              track_start - index_start)
+              .count());
+      stats->track_ns += static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              end - track_start)
+              .count());
+    }
   }
 
-  inline static constexpr std::array<char, 8> kCheckpointMagic = {
-      'R', 'S', 'K', 'V', 'C', 'P', '0', '1'};
-  inline static constexpr uint32_t kCheckpointVersion = 2;
+  inline static constexpr std::array<char, 8> kCheckpointMagic =
+      recstore::checkpoint_format::kMagic;
+  inline static constexpr uint32_t kCheckpointVersion =
+      recstore::checkpoint_format::kVersion;
   inline static constexpr uint64_t kCheckpointChecksumSeed =
-      0x9e3779b97f4a7c15ULL;
+      recstore::checkpoint_format::kChecksumSeed;
 
   BaseKVConfig config_;
   std::unique_ptr<Index> index_;
   std::unique_ptr<ValueStore> value_store_;
+  bool read_epochs_ = false;
+  mutable folly::rcu_domain read_domain_;
+  std::atomic<uint64_t> retired_rows_pending_{0}, retired_rows_peak_{0};
+  uint64_t retired_rows_limit_    = 65536;
   int num_threads_                = 0;
   size_t default_value_size_hint_ = 0;
+  HybridValueStore* online_store_ = nullptr;
+  // ponytail: serialize opt-in exchange and writes; shard this guard only
+  // after measurements show contention on a changing working set.
+  mutable folly::SharedMutex online_mu_;
+  // ponytail: a single pending batch and one worker bound temporary payloads;
+  // use per-row versions only if global-generation retries limit admission.
+  bool online_async_          = false;
+  uint64_t online_generation_ = 0;
+  std::thread background_thread_;
+  mutable std::mutex background_mu_;
+  mutable std::condition_variable background_cv_;
+  std::unique_ptr<OnlineJob> background_pending_;
+  std::vector<uint64_t> retired_handles_;
+  bool reclaim_requested_ = false;
+  bool background_active_ = false, background_stop_ = false;
+  std::exception_ptr background_error_;
+  std::vector<uint64_t> online_residents_;
+  size_t online_cursor_        = 0;
+  size_t online_ghost_limit_   = 0;
+  uint64_t online_ghost_token_ = 0;
+  std::unordered_map<uint64_t, uint64_t> online_ghost_;
+  std::deque<std::pair<uint64_t, uint64_t>> online_ghost_fifo_;
+  uint64_t online_promoted_rows_       = 0;
+  uint64_t online_migration_read_rows_ = 0;
+  uint64_t online_exchange_batches_    = 0;
+  uint64_t online_capacity_rejects_    = 0;
+  uint64_t online_submitted_jobs_ = 0, online_stale_jobs_ = 0,
+           online_queue_drops_ = 0;
+  TieringTime sgd_read_time_, sgd_write_time_, retirement_wait_time_;
+  TieringTime reclamation_time_, reclamation_free_time_;
+  TieringTime migration_read_time_, migration_prepare_time_,
+      migration_publish_time_;
   mutable std::shared_mutex checkpoint_mu_;
+  // Serializes dumps because checkpoint_mu_ is held only for the snapshot.
+  mutable std::mutex checkpoint_save_mu_;
+  // Retirement deferred while a checkpoint dumps snapshotted handles.
+  mutable std::mutex checkpoint_retire_mu_;
+  std::atomic<bool> checkpoint_retention_active_{false};
+  std::vector<uint64_t> checkpoint_deferred_retire_;
   std::vector<std::vector<uint64_t>> checkpoint_keys_by_thread_;
 };
 

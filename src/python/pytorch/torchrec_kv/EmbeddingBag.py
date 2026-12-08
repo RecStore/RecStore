@@ -1,12 +1,16 @@
 import torch
 import logging
 import os
+import threading
 import time
+import weakref
 import torch.nn.functional as F
 from torch.autograd import Function
 from typing import List, Dict, Any, Tuple
 from time import perf_counter
 from dataclasses import dataclass
+
+from .fused_preload import preload_fused_rows
 
 try:
     from torchrec.sparse.jagged_tensor import KeyedJaggedTensor, KeyedTensor
@@ -153,7 +157,9 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
                  ps_host: str = None, ps_port: int = None,
                  kv_client: RecStoreClient | None = None,
                  initialize_tables: bool = True,
-                 fast_path_mode: str = "auto"):
+                 fast_path_mode: str = "auto",
+                 fused_backend_table: str | None = None,
+                 backend_table_id: int | None = None):
         super().__init__()
         if fast_path_mode not in {"auto", "off"}:
             raise ValueError("fast_path_mode must be 'auto' or 'off'")
@@ -167,6 +173,29 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         self._lr = lr
         self._enable_fusion = enable_fusion
         self._fusion_k = fusion_k
+        self._fused_backend_table = fused_backend_table
+        if backend_table_id is not None and fused_backend_table is None:
+            raise ValueError("backend_table_id requires fused_backend_table")
+        if fused_backend_table is not None:
+            configs = self._embedding_bag_configs
+            if (not enable_fusion or not configs or type(fusion_k) is not int
+                    or not 0 <= fusion_k < 56):
+                raise ValueError("Fused backend requires nonempty fused tables and 0 <= fusion_k < 56")
+            if (len({c.name for c in configs}) != len(configs)
+                    or len({c.embedding_dim for c in configs}) != 1
+                    or configs[0].embedding_dim <= 0
+                    or any(c.num_embeddings <= 0 or c.num_embeddings > (1 << fusion_k) for c in configs)
+                    or ((len(configs) - 1) << fusion_k) + configs[-1].num_embeddings > (1 << 56)):
+                raise ValueError("Fused backend tables require unique names, equal dimensions and disjoint 56-bit ID ranges")
+            if fused_backend_table != configs[0].name:
+                raise ValueError("fused_backend_table must name the first embedding table")
+            existing_names = self.kv_client.data_name_list()
+            if set(existing_names).intersection(c.name for c in configs):
+                raise ValueError("Fused backend requires unregistered table names")
+            existing_ids = {self.kv_client.get_embedding_table_namespace(name)[0]
+                            for name in existing_names}
+            if backend_table_id is not None and backend_table_id in existing_ids:
+                raise ValueError("Fused backend table ID is already used by another table")
         self.is_recstore_sparse_module = True
         
         self.feature_keys: List[str] = []
@@ -204,13 +233,39 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         self._fused_ids_cpu: torch.Tensor | None = None
         self._fused_inverse: torch.Tensor | None = None
         self._fused_prefetch_full_batch: bool = False
+        # CPU-side identity token of the KJT that produced the current slot.
+        self._fused_batch_token: Dict[str, Any] | None = None
+        # Side map from prepared (unique_ids, inverse) pairs to their KJT batch
+        # identity token. Keyed by object identity; the entry holds the tensors
+        # alive so their ids cannot be reused while the entry exists. Producers
+        # (prepare_fused_prefetch) and consumers (set_fused_prefetch_handle) may
+        # run on different threads, so every access holds the lock.
+        self._prepared_batch_tokens: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        self._prepared_batch_tokens_lock = threading.Lock()
 
         self.fast_path_mode = fast_path_mode
         self.reset_perf_stats()
 
         for idx, config in enumerate(self._embedding_bag_configs):
             base_offset = (idx << self._fusion_k) if self._enable_fusion else 0
+            if self._fused_backend_table is not None:
+                if idx == 0:
+                    # Every rank opens the same backend table; only the
+                    # initializer writes its first feature's values.
+                    self.kv_client.init_data(
+                        name=config.name,
+                        shape=(config.num_embeddings, config.embedding_dim),
+                        dtype=torch.float32,
+                        initialize_values=initialize_tables,
+                        backend_table_id=backend_table_id,
+                    )
+                elif initialize_tables:
+                    self._initialize_fused_backend_rows(config, base_offset)
+                continue
             if initialize_tables:
+                if self._enable_fusion and idx > 0:
+                    self._preload_fused_rows(config, base_offset)
+                    continue
                 self.kv_client.init_data(
                     name=config.name,
                     shape=(config.num_embeddings, config.embedding_dim),
@@ -249,6 +304,41 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
                         int(config.num_embeddings),
                         int(config.embedding_dim),
                     )
+
+    def fused_backend_identity(self) -> Dict[str, Any]:
+        if self._fused_backend_table is None:
+            raise RuntimeError("Fused backend table is not enabled")
+        table_id, tag = self.kv_client.get_embedding_table_namespace(self._master_config.name)
+        return {
+            "layout": "fused_backend_table_v1", "table_id": table_id,
+            "parameter_tag": tag, "fusion_k": self._fusion_k,
+            "tables": [{"name": c.name, "shape": [c.num_embeddings, c.embedding_dim],
+                        "base_offset": idx << self._fusion_k}
+                       for idx, c in enumerate(self._embedding_bag_configs)],
+        }
+
+    def _initialize_fused_backend_rows(self, config, base_offset: int) -> None:
+        rows = int(config.num_embeddings)
+        ids = torch.arange(rows, dtype=torch.int64) + base_offset
+        values = torch.zeros((rows, int(config.embedding_dim)), dtype=torch.float32)
+        self.kv_client.push(self._master_config.name, ids, values)
+
+    def _preload_fused_rows(self, config, base_offset: int) -> None:
+        """Create one feature's rows inside the fused key space."""
+        rows = int(config.num_embeddings)
+        if rows > (1 << int(self._fusion_k)):
+            raise ValueError(
+                f"table '{config.name}' has {rows} rows, which overflows the "
+                f"fusion offset (fusion_k={self._fusion_k})"
+            )
+        preload_fused_rows(
+            self.kv_client,
+            master_name=self._master_config.name,
+            name=config.name,
+            num_embeddings=rows,
+            embedding_dim=int(config.embedding_dim),
+            base_offset=base_offset,
+        )
 
     def _remote_backend_requires_eager_connect(self) -> bool:
         """Whether non-initializer ranks must eagerly open the PS connection.
@@ -388,6 +478,162 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         unique_ids, inverse = torch.unique(fused_ids, return_inverse=True)
         return unique_ids.detach().to(device="cpu").contiguous(), inverse
 
+    @staticmethod
+    def _kjt_batch_signature(features: Any) -> Tuple[str, int, int, int]:
+        """Cheap CPU-only fingerprint of a KJT's underlying values tensor.
+
+        No device readback happens: ``data_ptr``, ``_version`` and ``numel`` are
+        host-side metadata. Standard in-place mutations (``copy_``, indexing
+        writes, optimizer kernels) bump ``_version``; a different tensor changes
+        ``data_ptr``/``numel``/device. A custom extension that rewrites the
+        buffer behind ``data_ptr`` without bumping ``_version`` is outside this
+        fast-path check, so the prepared slot would still be treated as owned by
+        that (mutated) KJT.
+        """
+        values = features.values()
+        return (
+            str(values.device),
+            int(values.data_ptr()),
+            int(values._version),
+            int(values.numel()),
+        )
+
+    def _make_kjt_batch_token(self, features: Any) -> Dict[str, Any] | None:
+        """Build a batch identity token for a KeyedJaggedTensor, if possible."""
+        if features is None or not hasattr(features, "values"):
+            return None
+        try:
+            features_ref = weakref.ref(features)
+        except TypeError:
+            return None
+        try:
+            signature = self._kjt_batch_signature(features)
+        except Exception:  # noqa: BLE001 - token is an optimization only
+            return None
+        return {"features_ref": features_ref, "signature": signature}
+
+    def _register_prepared_batch_token(
+        self,
+        unique_ids: torch.Tensor,
+        inverse: torch.Tensor,
+        token: Dict[str, Any] | None,
+    ) -> None:
+        if token is None:
+            return
+        key = (id(unique_ids), id(inverse))
+        with self._prepared_batch_tokens_lock:
+            self._prepared_batch_tokens.pop(key, None)
+            # Holding the tensors keeps their ids stable while the entry lives.
+            self._prepared_batch_tokens[key] = {
+                "unique_ids": unique_ids,
+                "inverse": inverse,
+                "token": token,
+            }
+            while len(self._prepared_batch_tokens) > 8:
+                oldest_key = next(iter(self._prepared_batch_tokens))
+                self._prepared_batch_tokens.pop(oldest_key, None)
+
+    def _pop_prepared_batch_token(
+        self,
+        unique_ids: torch.Tensor,
+        inverse: torch.Tensor,
+    ) -> Dict[str, Any] | None:
+        with self._prepared_batch_tokens_lock:
+            entry = self._prepared_batch_tokens.pop(
+                (id(unique_ids), id(inverse)), None
+            )
+        return None if entry is None else entry.get("token")
+
+    def _clear_prepared_batch_tokens(self) -> None:
+        """Drop unconsumed prepared tokens so stale CUDA metadata cannot linger."""
+        with self._prepared_batch_tokens_lock:
+            self._prepared_batch_tokens.clear()
+
+    def _fused_prefetch_slot_matches(
+        self,
+        fused_values_all: torch.Tensor,
+        cpu_ids: torch.Tensor | None,
+        features: Any,
+    ) -> bool:
+        """Check that the pending fused slot belongs to the current batch.
+
+        Order of checks, cheapest first:
+        1. Inverse length must equal the raw fused ID count.
+        2. Empty batches always match.
+        3. The batch identity token recorded at prepare time (same KJT object
+           plus unchanged ``values()._version``) guarantees a match with zero
+           CUDA synchronization.
+        4. Otherwise validate the recorded unique IDs and inverse against the
+           current IDs on CPU when both live on CPU (still zero CUDA syncs).
+        5. Otherwise do one scalar readback on the compute device. Stale
+           same-shape slots therefore raise by default; set
+           ``RECSTORE_VALIDATE_PREFETCH_SLOTS=0`` to opt out explicitly.
+
+        Step 3 is a deliberate trade-off: ``features_ref() is features`` plus
+        ``values()._version`` catches the standard in-place mutations
+        (``copy_`` and friends), while a custom extension that rewrites the
+        values buffer through ``data_ptr`` without bumping ``_version`` is
+        outside this zero-sync check and still matches.
+        """
+        inv = self._fused_inverse
+        if inv is None:
+            return True
+        if inv.numel() != fused_values_all.numel():
+            return False
+        if fused_values_all.numel() == 0:
+            return True
+
+        token = self._fused_batch_token
+        if features is not None and token is not None:
+            features_ref = token.get("features_ref")
+            if (
+                features_ref is not None
+                and features_ref() is features
+                and token.get("signature") == self._kjt_batch_signature(features)
+            ):
+                return True
+
+        ids_cached = self._fused_ids_cpu
+        if ids_cached is None:
+            return False
+
+        if (
+            cpu_ids is not None
+            and ids_cached.device.type == "cpu"
+            and inv.device.type == "cpu"
+        ):
+            cached_ids = ids_cached.detach().to(dtype=torch.int64, device="cpu").flatten()
+            cached_inverse = inv.detach().to(dtype=torch.long, device="cpu").flatten()
+            current_ids = cpu_ids.detach().to(dtype=torch.int64, device="cpu").flatten()
+            if cached_inverse.numel() != current_ids.numel():
+                return False
+            if cached_ids.numel() == 0:
+                return True
+            if int(cached_inverse.min()) < 0 or int(cached_inverse.max()) >= cached_ids.numel():
+                return False
+            return torch.equal(cached_ids.index_select(0, cached_inverse), current_ids)
+
+        if not self._prefetch_slot_validation_enabled(fused_values_all.device):
+            return True
+
+        compare_device = fused_values_all.device
+        cached_ids = ids_cached.detach().to(dtype=torch.int64, device=compare_device).flatten()
+        cached_inverse = inv.detach().to(dtype=torch.long, device=compare_device).flatten()
+        current_ids = fused_values_all.detach().to(dtype=torch.int64, device=compare_device).flatten()
+        if cached_inverse.numel() != current_ids.numel():
+            return False
+        if cached_ids.numel() == 0:
+            return True
+        # Fold the bounds check and the element-wise comparison into one
+        # scalar so the whole validation costs a single host readback.
+        clamped_inverse = cached_inverse.clamp(min=0, max=cached_ids.numel() - 1)
+        expanded = cached_ids.index_select(0, clamped_inverse)
+        in_range = (cached_inverse >= 0).all() & (
+            cached_inverse < cached_ids.numel()
+        ).all()
+        values_equal = (expanded == current_ids).all()
+        return bool((in_range & values_equal).item())
+
     def _gpu_cache_prefill_api(self):
         prefill = getattr(self.kv_client, "prefill_gpu_cache", None)
         is_gpu_cache_enabled = getattr(self.kv_client, "is_gpu_cache_enabled", None)
@@ -424,6 +670,9 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
     def _clear_fused_prefetch_state(self) -> None:
         self._fused_prefetch_slots.clear()
         self._sync_fused_prefetch_slot_state()
+        # A dropped fused slot can no longer consume its prepared token, so the
+        # map must not keep unconsumed CUDA metadata alive across resets.
+        self._clear_prepared_batch_tokens()
 
     def _clear_prefetch_state(self) -> None:
         self._clear_per_feature_prefetch_state()
@@ -473,14 +722,32 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         fused_inverse: torch.Tensor | None = None,
         invalid_fused_ids_cpu: torch.Tensor | None = None,
         full_batch: bool = False,
+        batch_token: Dict[str, Any] | None = None,
     ):
         """Set a single fused prefetch handle for the upcoming forward.
 
         Optionally record stats: number of ids and issue timestamp for latency accounting.
         The fused ID metadata lets a full-batch consumer expand unique lookup rows
         without recomputing ``torch.unique``.
+
+        ``batch_token`` is the CPU-side identity token of the source KJT, usually
+        attached automatically by ``prepare_fused_prefetch``. It lets the
+        consumer prove slot ownership without a device readback.
+
+        Performance: the standard ``prepare_fused_prefetch`` ->
+        ``issue_prepared_fused_prefetch`` path records that token, so the
+        consumer stays zero-sync. A caller that uses this method directly,
+        without a prepared token and without ``fused_ids_cpu``, makes the
+        default ``RECSTORE_VALIDATE_PREFETCH_SLOTS=1`` check fall back to one
+        scalar CUDA readback per step. Pass ``fused_ids_cpu``, supply
+        ``batch_token``, or set ``RECSTORE_VALIDATE_PREFETCH_SLOTS=0`` to opt
+        out of that readback.
         """
         self._clear_per_feature_prefetch_state()
+        if batch_token is None and isinstance(fused_ids_cpu, torch.Tensor) and isinstance(
+            fused_inverse, torch.Tensor
+        ):
+            batch_token = self._pop_prepared_batch_token(fused_ids_cpu, fused_inverse)
         slot = {
             "handle": int(handle),
             "num_ids": int(num_ids) if num_ids is not None else 0,
@@ -488,6 +755,7 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
             "fused_ids_cpu": fused_ids_cpu if fused_ids_cpu is not None else None,
             "fused_inverse": fused_inverse if fused_inverse is not None else None,
             "full_batch": bool(full_batch),
+            "batch_token": batch_token,
             "invalid_fused_ids_cpu": (
                 invalid_fused_ids_cpu.detach().to(dtype=torch.int64, device="cpu").flatten()
                 if isinstance(invalid_fused_ids_cpu, torch.Tensor)
@@ -513,6 +781,7 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
             self._fused_inverse = slot["fused_inverse"]
             self._fused_prefetch_full_batch = bool(slot.get("full_batch", False))
             self._fused_invalid_ids_cpu = slot.get("invalid_fused_ids_cpu")
+            self._fused_batch_token = slot.get("batch_token")
         else:
             self._fused_prefetch_handle = None
             self._fused_prefetch_num_ids = 0
@@ -521,6 +790,7 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
             self._fused_inverse = None
             self._fused_prefetch_full_batch = False
             self._fused_invalid_ids_cpu = None
+            self._fused_batch_token = None
 
     def _issue_fused_prefetch_from_ids(
         self,
@@ -530,6 +800,7 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         *,
         record_handle: bool,
         full_batch: bool,
+        batch_token: Dict[str, Any] | None = None,
     ) -> int | Tuple[int, int, float, torch.Tensor, torch.Tensor]:
         if unique_ids.numel() == 0:
             issue_ts = perf_counter()
@@ -544,6 +815,8 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         handle = self.kv_client.prefetch(unique_ids)
         issue_ts = perf_counter()
         if record_handle:
+            if batch_token is None:
+                batch_token = self._pop_prepared_batch_token(unique_ids, inverse)
             self.set_fused_prefetch_handle(
                 handle,
                 num_ids=num_ids,
@@ -551,6 +824,7 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
                 fused_ids_cpu=unique_ids,
                 fused_inverse=inverse,
                 full_batch=full_batch,
+                batch_token=batch_token,
             )
             return handle
         return handle, num_ids, issue_ts, unique_ids, inverse
@@ -558,8 +832,16 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
     def prepare_fused_prefetch(
         self,
         features: KeyedJaggedTensor,
+        *,
+        batch_token: Dict[str, Any] | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, int]:
-        """Build reusable unique-ID metadata for a full-batch fused prefetch."""
+        """Build reusable unique-ID metadata for a full-batch fused prefetch.
+
+        A CPU-side batch identity token is registered for the returned
+        ``(unique_ids, inverse)`` pair so the consumer can later prove that the
+        prefetched slot belongs to the same KJT without any CUDA readback. The
+        caller may pass ``batch_token`` to reuse a token computed elsewhere.
+        """
         if not self._enable_fusion or self._master_config is None:
             raise RuntimeError("Fused prefetch requires fusion enabled and a valid master config.")
 
@@ -579,6 +861,9 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
                 fused_values_list.append(fused_values)
         fused_values_all = torch.cat(fused_values_list, dim=0) if len(fused_values_list) > 0 else torch.empty((0,), dtype=torch.int64, device=device)
         unique_ids, inverse = self._dedupe_fused_ids_for_prefetch(fused_values_all)
+        if batch_token is None:
+            batch_token = self._make_kjt_batch_token(features)
+        self._register_prepared_batch_token(unique_ids, inverse, batch_token)
         self._perf_add("lookup_ids_build_ms", (perf_counter() - t_build_start) * 1e3)
         return unique_ids, inverse, int(fused_values_all.numel())
 
@@ -589,6 +874,7 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         num_ids: int,
         *,
         record_handle: bool = True,
+        batch_token: Dict[str, Any] | None = None,
     ) -> int | Tuple[int, int, float, torch.Tensor, torch.Tensor]:
         """Issue a full-batch prefetch from previously prepared ID metadata."""
         return self._issue_fused_prefetch_from_ids(
@@ -597,6 +883,7 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
             int(num_ids),
             record_handle=record_handle,
             full_batch=True,
+            batch_token=batch_token,
         )
 
     def issue_fused_prefetch(
@@ -604,6 +891,7 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         features: KeyedJaggedTensor,
         *,
         record_handle: bool = True,
+        batch_token: Dict[str, Any] | None = None,
     ) -> int | Tuple[int, int, float, torch.Tensor, torch.Tensor]:
         """Compute fused global IDs and issue a single prefetch.
 
@@ -612,10 +900,11 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         consumer can set the handle later without touching shared state in the producer
         thread: (handle, num_ids, issue_ts, fused_ids_cpu, inverse).
         """
-        prepared = self.prepare_fused_prefetch(features)
+        prepared = self.prepare_fused_prefetch(features, batch_token=batch_token)
         return self.issue_prepared_fused_prefetch(
             *prepared,
             record_handle=record_handle,
+            batch_token=batch_token,
         )
 
     def issue_fused_id_prefetch(
@@ -1071,12 +1360,26 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
         self._pop_current_fused_prefetch_slot()
         return True
 
+    def _prefetch_slot_validation_enabled(self, device: torch.device) -> bool:
+        """Whether to fall back to the exact fused-prefetch slot check.
+
+        The KJT identity token and the CPU ID comparison never need a device
+        readback. Only the remaining CUDA case costs one scalar readback, so it
+        is enabled by default and can be disabled explicitly with
+        ``RECSTORE_VALIDATE_PREFETCH_SLOTS=0``.
+        """
+        if device.type != "cuda":
+            return True
+        disabled = os.getenv("RECSTORE_VALIDATE_PREFETCH_SLOTS", "1").strip().lower()
+        return disabled not in ("0", "false", "no", "off")
+
     def _consume_fused_prefetch_embeddings(
         self,
         fused_values_all: torch.Tensor,
-        cpu_ids: torch.Tensor,
+        cpu_ids: torch.Tensor | None = None,
         *,
         compute_device: torch.device,
+        features: Any = None,
     ) -> tuple[torch.Tensor, bool]:
         t_wait_start = perf_counter()
         t_wait_perf_start = perf_counter()
@@ -1094,39 +1397,14 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
 
         used_fused_prefetch = True
         invalid_ids = self._fused_invalid_ids_cpu
+        if self._fused_prefetch_full_batch and not self._fused_prefetch_slot_matches(
+            fused_values_all, cpu_ids, features
+        ):
+            raise RuntimeError("Fused prefetch slot does not match the current batch")
         if all_embeddings.size(0) != fused_values_all.numel():
             inv = self._fused_inverse
             ids_cached = self._fused_ids_cpu
             if inv is not None and ids_cached is not None and all_embeddings.size(0) == ids_cached.numel():
-                if self._fused_prefetch_full_batch:
-                    compare_device = fused_values_all.device
-                    cached_ids = ids_cached.detach().to(
-                        dtype=torch.int64, device=compare_device
-                    ).flatten()
-                    cached_inverse = inv.detach().to(
-                        dtype=torch.long, device=compare_device
-                    ).flatten()
-                    current_ids = fused_values_all.detach().to(
-                        dtype=torch.int64, device=compare_device
-                    ).flatten()
-                    slot_matches_current_batch = (
-                        cached_inverse.numel() == current_ids.numel()
-                        and (
-                            cached_inverse.numel() == 0
-                            or (
-                                int(cached_inverse.min().item()) >= 0
-                                and int(cached_inverse.max().item()) < cached_ids.numel()
-                                and torch.equal(
-                                    cached_ids.index_select(0, cached_inverse),
-                                    current_ids,
-                                )
-                            )
-                        )
-                    )
-                    if not slot_matches_current_batch:
-                        raise RuntimeError(
-                            "Fused prefetch slot does not match the current batch"
-                        )
                 if self._fused_prefetch_full_batch and (
                     invalid_ids is None or invalid_ids.numel() == 0
                 ):
@@ -1301,6 +1579,27 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
             rows = rows.to(target_device)
         return rows
 
+    @staticmethod
+    def _dedupe_lookup_ids(
+        ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return unique ids and the inverse that restores the input order."""
+        if ids.numel() <= 1:
+            return ids, None
+        unique_ids, inverse = torch.unique(ids, return_inverse=True)
+        return unique_ids, inverse
+
+    @staticmethod
+    def _expand_deduped_embeddings(
+        embeddings: torch.Tensor,
+        inverse: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Expand deduplicated lookup rows back to the original per-ID order."""
+        if inverse is None:
+            return embeddings
+        indexer = inverse.to(device=embeddings.device, dtype=torch.long)
+        return embeddings.index_select(0, indexer)
+
     def forward(self, features: KeyedJaggedTensor) -> KeyedTensor:
         t_lookup_total_start = perf_counter()
         try:
@@ -1365,14 +1664,17 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
                 fused_values_all = fused_values_all.contiguous()
             if fused_values_all.device != compute_device:
                 fused_values_all = fused_values_all.to(compute_device)
-            cpu_ids = (
-                fused_values_all.to("cpu")
-                if fused_values_all.device.type != "cpu"
-                else fused_values_all
-            )
             if use_single_node_fast_path:
+                # GPU-resident paths keep the fused IDs on device for trace and
+                # lookup; they never need a CPU copy.
                 trace_ids = fused_values_all
+                cpu_ids = None
             else:
+                cpu_ids = (
+                    fused_values_all.to("cpu")
+                    if fused_values_all.device.type != "cpu"
+                    else fused_values_all
+                )
                 trace_ids = cpu_ids
 
             lengths_total = torch.cat(lengths_total_list, dim=0) if len(lengths_total_list) > 0 else torch.empty((0,), dtype=torch.int32, device=compute_device)
@@ -1418,15 +1720,22 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
                         fused_values_all,
                         cpu_ids,
                         compute_device=compute_device,
+                        features=features,
                     )
                 else:
                     self._prefill_gpu_cache_from_fused_prefetch(
                         fused_values_all,
                         compute_device=compute_device,
                     )
+                    lookup_ids, lookup_inverse = self._dedupe_lookup_ids(
+                        fused_values_all
+                    )
                     all_embeddings = self._lookup_fused_embeddings_shared_local_shm_single_table(
-                        fused_values_all,
+                        lookup_ids,
                         compute_device=compute_device,
+                    )
+                    all_embeddings = self._expand_deduped_embeddings(
+                        all_embeddings, lookup_inverse
                     )
             elif use_single_node_owner_exchange_fast_path:
                 all_embeddings = self._lookup_fused_embeddings_single_node_distributed(
@@ -1439,6 +1748,7 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
                     fused_values_all,
                     cpu_ids,
                     compute_device=compute_device,
+                    features=features,
                 )
             elif len(self._prefetch_handles) > 0:
                 # Gather per-feature prefetched embeddings in the same order
@@ -1482,10 +1792,17 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
                     compute_device=compute_device,
                 )
             else:
-                # Single pull for all fused IDs
+                # Single pull for all fused IDs: dedupe first so repeated IDs
+                # cost one row transfer and one backend lookup each.
+                lookup_ids, lookup_inverse = self._dedupe_lookup_ids(
+                    fused_values_all
+                )
                 all_embeddings = self._pull_fused_rows(
-                    fused_values_all,
+                    lookup_ids,
                     target_device=compute_device,
+                )
+                all_embeddings = self._expand_deduped_embeddings(
+                    all_embeddings, lookup_inverse
                 )
             all_embeddings.requires_grad_()
 

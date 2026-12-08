@@ -19,9 +19,14 @@ namespace recstore {
 // bRPC parameter service implementation
 class BRPCParameterServiceImpl : public recstoreps_brpc::ParameterService {
 public:
-  explicit BRPCParameterServiceImpl(CachePS* cache_ps);
+  explicit BRPCParameterServiceImpl(CachePS* cache_ps, int shard_id = 0);
 
   virtual ~BRPCParameterServiceImpl() = default;
+
+  void SparseGradientCommit(google::protobuf::RpcController*,
+                            const recstoreps_brpc::SparseGradientCommitRequest*,
+                            recstoreps_brpc::SparseGradientCommitResponse*,
+                            google::protobuf::Closure*) override;
 
   void GetParameter(google::protobuf::RpcController* controller,
                     const recstoreps_brpc::GetParameterRequest* request,
@@ -55,6 +60,7 @@ public:
 
 private:
   CachePS* cache_ps_;
+  int shard_id_;
   std::atomic<uint64_t> total_get_requests_{0};
   std::atomic<uint64_t> total_put_requests_{0};
   std::atomic<uint64_t> total_get_keys_{0};

@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import os
 import re
 import tempfile
 import time
@@ -92,12 +93,33 @@ def main():
     parser.add_argument("--value-size", type=int, default=16)
     parser.add_argument("--max-kv-num-per-request", type=int, default=64)
     parser.add_argument("--client-count", type=int, default=1)
+    parser.add_argument(
+        "--logical-clients-per-process",
+        type=int,
+        help="logical RC lanes per client process (default: 1)",
+    )
+    parser.add_argument(
+        "--rdma-qps-per-client-per-shard",
+        type=int,
+        help="RC write QPs per client per shard (default: binary default)",
+    )
     parser.add_argument("--client-timeout", type=int, default=15)
     parser.add_argument("--cluster-timeout", type=int, default=15)
     parser.add_argument("--status-refresh-interval", type=float, default=2.0)
     parser.add_argument("--rdma-namespace", default="auto")
     parser.add_argument("--rdma-control-plane-host", default="127.0.0.1")
     parser.add_argument("--rdma-control-plane-port", type=int)
+    parser.add_argument("--rdma-control-plane-timeout-ms", type=int)
+    parser.add_argument(
+        "--rdma-client-control-plane-timeout-ms",
+        type=int,
+        help="client-only override for the control-plane RPC timeout",
+    )
+    parser.add_argument(
+        "--rdma-server-ready-delay-ms",
+        type=int,
+        help="test-only: delay the server's READY publication",
+    )
     parser.add_argument("--rdma-per-thread-response-limit-bytes", type=int)
     parser.add_argument("--rdma-client-receive-arena-bytes", type=int)
     parser.add_argument("--rdma-rc-server-coroutines-per-thread", type=int)
@@ -112,9 +134,34 @@ def main():
         ),
     )
     parser.add_argument(
+        "--rdma-fake-get-mode",
+        help=(
+            "test-only: server-side GET fault injection "
+            "(none/status_only/index_only/payload_memset/throw)"
+        ),
+    )
+    parser.add_argument(
         "--rdma-lane-rebuild",
         action="store_true",
         help="enable lane/QP rebuild on both server and client",
+    )
+    parser.add_argument(
+        "--rdma-lane-rebuild-poll-ms",
+        type=int,
+        help="test-only: server interval between lane-generation checks",
+    )
+    parser.add_argument(
+        "--rdma-rc-server-fail-completion-count",
+        type=int,
+        help=(
+            "test-only: fail this many server response completions so the "
+            "lane-unhealthy path is driven deterministically"
+        ),
+    )
+    parser.add_argument(
+        "--rdma-op-retry-max-attempts",
+        type=int,
+        help="retries for idempotent synchronous GET/PUT",
     )
     parser.add_argument("--validate-routing", action="store_true")
     parser.add_argument(
@@ -189,7 +236,11 @@ def main():
 
     with runtime_context as runtime_dir:
         config_path = materialize_rdma_config(
-            source_config_path, args.server_count, args.client_count, runtime_dir
+            source_config_path,
+            args.server_count,
+            args.client_count,
+            runtime_dir,
+            device=os.environ.get("RECSTORE_RDMA_TEST_DEVICE"),
         )
         runner = PetPSClusterRunner(
             config_path=config_path,
@@ -199,6 +250,8 @@ def main():
             value_size=args.value_size,
             max_kv_num_per_request=args.max_kv_num_per_request,
             timeout=cluster_timeout,
+            logical_clients_per_process=args.logical_clients_per_process or 1,
+            rdma_qps_per_client_per_shard=args.rdma_qps_per_client_per_shard,
             verbose=args.show_runner_logs,
             status_refresh_interval=args.status_refresh_interval,
             show_status_logs=args.show_runner_logs,
@@ -206,6 +259,11 @@ def main():
             rdma_namespace=args.rdma_namespace,
             rdma_control_plane_host=args.rdma_control_plane_host,
             rdma_control_plane_port=args.rdma_control_plane_port,
+            rdma_control_plane_timeout_ms=args.rdma_control_plane_timeout_ms,
+            rdma_client_control_plane_timeout_ms=(
+                args.rdma_client_control_plane_timeout_ms
+            ),
+            rdma_server_ready_delay_ms=args.rdma_server_ready_delay_ms,
             rdma_per_thread_response_limit_bytes=args.rdma_per_thread_response_limit_bytes,
             rdma_client_receive_arena_bytes=args.rdma_client_receive_arena_bytes,
             rdma_rc_server_coroutines_per_thread=(
@@ -216,6 +274,12 @@ def main():
                 args.rdma_rc_server_get_worker_hold_us
             ),
             rdma_lane_rebuild_enabled=args.rdma_lane_rebuild or None,
+            rdma_lane_rebuild_poll_ms=args.rdma_lane_rebuild_poll_ms,
+            rdma_rc_server_fail_completion_count=(
+                args.rdma_rc_server_fail_completion_count
+            ),
+            rdma_op_retry_max_attempts=args.rdma_op_retry_max_attempts,
+            rdma_rc_fake_get_mode=args.rdma_fake_get_mode,
             rdma_rc_server_fence_stats_interval_ms=(
                 args.fence_stats_interval_ms if args.rdma_lane_rebuild else None
             ),
@@ -237,6 +301,13 @@ def main():
                 client_argv.append(
                     "--rdma_rc_server_get_worker_hold_us="
                     f"{args.rdma_rc_server_get_worker_hold_us}"
+                )
+            if args.rdma_rc_server_fail_completion_count:
+                # Test-only: the integration test gates on the same flag, so
+                # pass it through without making it a production option.
+                client_argv.append(
+                    "--rdma_rc_server_fail_completion_count="
+                    f"{args.rdma_rc_server_fail_completion_count}"
                 )
             completed = runner.run_client(
                 client_argv,

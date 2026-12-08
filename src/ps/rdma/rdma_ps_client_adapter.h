@@ -3,6 +3,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,21 +35,38 @@ class RDMAPSClientAdapter : public BasePSClient {
   // revoke) to the low-level RDMA benchmarks without widening the production
   // BasePSClient surface.
   friend class RdmaRawAccess;
+  // Test-only access to the per-shard clients, used to force a lane failure
+  // and prove the idempotent GET retry contract.
+  friend struct AdapterTestAccess;
 
 public:
   explicit RDMAPSClientAdapter(json config);
   ~RDMAPSClientAdapter() override = default;
 
+  int64_t SparseGradientCommit(const std::string& table,
+                               SparseGradientCommitHeader h,
+                               const base::ConstArray<uint64_t>& keys,
+                               const base::RecTensor& grads) override;
+
   int GetParameter(const base::ConstArray<uint64_t>& keys,
                    base::RecTensor& values) override;
+  bool GetParameterFlatWithFound(
+      const base::ConstArray<uint64_t>& keys,
+      float* values,
+      uint8_t* found,
+      int64_t num_rows,
+      int64_t embedding_dim) override;
   int PutParameter(const base::ConstArray<uint64_t>& keys,
                    const base::RecTensor& values) override;
   int UpdateParameter(const std::string& table_name,
                       const base::ConstArray<uint64_t>& keys,
-                      const base::RecTensor& grads) override;
-  uint64_t SubmitUpdateParameterAsync(const std::string& table_name,
-                                      const base::ConstArray<uint64_t>& keys,
-                                      const base::RecTensor& grads) override;
+                      const base::RecTensor& grads,
+                      float learning_rate = 0.0f) override;
+  uint64_t SubmitUpdateParameterAsync(
+      const std::string& table_name,
+      const base::ConstArray<uint64_t>& keys,
+      const base::RecTensor& grads,
+      float learning_rate = 0.0f) override;
   int WaitUpdateParameter(uint64_t update_id) override;
   int InitEmbeddingTable(const std::string& table_name,
                          const EmbeddingTableConfig& config) override;
@@ -72,22 +90,28 @@ private:
   void EnsureTableReady(const std::string& table_name, int64_t embedding_dim);
   int64_t DefaultEmbeddingDimOrThrow() const;
   int64_t EmbeddingDimForKeys(base::ConstArray<uint64_t> keys) const;
-  std::size_t MaxGetKeysPerRpc(int64_t embedding_dim) const;
+  std::size_t
+  MaxGetKeysPerRpc(int64_t embedding_dim, bool with_found = false) const;
   std::size_t MaxPutKeysPerRpc(int64_t embedding_dim) const;
   std::size_t MaxInFlightGetRpcs() const;
-  std::vector<ShardChunk> BuildChunks(base::ConstArray<uint64_t> keys,
-                                      std::size_t max_keys_per_rpc) const;
-  int SubmitGetParameter(base::ConstArray<uint64_t> keys,
-                         float* values,
-                         bool isAsync,
-                         int async_req_id,
-                         int64_t embedding_dim);
+  std::vector<ShardChunk>
+  BuildChunks(base::ConstArray<uint64_t> keys,
+              std::size_t max_keys_per_rpc,
+              bool interleave = false) const;
+  int SubmitGetParameter(
+      base::ConstArray<uint64_t> keys,
+      float* values,
+      bool isAsync,
+      int async_req_id,
+      int64_t embedding_dim,
+      bool write_status_word = true);
   bool QueryRPCFinished(int rpc_id);
   void WaitRPCFinish(int rpc_id);
   void RevokeRPCResource(int rpc_id);
 
   json config_;
   std::mutex init_mu_;
+  std::mutex io_mu_;
   std::mutex thread_init_mu_;
   mutable std::mutex state_mu_;
   bool initialized_ = false;
@@ -113,6 +137,7 @@ public:
                          bool isAsync,
                          int async_req_id,
                          int64_t embedding_dim) {
+    std::lock_guard<std::mutex> io_guard(adapter_->io_mu_);
     return adapter_->SubmitGetParameter(
         keys, values, isAsync, async_req_id, embedding_dim);
   }

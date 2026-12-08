@@ -1,16 +1,21 @@
-<h1 align="center">RecStore</h1>
+<p align="center">
+  <img src="docs/assets/branding/recstore-full-medium-1430x380.png" alt="RecStore" width="640">
+</p>
+
+<!-- --8<-- [start:readme-content] -->
 
 <p align="center">
   <em>High-performance distributed parameter storage for recommendation models.</em>
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a>
+  <a href="https://github.com/RecStore/RecStore/blob/main/README.md">English</a> | <a href="https://github.com/RecStore/RecStore/blob/main/README.zh-CN.md">简体中文</a>
 </p>
 
 RecStore is a high-performance parameter storage system designed to meet the growing demands of recommendation models in modern AI data centers. Unlike NLP and vision models, where computation dominates, recommendation models are bottlenecked by memory due to massive, trillion-scale sparse embedding parameters. RecStore addresses this challenge by abstracting heterogeneous, networked memory as a unified embedding pool. It provides key functionalities—parameter indexing, memory management, near-memory computation, and communication—as modular components within the system.
 
 RecStore is:
+
 - **Universal** - Easily integrated into existing DL frameworks via minimal OP implementations.
 - **Efficient** - Optimized for the unique access patterns of recommendation models, leveraging GPU and NIC hardware acceleration.
 - **Cost-effective** - Utilizes low-cost storage (e.g., SSDs, persistent memory) to expand memory capacity and reduce large model serving costs.
@@ -31,14 +36,14 @@ Full documentation lives at [recstore.github.io/RecStore](https://recstore.githu
 - [Quickstart](https://recstore.github.io/RecStore/quickstart/) — environment setup and build
 - [Configuration](https://recstore.github.io/RecStore/config/) — project configuration
 - [Architecture](https://recstore.github.io/RecStore/architecture/overview/) — layered design
-- [Performance](https://recstore.github.io/RecStore/dev/performance/) — performance analysis
+- [Performance](https://recstore.github.io/RecStore/performance/) — performance analysis
 
 
 ## Citation
 
 We would appreciate citations to the following papers:
 
-<details>
+<details markdown="1">
 <summary>BibTeX</summary>
 
 ```bibtex
@@ -87,3 +92,5 @@ We would appreciate citations to the following papers:
 ```
 
 </details>
+
+<!-- --8<-- [end:readme-content] -->

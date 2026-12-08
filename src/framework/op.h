@@ -2,6 +2,8 @@
 
 #include "base/tensor.h"
 #include "framework/common/op_runtime_support.h"
+#include "framework/cache/cache_aware_op.h"
+#include "framework/common/sparse_gradient_commit_runtime.h"
 #include "ps/base/base_client.h"
 #include <cstddef>
 #include <memory>
@@ -122,6 +124,10 @@ public:
   void EmbInit(const base::RecTensor& keys,
                const InitStrategy& strategy) override;
   void EmbRead(const base::RecTensor& keys, base::RecTensor& values) override;
+  // Optional flat read that also reports per-row presence. Returns false when
+  // the active transport cannot report misses.
+  bool EmbReadWithFound(
+      const base::RecTensor& keys, base::RecTensor& values, uint8_t* found);
   void EmbWrite(const base::RecTensor& keys,
                 const base::RecTensor& values) override;
   void EmbUpdate(const base::RecTensor& keys,
@@ -129,10 +135,42 @@ public:
   void EmbUpdate(const std::string& table_name,
                  const base::RecTensor& keys,
                  const base::RecTensor& grads) override;
+  int64_t SparseGradientCommit(const std::string& table,
+                               SparseGradientCommitHeader header,
+                               const base::RecTensor& keys,
+                               const base::RecTensor& grads);
+  int64_t SparseGradientCommitAsync(
+      const std::string& table,
+      SparseGradientCommitHeader header,
+      const base::RecTensor& keys,
+      const base::RecTensor& grads,
+      std::function<void()> ready);
+  void WaitSparseGradientCommit(int64_t id);
+  void CloseSparseGradientCommit(const std::string& table,
+                                 SparseGradientCommitHeader header);
   uint64_t EmbUpdateAsync(const std::string& table_name,
                           const base::RecTensor& keys,
-                          const base::RecTensor& grads);
+                          const base::RecTensor& grads,
+                          framework::CacheUpdateActions cache = {},
+                          float learning_rate                 = 0.0f);
   void WaitForEmbUpdate(uint64_t update_id);
+  void EmbUpdateCached(
+      const std::string& table,
+      const base::RecTensor& keys,
+      const base::RecTensor& grads,
+      const framework::CacheUpdateActions& cache,
+      bool local          = false,
+      float learning_rate = 0.0f);
+  void EmbWriteCached(const base::RecTensor& keys,
+                      const base::RecTensor& values,
+                      const framework::CacheUpdateActions& cache,
+                      bool per_key = false);
+  int InitEmbeddingTableCached(const std::string& table_name,
+                               const EmbeddingTableConfig& config,
+                               const framework::CacheUpdateActions& cache);
+  bool LoadCheckpointCached(const std::string& path,
+                            const std::string& metadata,
+                            const framework::CacheUpdateActions& cache);
   int InitEmbeddingTable(const std::string& table_name,
                          const EmbeddingTableConfig& config) override;
   bool EmbExists(const base::RecTensor& keys) override;
@@ -155,7 +193,13 @@ public:
   void SetPSConfig(const std::string& host, int port);
   void SetPSBackend(const std::string& backend);
   std::string CurrentPSBackend() const;
+  void RequireLocalBackend() const;
+  bool SupportsBorrowedLocalLookup() const {
+    return ps_backend_name_ == "local_shm";
+  }
   void LocalLookupFlat(const base::RecTensor& keys, base::RecTensor& values);
+  std::shared_ptr<base::RecTensor>
+  AcquireLocalLookupFlat(const base::RecTensor& keys, int64_t embedding_dim);
   int SubmitLocalLookupFlat(const base::RecTensor& keys,
                             int64_t embedding_dim,
                             LocalShmFlatGetHandle* handle);
@@ -164,9 +208,17 @@ public:
   bool GetLocalLookupFlatPayloadRegion(const void** base, std::size_t* bytes);
   void LocalUpdateFlat(const std::string& table_name,
                        const base::RecTensor& keys,
-                       const base::RecTensor& grads);
+                       const base::RecTensor& grads,
+                       float learning_rate = 0.0f);
+  // Sync update that also forwards the client learning rate to the PS.
+  void EmbUpdateWithLearningRate(const std::string& table_name,
+                                 const base::RecTensor& keys,
+                                 const base::RecTensor& grads,
+                                 float learning_rate);
 
 private:
+  SparseGradientCommitRuntime sparse_commits_;
+  framework::PendingCacheUpdates pending_updates_;
   int64_t embedding_dim_;
   std::string ps_backend_name_ = "unknown";
   static BasePSClient* ps_client_;

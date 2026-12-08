@@ -7,9 +7,9 @@
 ```mermaid
 graph TD
     User[用户代码 / Optimizer] --> Python[Python Client<br>src/python/pytorch/recstore/KVClient.py]
-    Python -- |torch.ops| --> OP[Torch Binding<br>src/framework/pytorch/op_torch.cc]
-    OP -- |C++ Call| --> Client[C++ Client<br>src/ps/grpc/dist_grpc_ps_client.cpp]
-    Client -- |gRPC| --> Server[PS Server<br>src/ps/grpc/grpc_ps_server.cpp]
+    Python -->|torch.ops| OP[Torch Binding<br>src/framework/pytorch/op_torch.cc]
+    OP -->|C++ Call| Client[C++ Client<br>src/ps/grpc/dist_grpc_ps_client.cpp]
+    Client -->|gRPC| Server[PS Server<br>src/ps/grpc/grpc_ps_server.cpp]
     Server --> Storage[Storage Layer<br>src/ps/base/cache_ps_impl.h]
     
     subgraph Local[Client Side]
@@ -130,7 +130,7 @@ void KVClientOp::EmbUpdate(const std::string& table_name,
 
 ```cpp title="src/ps/grpc/dist_grpc_ps_client.cpp"
 
-void DistGRPCPSClient::UpdateParameter(const std::string& table_name,
+void DistributedGRPCParameterClient::UpdateParameter(const std::string& table_name,
                                        const std::vector<uint64_t>& keys,
                                        const std::vector<float>& grads) {
     // 1. 序列化数据 (例如使用 ParameterCompressor)

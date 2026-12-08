@@ -1,6 +1,6 @@
-# 快速开始
+# 从源码构建
 
-本指南将帮助你搭建 RecStore 的开发和运行环境，相关步骤出现错误可以查看 [常见问题](./faq.md)。
+本指南将帮助你搭建 RecStore 的开发和运行环境，相关步骤出现错误可以查看 [常见问题](./faq.md)。暂时不想编译时，可以先拉 CPU 版开发镜像跑通流程，见 [Docker 开发镜像](dev/zero_config_run.md)；GPU 版镜像还在完善，训练与性能测试仍按本页从源码构建。
 
 ## 0. 环境准备
 
@@ -32,7 +32,11 @@ RecStore 推荐使用 Docker 进行环境配置。在开始之前，请确保你
 ```bash
 git clone --depth 1 --single-branch https://github.com/RecStore/RecStore.git
 cd RecStore
-git submodule update --init --recursive
+mapfile -t submodules < <(
+    git config -f .gitmodules --get-regexp path |
+        awk '$2 != "third_party/faster" && $2 != "third_party/HugeCTR" { print $2 }'
+)
+git submodule update --init --recursive -- "${submodules[@]}"
 git config core.hooksPath .githooks  # 启用仓库自带的提交前格式化检查
 ```
 
@@ -51,7 +55,7 @@ git config core.hooksPath .githooks  # 启用仓库自带的提交前格式化�
 
 ```bash
 cd dockerfiles
-sudo docker build -f Dockerfile.recstore --build-arg uid=$UID  -t recstore .
+sudo docker build -f Dockerfile.recstore -t recstore:env .
 cd -
 ```
 
@@ -81,7 +85,7 @@ cd -
         -v /dev/hugepages:/dev/hugepages \
         -v /dev:/dev \
         -w ${RECSTORE_PATH} \
-        --rm -it --gpus all -d recstore
+        --rm -it --gpus all -d recstore:env
     ```
 
 进入容器：
@@ -97,6 +101,12 @@ sudo docker exec -it recstore /bin/bash
 ```bash title="初始化环境依赖"
 cd dockerfiles
 bash init_env_inside_docker.sh > init_env.log 2>&1
+```
+
+FASTERKV 和 HPS 默认不安装。如需使用，可增量执行：
+
+```bash
+bash init_env_inside_docker.sh --third-party-engines > init_engines.log 2>&1
 ```
 
 ```bash title="初始化 PyTorch 依赖"
@@ -115,7 +125,15 @@ mkdir -p build && cd build
 
 ```bash title="编译 RecStore"
 # in RecStore/build directory
-cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.10 ..
+cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ..
+make -j
+```
+
+Release 默认构建测试，关闭性能上报和第三方存储引擎。启用 FASTERKV 和 HPS 时，增加：
+
+```bash
+cmake -DCMAKE_BUILD_TYPE=Release \
+    -DRECSTORE_ENABLE_THIRD_PARTY_ENGINES=ON ..
 make -j
 ```
 

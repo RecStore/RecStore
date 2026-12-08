@@ -66,8 +66,9 @@ public:
     }
     timespec now{};
     clock_gettime(CLOCK_MONOTONIC, &now);
-    const auto stamp = static_cast<unsigned long long>(now.tv_sec) * 1000000000ull +
-                       static_cast<unsigned long long>(now.tv_nsec);
+    const auto stamp =
+        static_cast<unsigned long long>(now.tv_sec) * 1000000000ull +
+        static_cast<unsigned long long>(now.tv_nsec);
     char line[224];
     const int written = std::snprintf(
         line,
@@ -139,7 +140,7 @@ private:
   static constexpr std::size_t kFlushBytes = 256 * 1024;
   // 100ms worth of posts is negligible to lose at process kill time.
   static constexpr unsigned long long kFlushIntervalNs = 100ull * 1000 * 1000;
-  std::FILE* file_                         = nullptr;
+  std::FILE* file_                                     = nullptr;
   std::string tag_;
   std::string buffer_;
   unsigned long long last_flush_ns_ = 0;
@@ -347,6 +348,8 @@ struct RawVerbsTransport::Impl {
   std::vector<RawVerbsRemoteMemory> remotes;
   std::vector<ibv_qp*> qps;
   std::vector<std::uint32_t> max_inline_data_per_node;
+  // SGEs per WR the device actually granted at QP creation, per peer node.
+  std::vector<std::uint32_t> max_send_sge_per_node;
   // Per-peer lane generation this side publishes. Indexed by node id.
   std::vector<std::uint64_t> lane_generations;
   // One control-plane channel shared by Publish()/Connect()/RefreshPeerMeta().
@@ -417,6 +420,7 @@ RawVerbsTransport::RawVerbsTransport(const RawVerbsConfig& config)
   impl_->qps.resize(static_cast<std::size_t>(node_count), nullptr);
   impl_->max_inline_data_per_node.assign(
       static_cast<std::size_t>(node_count), 0);
+  impl_->max_send_sge_per_node.assign(static_cast<std::size_t>(node_count), 0);
   impl_->lane_generations.assign(static_cast<std::size_t>(node_count), 0);
   for (int node = 0; node < node_count; ++node) {
     if (!ShouldRawVerbsConnectToNode(config, node)) {
@@ -438,6 +442,11 @@ RawVerbsTransport::RawVerbsTransport(const RawVerbsConfig& config)
     impl_->qps[static_cast<std::size_t>(node)] = qp;
     impl_->max_inline_data_per_node[static_cast<std::size_t>(node)] =
         init_attr.cap.max_inline_data;
+    // ibv_create_qp() writes the granted caps back, which may be lower than the
+    // requested values. A WR carrying more SGEs than the granted max_send_sge
+    // is rejected with EINVAL, so remember the negotiated value.
+    impl_->max_send_sge_per_node[static_cast<std::size_t>(node)] =
+        init_attr.cap.max_send_sge;
   }
 }
 
@@ -538,7 +547,8 @@ GlobalAddress RawVerbsTransport::LocalAddress(void* ptr) const {
   }
   return GlobalAddress{
       static_cast<std::uint16_t>(impl_->config.global_id),
-      static_cast<std::uint64_t>(addr - base),
+      impl_->config.region_origin_offset +
+          static_cast<std::uint64_t>(addr - base),
   };
 }
 
@@ -547,10 +557,12 @@ void* RawVerbsTransport::LocalPointer(GlobalAddress address) const {
     throw std::runtime_error(
         "raw verbs local pointer requested for remote node");
   }
-  if (address.offset >= impl_->local_bytes) {
+  const std::uint64_t origin = impl_->config.region_origin_offset;
+  if (address.offset < origin ||
+      address.offset - origin >= impl_->local_bytes) {
     throw std::runtime_error("raw verbs local offset outside region");
   }
-  return static_cast<char*>(impl_->local_base) + address.offset;
+  return static_cast<char*>(impl_->local_base) + (address.offset - origin);
 }
 
 RawVerbsNodeMeta RawVerbsTransport::LocalMeta() const {
@@ -570,12 +582,15 @@ RawVerbsNodeMeta RawVerbsTransport::LocalMeta() const {
       impl_->config.global_id < impl_->config.num_servers
           ? impl_->config.global_id
           : impl_->config.global_id - impl_->config.num_servers;
-  meta.lid              = port_attr.lid;
-  meta.psn              = kRawVerbsPsn;
-  meta.rkey             = impl_->local_mr->rkey;
-  meta.base_addr        = reinterpret_cast<std::uint64_t>(impl_->local_base);
-  meta.deployment_id    = impl_->config.deployment_id;
-  meta.deployment_epoch = impl_->config.deployment_epoch;
+  meta.lid  = port_attr.lid;
+  meta.psn  = kRawVerbsPsn;
+  meta.rkey = impl_->local_mr->rkey;
+  // Peers address this lane with global offsets, so publish the base that
+  // makes `base_addr + offset` land inside the locally allocated slice.
+  meta.base_addr = reinterpret_cast<std::uint64_t>(impl_->local_base) -
+                   impl_->config.region_origin_offset;
+  meta.deployment_id        = impl_->config.deployment_id;
+  meta.deployment_epoch     = impl_->config.deployment_epoch;
   meta.configuration_digest = impl_->config.configuration_digest;
   meta.fabric_digest        = impl_->config.fabric_digest;
   meta.protocol_version     = impl_->config.protocol_version;
@@ -616,13 +631,14 @@ MakeControlPlaneEndpoint(const RawVerbsConfig& config) {
 RawVerbsNodeMeta FetchPeerMetaFromControlPlane(
     RdmaControlPlaneClient& control_plane,
     const RawVerbsConfig& config,
-    int node) {
+    int node,
+    int timeout_ms) {
   const RawVerbsNodeMeta meta = control_plane.GetMeta(
       node,
       config.remote_lane,
       config.global_id,
       config.local_lane,
-      config.control_plane_timeout_ms);
+      timeout_ms > 0 ? timeout_ms : config.control_plane_timeout_ms);
   ValidateRawVerbsPeerMeta(config, node, meta);
   return meta;
 }
@@ -678,7 +694,7 @@ void RawVerbsTransport::Connect() {
       continue;
     }
     const RawVerbsNodeMeta meta =
-        FetchPeerMetaFromControlPlane(ControlPlane(), impl_->config, node);
+        FetchPeerMetaFromControlPlane(ControlPlane(), impl_->config, node, -1);
     impl_->metas[static_cast<std::size_t>(node)]   = meta;
     impl_->remotes[static_cast<std::size_t>(node)] = RawVerbsRemoteMemory{
         meta.node_id,
@@ -791,13 +807,14 @@ std::uint64_t RawVerbsTransport::AdvanceLaneGeneration(std::uint16_t node_id) {
   return next;
 }
 
-RawVerbsNodeMeta RawVerbsTransport::RefreshPeerMeta(std::uint16_t node_id) {
+RawVerbsNodeMeta
+RawVerbsTransport::RefreshPeerMeta(std::uint16_t node_id, int timeout_ms) {
   if (node_id >= impl_->qps.size() ||
       !ShouldRawVerbsConnectToNode(impl_->config, node_id)) {
     throw std::runtime_error("raw verbs peer meta: node is not connected");
   }
-  const RawVerbsNodeMeta meta =
-      FetchPeerMetaFromControlPlane(ControlPlane(), impl_->config, node_id);
+  const RawVerbsNodeMeta meta = FetchPeerMetaFromControlPlane(
+      ControlPlane(), impl_->config, node_id, timeout_ms);
   impl_->metas[static_cast<std::size_t>(node_id)]   = meta;
   impl_->remotes[static_cast<std::size_t>(node_id)] = RawVerbsRemoteMemory{
       meta.node_id,
@@ -842,7 +859,8 @@ void RawVerbsTransport::Write(
   if (ibv_post_send(impl_->qps[remote.nodeID], &wr, &bad_wr) != 0) {
     throw std::runtime_error("ibv_post_send write failed");
   }
-  RdmaWireTrace::Instance().Record("write", impl_->config.global_id, remote.nodeID, bytes);
+  RdmaWireTrace::Instance().Record(
+      "write", impl_->config.global_id, remote.nodeID, bytes);
 }
 
 void RawVerbsTransport::WriteSg(
@@ -896,7 +914,8 @@ void RawVerbsTransport::WriteSg(
   if (ibv_post_send(impl_->qps[remote.nodeID], &wr, &bad_wr) != 0) {
     throw std::runtime_error("ibv_post_send write-sg failed");
   }
-  RdmaWireTrace::Instance().Record("write_sg", impl_->config.global_id, remote.nodeID, total_sg_bytes);
+  RdmaWireTrace::Instance().Record(
+      "write_sg", impl_->config.global_id, remote.nodeID, total_sg_bytes);
 }
 
 void RawVerbsTransport::WriteWithImm(
@@ -933,7 +952,8 @@ void RawVerbsTransport::WriteWithImm(
   if (ibv_post_send(impl_->qps[remote.nodeID], &wr, &bad_wr) != 0) {
     throw std::runtime_error("ibv_post_send write-with-imm failed");
   }
-  RdmaWireTrace::Instance().Record("write_imm", impl_->config.global_id, remote.nodeID, bytes);
+  RdmaWireTrace::Instance().Record(
+      "write_imm", impl_->config.global_id, remote.nodeID, bytes);
 }
 
 void RawVerbsTransport::Read(
@@ -962,7 +982,8 @@ void RawVerbsTransport::Read(
   if (ibv_post_send(impl_->qps[remote.nodeID], &wr, &bad_wr) != 0) {
     throw std::runtime_error("ibv_post_send read failed");
   }
-  RdmaWireTrace::Instance().Record("read", impl_->config.global_id, remote.nodeID, bytes);
+  RdmaWireTrace::Instance().Record(
+      "read", impl_->config.global_id, remote.nodeID, bytes);
 }
 
 void RawVerbsTransport::SendDoorbell(
@@ -1053,6 +1074,13 @@ std::uint32_t RawVerbsTransport::max_inline_data(std::uint16_t node_id) const {
     throw std::runtime_error("raw verbs inline query remote node out of range");
   }
   return impl_->max_inline_data_per_node[static_cast<std::size_t>(node_id)];
+}
+
+std::uint32_t RawVerbsTransport::max_send_sge(std::uint16_t node_id) const {
+  if (node_id >= impl_->max_send_sge_per_node.size()) {
+    throw std::runtime_error("raw verbs sge query remote node out of range");
+  }
+  return impl_->max_send_sge_per_node[static_cast<std::size_t>(node_id)];
 }
 
 } // namespace petps

@@ -1,10 +1,16 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
 
 #include "ps/local_shm/local_shm_queue.h"
 #include "ps/local_shm/local_shm_region.h"
@@ -80,6 +86,137 @@ TEST(LocalShmRegionTest, CreateAndAttachRegion) {
         client_region.ready_queue_cells(ready_queue_id),
         &slot_id));
   }
+
+  client_region.Close();
+  server_region.Close();
+  ::shm_unlink(NormalizeRegionNameForShm(region_name).c_str());
+}
+
+TEST(LocalShmRegionTest, CreateRejectsGeometryLargerThanDevShm) {
+  struct statvfs vfs {};
+  ASSERT_EQ(statvfs("/dev/shm", &vfs), 0);
+  const uint64_t available_bytes =
+      static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
+  constexpr uint32_t kSlotBytes = 64u * 1024u * 1024u;
+  const uint64_t required_slots = available_bytes / kSlotBytes + 2;
+  if (required_slots > std::numeric_limits<uint32_t>::max()) {
+    GTEST_SKIP() << "available /dev/shm is too large to exceed with uint32 "
+                    "slot_count";
+  }
+
+  const std::string region_name       = UniqueRegionName();
+  const std::string shm_name          = NormalizeRegionNameForShm(region_name);
+  const uint32_t slot_count           = static_cast<uint32_t>(required_slots);
+  constexpr uint32_t kReadyQueueCount = 2;
+
+  ::shm_unlink(shm_name.c_str());
+
+  LocalShmRegion region;
+  EXPECT_FALSE(
+      region.Create(region_name, slot_count, kSlotBytes, kReadyQueueCount));
+  EXPECT_FALSE(region.IsOpen());
+
+  // The failed create must not leave an empty tmpfs entry behind.
+  errno        = 0;
+  const int fd = ::shm_open(shm_name.c_str(), O_RDWR, 0666);
+  if (fd >= 0) {
+    ::close(fd);
+    ::shm_unlink(shm_name.c_str());
+  }
+  EXPECT_EQ(fd, -1);
+  EXPECT_EQ(errno, ENOENT);
+}
+
+TEST(LocalShmRegionTest, CreateOversizedRegionPreservesExistingRegion) {
+  struct statvfs vfs {};
+  ASSERT_EQ(statvfs("/dev/shm", &vfs), 0);
+  const uint64_t block_size =
+      vfs.f_frsize > 0 ? static_cast<uint64_t>(vfs.f_frsize)
+                       : static_cast<uint64_t>(vfs.f_bsize);
+  ASSERT_GT(block_size, 0u);
+  const uint64_t available_bytes =
+      static_cast<uint64_t>(vfs.f_bavail) * block_size;
+  constexpr uint32_t kSlotBytes = 64u * 1024u * 1024u;
+  const uint64_t required_slots = available_bytes / kSlotBytes + 2;
+  if (required_slots > std::numeric_limits<uint32_t>::max()) {
+    GTEST_SKIP() << "available /dev/shm is too large to exceed with uint32 "
+                    "slot_count";
+  }
+
+  const std::string region_name       = UniqueRegionName();
+  const std::string shm_name          = NormalizeRegionNameForShm(region_name);
+  constexpr uint32_t kSlotCount       = 2;
+  constexpr uint32_t kSmallSlotBytes  = 4096;
+  constexpr uint32_t kReadyQueueCount = 1;
+
+  ::shm_unlink(shm_name.c_str());
+
+  LocalShmRegion server_region;
+  ASSERT_TRUE(server_region.Create(
+      region_name, kSlotCount, kSmallSlotBytes, kReadyQueueCount));
+
+  // An oversized Create on an existing region must fail without unlinking the
+  // region owned by another process.
+  LocalShmRegion oversized_region;
+  EXPECT_FALSE(oversized_region.Create(
+      region_name,
+      static_cast<uint32_t>(required_slots),
+      kSlotBytes,
+      kReadyQueueCount));
+  EXPECT_FALSE(oversized_region.IsOpen());
+
+  LocalShmRegion attached_region;
+  EXPECT_TRUE(attached_region.Attach(
+      region_name, kSlotCount, kSmallSlotBytes, kReadyQueueCount));
+  EXPECT_EQ(attached_region.control()->magic, kLocalShmMagic);
+  EXPECT_EQ(attached_region.control()->slot_count, kSlotCount);
+  EXPECT_EQ(attached_region.control()->slot_buffer_bytes, kSmallSlotBytes);
+
+  attached_region.Close();
+  server_region.Close();
+  ::shm_unlink(shm_name.c_str());
+}
+
+TEST(LocalShmRegionTest, CreateRejectsOverflowingGeometry) {
+  const std::string region_name = UniqueRegionName();
+  const std::string shm_name    = NormalizeRegionNameForShm(region_name);
+  ::shm_unlink(shm_name.c_str());
+
+  LocalShmRegion region;
+  EXPECT_FALSE(region.Create(
+      region_name,
+      std::numeric_limits<uint32_t>::max(),
+      std::numeric_limits<uint32_t>::max(),
+      std::numeric_limits<uint32_t>::max()));
+  EXPECT_FALSE(region.IsOpen());
+  EXPECT_EQ(::shm_open(shm_name.c_str(), O_RDWR, 0666), -1);
+}
+
+TEST(LocalShmRegionTest, AttachRejectsVersionMismatch) {
+  const std::string region_name       = UniqueRegionName();
+  constexpr uint32_t kSlotCount       = 2;
+  constexpr uint32_t kSlotBytes       = 4096;
+  constexpr uint32_t kReadyQueueCount = 1;
+
+  ::shm_unlink(NormalizeRegionNameForShm(region_name).c_str());
+
+  LocalShmRegion server_region;
+  ASSERT_TRUE(server_region.Create(
+      region_name, kSlotCount, kSlotBytes, kReadyQueueCount));
+  ASSERT_EQ(server_region.control()->version, kLocalShmVersion);
+
+  // Simulate a region created by an older server: the attach must fail at
+  // validation instead of failing later with an unknown opcode.
+  server_region.control()->version = kLocalShmVersion - 1;
+
+  LocalShmRegion client_region;
+  EXPECT_FALSE(client_region.Attach(
+      region_name, kSlotCount, kSlotBytes, kReadyQueueCount));
+  EXPECT_FALSE(client_region.IsOpen());
+
+  server_region.control()->version = kLocalShmVersion;
+  EXPECT_TRUE(client_region.Attach(
+      region_name, kSlotCount, kSlotBytes, kReadyQueueCount));
 
   client_region.Close();
   server_region.Close();

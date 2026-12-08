@@ -1,7 +1,10 @@
 #pragma once
 
-#include "storage/gpu_cache/gpu_cache_nohash.h"
+#include <c10/cuda/CUDAGuard.h>
+#include <mutex>
+
 #include "storage/gpu_cache/nv_gpu_cache.hpp"
+#include "storage/gpu_cache/gpu_cache_nohash.h"
 
 namespace recstore {
 struct CacheQueryResult : public torch::CustomClassHolder {
@@ -41,6 +44,10 @@ public:
 
   c10::intrusive_ptr<CacheQueryResult>
   Query(torch::Tensor keys, torch::Tensor values) {
+    // Serialize Query against Replace on this instance: get_kernel relies on
+    // host-side serialization, and this cache does not go through
+    // gpu::WithCache.
+    std::lock_guard<std::mutex> lock(mu_);
     // std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> Query(
     // torch::Tensor keys) {
     const cudaStream_t stream = at::cuda::getDefaultCUDAStream();
@@ -48,6 +55,8 @@ public:
     torch::Device device = keys.device();
     TORCH_CHECK(device.is_cuda(),
                 "The tensor of requested indices must be on GPU.");
+    c10::cuda::CUDAGuard device_guard(device);
+    SetDeviceLocked(device);
 
     TORCH_CHECK(keys.scalar_type() == torch::kLong,
                 "The tensor of requested indices must be of type int64.");
@@ -64,6 +73,7 @@ public:
     torch::Tensor missing_len =
         at::zeros(1, at::TensorOptions().dtype(torch::kLong).device(device));
 
+    WaitForPreviousLocked(stream);
     cache.Query(
         static_cast<const key_t*>(keys.data_ptr<key_t>()),
         keys.sizes()[0],
@@ -72,6 +82,7 @@ public:
         static_cast<key_t*>(missing_keys.data_ptr<key_t>()),
         (uint64_t*)missing_len.data_ptr<int64_t>(),
         stream);
+    RecordOnStreamLocked(stream);
 
     auto missing_len_host = missing_len.cpu().item<int64_t>();
 
@@ -87,6 +98,7 @@ public:
   }
 
   void Replace(torch::Tensor keys, torch::Tensor values) {
+    std::lock_guard<std::mutex> lock(mu_);
     const cudaStream_t stream = at::cuda::getDefaultCUDAStream();
     TORCH_CHECK(keys.scalar_type() == torch::kLong,
                 "The tensor of requested indices must be of type int64.");
@@ -95,15 +107,58 @@ public:
     TORCH_CHECK(values.sizes()[1] == emb_dim,
                 "Embedding dimension must match ");
 
+    torch::Device device = keys.device();
+    TORCH_CHECK(device.is_cuda(),
+                "The tensor of requested indices must be on GPU.");
+    c10::cuda::CUDAGuard device_guard(device);
+    SetDeviceLocked(device);
+
+    WaitForPreviousLocked(stream);
     cache.Replace(keys.data_ptr<key_t>(),
                   keys.sizes()[0],
                   values.data_ptr<float>(),
                   stream);
+    RecordOnStreamLocked(stream);
   }
 
-  virtual ~GpuCache() = default;
+  virtual ~GpuCache() {
+    if (last_event_ != nullptr) {
+      c10::cuda::CUDAGuard device_guard(device_);
+      cudaEventDestroy(last_event_);
+      last_event_ = nullptr;
+    }
+  }
 
 private:
+  static void CheckCuda(cudaError_t status) {
+    TORCH_CHECK(
+        status == cudaSuccess, "CUDA error: ", cudaGetErrorString(status));
+  }
+
+  void SetDeviceLocked(const torch::Device& device) {
+    if (device_ < 0) {
+      device_ = device.index();
+    }
+  }
+
+  // Chain this instance's previous operation onto `stream`. Both Query and
+  // Replace run on a caller stream, and per-thread default streams or an
+  // explicit stream must not reorder a fill against the query it follows.
+  void WaitForPreviousLocked(cudaStream_t stream) {
+    if (last_event_ == nullptr) {
+      CheckCuda(cudaEventCreateWithFlags(&last_event_, cudaEventDisableTiming));
+      return;
+    }
+    CheckCuda(cudaStreamWaitEvent(stream, last_event_, 0));
+  }
+
+  void RecordOnStreamLocked(cudaStream_t stream) {
+    CheckCuda(cudaEventRecord(last_event_, stream));
+  }
+
+  std::mutex mu_;
+  cudaEvent_t last_event_ = nullptr;
+  int device_             = -1;
   size_t emb_dim;
   gpu_cache::gpu_cache<key_t,
                        uint64_t,

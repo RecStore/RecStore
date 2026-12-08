@@ -23,7 +23,28 @@ uint64_t SteadyNowNs() {
           .count());
 }
 
-void FinishWithStatus(LocalShmSlotHeader* header, LocalStatusCode code) {
+// Each ready queue owns one server worker, so a single queue serializes all
+// requests of a multi-core host. Four hardware threads per queue keeps small
+// hosts at one queue and caps the default at eight.
+uint32_t DefaultReadyQueueCount(uint32_t slot_count) {
+  const unsigned hardware_threads = std::thread::hardware_concurrency();
+  const uint32_t target =
+      std::min<uint32_t>(8U, std::max<uint32_t>(1U, hardware_threads / 4U));
+  return std::max<uint32_t>(1U, std::min<uint32_t>(target, slot_count));
+}
+
+void FinishWithStatus(
+    LocalShmSlotHeader* header, LocalStatusCode code, uint64_t request_id) {
+  if (header->request_id != request_id) {
+    // The client timed out and recycled this slot while the request was still
+    // running. Completing it now would mark the new request done and publish
+    // this request's status/output_bytes to it.
+    LOG(WARNING) << "LocalShmStoreRuntime::FinishWithStatus stale_completion"
+                 << " slot_request_id=" << header->request_id
+                 << " completed_request_id=" << request_id
+                 << " status=" << static_cast<uint32_t>(code);
+    return;
+  }
   header->status_code = static_cast<uint32_t>(code);
   header->state.store(
       code == LocalStatusCode::kOk
@@ -98,9 +119,12 @@ void LocalShmStoreRuntime::Stop() {
 }
 
 void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
-  auto* header             = region_->slot_header(slot_id);
-  auto* payload            = region_->slot_payload(slot_id);
-  const auto process_start = std::chrono::steady_clock::now();
+  auto* header  = region_->slot_header(slot_id);
+  auto* payload = region_->slot_payload(slot_id);
+  // Ownership token captured at dequeue: completion must not touch the slot if
+  // a timed-out client has already handed it to another request.
+  const uint64_t request_id = header->request_id;
+  const auto process_start  = std::chrono::steady_clock::now();
   LocalShmStageReportScope stage_scope(
       header->request_id,
       header->opcode,
@@ -109,6 +133,23 @@ void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
       header->embedding_dim);
   try {
     switch (static_cast<LocalOpcode>(header->opcode)) {
+    case LocalOpcode::kSparseGradientCommit: {
+      if (header->input_bytes > region_->slot_buffer_bytes() ||
+          header->table_name_len > header->input_bytes) {
+        throw std::invalid_argument("Invalid SHM gradient commit payload");
+      }
+      const std::string table(
+          reinterpret_cast<char*>(payload), header->table_name_len);
+      const std::string data(
+          reinterpret_cast<char*>(payload) + header->table_name_len,
+          header->input_bytes - header->table_name_len);
+      const int64_t committed =
+          cache_ps_->SparseGradientCommit(table, data, worker_tid_);
+      std::memcpy(payload, &committed, sizeof(committed));
+      header->output_bytes = sizeof(committed);
+      FinishWithStatus(header, LocalStatusCode::kOk, request_id);
+      return;
+    }
     case LocalOpcode::kInitTable: {
       const std::string table_name(
           reinterpret_cast<const char*>(payload), header->table_name_len);
@@ -136,14 +177,29 @@ void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
           "server_process_total_us", LocalShmElapsedUs(process_start));
       FinishWithStatus(
           header,
-          tag >= 0 ? LocalStatusCode::kOk : LocalStatusCode::kUnknownError);
+          tag >= 0 ? LocalStatusCode::kOk : LocalStatusCode::kUnknownError,
+          request_id);
       return;
     }
-    case LocalOpcode::kGet: {
+    case LocalOpcode::kGet:
+    case LocalOpcode::kGetWithFound: {
+      const bool want_found =
+          header->opcode == static_cast<uint32_t>(LocalOpcode::kGetWithFound);
       const auto* keys = reinterpret_cast<const uint64_t*>(payload);
       const base::ConstArray<uint64_t> key_array(keys, header->key_count);
       const uint32_t embedding_dim = header->embedding_dim;
       if (embedding_dim == 0) {
+        if (want_found) {
+          LOG(ERROR) << "LocalShmStoreRuntime::ProcessSlot get_with_found"
+                     << " unsupported_for_dynamic_dim slot_id=" << slot_id
+                     << " request_id=" << header->request_id
+                     << " key_count=" << header->key_count;
+          ReportLocalShmStageMetric(
+              "server_process_total_us", LocalShmElapsedUs(process_start));
+          FinishWithStatus(
+              header, LocalStatusCode::kUnsupportedOpcode, request_id);
+          return;
+        }
         std::vector<ParameterPack> packs;
         packs.reserve(header->key_count);
         const auto backend_start = std::chrono::steady_clock::now();
@@ -158,7 +214,7 @@ void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
               "get_backend_us", LocalShmElapsedUs(backend_start));
           ReportLocalShmStageMetric(
               "server_process_total_us", LocalShmElapsedUs(process_start));
-          FinishWithStatus(header, LocalStatusCode::kUnknownError);
+          FinishWithStatus(header, LocalStatusCode::kUnknownError, request_id);
           return;
         }
         header->server_backend_duration_us =
@@ -185,7 +241,8 @@ void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
                      << " slot_buffer_bytes=" << region_->slot_buffer_bytes();
           ReportLocalShmStageMetric(
               "server_process_total_us", LocalShmElapsedUs(process_start));
-          FinishWithStatus(header, LocalStatusCode::kBufferTooSmall);
+          FinishWithStatus(
+              header, LocalStatusCode::kBufferTooSmall, request_id);
           return;
         }
         const auto payload_pack_start = std::chrono::steady_clock::now();
@@ -206,7 +263,7 @@ void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
         header->output_bytes  = output_bytes;
         ReportLocalShmStageMetric(
             "server_process_total_us", LocalShmElapsedUs(process_start));
-        FinishWithStatus(header, LocalStatusCode::kOk);
+        FinishWithStatus(header, LocalStatusCode::kOk, request_id);
         return;
       }
 
@@ -215,27 +272,33 @@ void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
           static_cast<std::size_t>(embedding_dim);
       const std::size_t key_bytes =
           sizeof(uint64_t) * static_cast<std::size_t>(header->key_count);
-      const std::size_t payload_bytes = key_bytes + output_bytes;
+      const std::size_t found_bytes =
+          want_found ? static_cast<std::size_t>(header->key_count) : 0;
+      const std::size_t payload_bytes = key_bytes + output_bytes + found_bytes;
       if (payload_bytes > region_->slot_buffer_bytes()) {
         LOG(ERROR) << "LocalShmStoreRuntime::ProcessSlot get_buffer_too_small"
                    << " slot_id=" << slot_id << " request_id="
                    << header->request_id << " key_count=" << header->key_count
                    << " computed_embedding_dim=" << embedding_dim
-                   << " output_bytes=" << output_bytes
-                   << " payload_bytes=" << payload_bytes
+                   << " output_bytes=" << output_bytes << " found_bytes="
+                   << found_bytes << " payload_bytes=" << payload_bytes
                    << " slot_buffer_bytes=" << region_->slot_buffer_bytes();
         ReportLocalShmStageMetric(
             "server_process_total_us", LocalShmElapsedUs(process_start));
-        FinishWithStatus(header, LocalStatusCode::kBufferTooSmall);
+        FinishWithStatus(header, LocalStatusCode::kBufferTooSmall, request_id);
         return;
       }
+      uint8_t* found =
+          want_found ? payload + key_bytes + output_bytes : nullptr;
       const auto backend_start = std::chrono::steady_clock::now();
       if (!cache_ps_->GetParameterFlat(
               key_array,
               reinterpret_cast<float*>(payload + key_bytes),
               static_cast<int64_t>(header->key_count),
               static_cast<int64_t>(embedding_dim),
-              static_cast<int>(worker_tid_))) {
+              static_cast<int>(worker_tid_),
+              nullptr,
+              found)) {
         LOG(ERROR) << "LocalShmStoreRuntime::ProcessSlot get_failed"
                    << " slot_id=" << slot_id << " request_id="
                    << header->request_id << " key_count=" << header->key_count
@@ -246,17 +309,17 @@ void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
             "get_backend_us", LocalShmElapsedUs(backend_start));
         ReportLocalShmStageMetric(
             "server_process_total_us", LocalShmElapsedUs(process_start));
-        FinishWithStatus(header, LocalStatusCode::kUnknownError);
+        FinishWithStatus(header, LocalStatusCode::kUnknownError, request_id);
         return;
       }
       header->server_backend_duration_us =
           static_cast<uint64_t>(LocalShmElapsedUs(backend_start));
       ReportLocalShmStageMetric(
           "get_backend_us", LocalShmElapsedUs(backend_start));
-      header->output_bytes = output_bytes;
+      header->output_bytes = output_bytes + found_bytes;
       ReportLocalShmStageMetric(
           "server_process_total_us", LocalShmElapsedUs(process_start));
-      FinishWithStatus(header, LocalStatusCode::kOk);
+      FinishWithStatus(header, LocalStatusCode::kOk, request_id);
       return;
     }
     case LocalOpcode::kPut: {
@@ -276,7 +339,7 @@ void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
           "put_backend_us", LocalShmElapsedUs(backend_start));
       ReportLocalShmStageMetric(
           "server_process_total_us", LocalShmElapsedUs(process_start));
-      FinishWithStatus(header, LocalStatusCode::kOk);
+      FinishWithStatus(header, LocalStatusCode::kOk, request_id);
       return;
     }
     case LocalOpcode::kUpdateFlat: {
@@ -294,7 +357,8 @@ void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
           grads,
           static_cast<int64_t>(header->key_count),
           static_cast<int64_t>(header->embedding_dim),
-          static_cast<int>(worker_tid_));
+          static_cast<int>(worker_tid_),
+          header->learning_rate);
       header->server_backend_duration_us =
           static_cast<uint64_t>(LocalShmElapsedUs(backend_start));
       ReportLocalShmStageMetric(
@@ -302,13 +366,15 @@ void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
       ReportLocalShmStageMetric(
           "server_process_total_us", LocalShmElapsedUs(process_start));
       FinishWithStatus(
-          header, ok ? LocalStatusCode::kOk : LocalStatusCode::kUnknownError);
+          header,
+          ok ? LocalStatusCode::kOk : LocalStatusCode::kUnknownError,
+          request_id);
       return;
     }
     default:
       ReportLocalShmStageMetric(
           "server_process_total_us", LocalShmElapsedUs(process_start));
-      FinishWithStatus(header, LocalStatusCode::kUnsupportedOpcode);
+      FinishWithStatus(header, LocalStatusCode::kUnsupportedOpcode, request_id);
       return;
     }
   } catch (const std::exception& e) {
@@ -318,7 +384,7 @@ void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
                << " key_count=" << header->key_count << " what=" << e.what();
     ReportLocalShmStageMetric(
         "server_process_total_us", LocalShmElapsedUs(process_start));
-    FinishWithStatus(header, LocalStatusCode::kUnknownError);
+    FinishWithStatus(header, LocalStatusCode::kUnknownError, request_id);
     return;
   }
 }
@@ -327,25 +393,77 @@ void LocalShmParameterServer::Init(const json& config) {
   config_ = config;
   local_config_ =
       config.contains("local_shm") ? config["local_shm"] : json::object();
-  const uint32_t slot_count = local_config_.value("slot_count", 64);
+  const bool slot_count_configured = local_config_.contains("slot_count");
+  uint32_t slot_count              = local_config_.value("slot_count", 64);
   const uint32_t slot_buffer_bytes =
       local_config_.value("slot_buffer_bytes", 8 * 1024 * 1024);
-  const uint32_t ready_queue_count =
-      local_config_.value("ready_queue_count", 1);
   const uint32_t ready_queue_burst_limit =
       std::max<uint32_t>(1, local_config_.value("ready_queue_burst_limit", 8));
   const std::string region_name =
       local_config_.value("region_name", "recstore_local_ps");
 
-  region_ = std::make_unique<LocalShmRegion>();
-  CHECK(region_->Create(
-      region_name, slot_count, slot_buffer_bytes, ready_queue_count));
   json cache_ps_config =
       config_.contains("cache_ps") ? config_["cache_ps"] : json::object();
+  const bool num_threads_configured = cache_ps_config.contains("num_threads");
+  const bool ready_queue_configured =
+      local_config_.contains("ready_queue_count");
   const uint32_t configured_num_threads =
-      cache_ps_config.value("num_threads", 1U);
-  cache_ps_config["num_threads"] =
-      std::max<uint32_t>(configured_num_threads, ready_queue_count);
+      num_threads_configured
+          ? std::max<uint32_t>(
+                1, cache_ps_config["num_threads"].get<uint32_t>())
+          : 0;
+
+  // LocalShmStoreRuntime passes ready_queue_id as the CachePS tid, so every
+  // ready queue needs its own CachePS thread slot; a worker whose tid reaches
+  // num_threads would index past the per-thread state.
+  uint32_t ready_queue_count = DefaultReadyQueueCount(slot_count);
+  if (ready_queue_configured) {
+    ready_queue_count = std::max<uint32_t>(
+        1, local_config_["ready_queue_count"].get<uint32_t>());
+  } else if (num_threads_configured) {
+    // Respect an explicit num_threads instead of silently raising it: keep the
+    // default queue count within it so each worker still has a distinct tid.
+    ready_queue_count = std::max<uint32_t>(
+        1, std::min<uint32_t>(ready_queue_count, configured_num_threads));
+  }
+  if (!slot_count_configured) {
+    // Keep every free queue populated when the default queue count grows, but
+    // do not let a huge ready_queue_count allocate multi-GiB /dev/shm: slots
+    // are slot_buffer_bytes each.
+    slot_count = std::min<uint32_t>(
+        128U, std::max<uint32_t>(slot_count, ready_queue_count * 4));
+  }
+  if (ready_queue_count > slot_count) {
+    // Explicit geometry is kept as-is; the client never waits on a free queue
+    // that cannot own a slot. Slots are dealt round-robin over the queues.
+    LOG(WARNING) << "LocalShmParameterServer: ready_queue_count="
+                 << ready_queue_count << " exceeds slot_count=" << slot_count
+                 << ", some free queues stay empty";
+  }
+
+  if (ready_queue_configured && num_threads_configured &&
+      ready_queue_count > configured_num_threads) {
+    // Both are explicit but inconsistent; each ready queue runs a worker with
+    // a distinct tid, so num_threads has to grow to avoid an out-of-bounds
+    // per-thread access in CachePS.
+    LOG(WARNING) << "LocalShmParameterServer: cache_ps.num_threads="
+                 << configured_num_threads
+                 << " is raised to ready_queue_count=" << ready_queue_count
+                 << " because each ready queue runs a worker with a distinct "
+                    "CachePS tid";
+    cache_ps_config["num_threads"] = ready_queue_count;
+  } else if (num_threads_configured) {
+    // configured_num_threads is clamped to at least 1, so write the clamp back
+    // before CachePS sees the raw configured value.
+    cache_ps_config["num_threads"] = configured_num_threads;
+  } else {
+    cache_ps_config["num_threads"] = ready_queue_count;
+  }
+
+  cache_ps_num_threads_ = cache_ps_config["num_threads"].get<uint32_t>();
+  region_               = std::make_unique<LocalShmRegion>();
+  CHECK(region_->Create(
+      region_name, slot_count, slot_buffer_bytes, ready_queue_count));
   cache_ps_ = std::make_shared<CachePS>(cache_ps_config);
   runtimes_.clear();
   runtimes_.reserve(ready_queue_count);
@@ -361,6 +479,10 @@ void LocalShmParameterServer::Init(const json& config) {
 }
 
 LocalShmParameterServer::~LocalShmParameterServer() = default;
+
+std::string LocalShmParameterServer::ExtraResultFields() const {
+  return cache_ps_ ? cache_ps_->ExtraResultFields() : std::string{};
+}
 
 void LocalShmParameterServer::Run() {
   CHECK(!runtimes_.empty());

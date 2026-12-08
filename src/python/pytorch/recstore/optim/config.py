@@ -18,14 +18,13 @@ class OptimizationConfig:
         plugin: Strategy name — ``"none"``, ``"bagpipe"``, ``"lookahead"``,
             or any future registered plugin (e.g. ``"fusedrec"``).
         lookahead: Prefetch depth (shared by bagpipe / lookahead).
-        cleanup_proportion: BagPipe-specific — fraction of lookahead batches
-            at which to evict and write back.
-        cache_capacity: GPU cache capacity (number of embedding rows).
+        cleanup_proportion: Legacy cache cleanup setting; the bounded PS
+            runtime evicts clean rows on admission.
+        cache_capacity: GPU cache capacity in sets of 64 embedding rows.
         embedding_dim: Embedding dimension.
-        prescan: BagPipe-specific — run the oracle prescan over the dataset
-            before training so the shared-ID set is complete (issues #278).
-            Without it the fallback set only covers the first steps and every
-            ID outside it must take the cross-rank sparse aggregation path.
+        prescan: Precompute CPU access plans; otherwise plan online.
+        aggregation: ``ps`` aggregates on PS; ``collective`` aggregates on
+            trainers before a unique per-row PS submission.
         plugin_config: Extensible per-plugin config for future strategies.
     """
 
@@ -35,4 +34,5 @@ class OptimizationConfig:
     cache_capacity: int = 0
     embedding_dim: int = 128
     prescan: bool = False
+    aggregation: str = "ps"
     plugin_config: Dict[str, Any] = field(default_factory=dict)

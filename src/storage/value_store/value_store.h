@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -31,8 +32,25 @@ public:
   virtual void Write(uint64_t handle, const void* data, size_t size)   = 0;
   virtual uint64_t AllocAndWrite(const void* data, size_t size)        = 0;
   virtual size_t Read(uint64_t handle, void* out_buf, size_t buf_size) = 0;
-  virtual void Free(uint64_t handle)                                   = 0;
+  virtual void ReadValue(uint64_t handle, std::string& value) {
+    if (handle == kValueHandleNone) {
+      value.clear();
+      return;
+    }
+    value.resize(SlotCapacity(handle));
+    if (const char* ptr = DirectPtr(handle)) {
+      std::memcpy(value.data(), ptr, value.size());
+    } else {
+      value.resize(Read(handle, value.data(), value.size()));
+    }
+  }
+  virtual void Free(uint64_t handle) = 0;
   virtual void Retire(uint64_t handle) { Free(handle); }
+  // True when a handle keeps its bytes until Retire() releases them, that is,
+  // updates allocate a new handle instead of rewriting the old one in place.
+  // Checkpoints snapshot handles and read them after dropping the write lock
+  // only for such stores, and keep the lock across the dump for others.
+  virtual bool RetainsValueBytesUntilRetire() const { return false; }
   virtual const char* DirectPtr(uint64_t handle) const { return nullptr; }
   virtual char* RDMABackingData() const { return nullptr; }
   virtual size_t RDMABackingSize() const { return 0; }
@@ -138,6 +156,36 @@ public:
     return handles;
   }
 
+  virtual uint64_t AllocAndWrite(uint64_t key, const void* data, size_t size) {
+    (void)key;
+    return AllocAndWrite(data, size);
+  }
+
+  virtual std::vector<uint64_t> BatchAllocAndWrite(
+      const std::vector<uint64_t>& keys, const std::vector<WriteSpec>& specs) {
+    if (keys.size() != specs.size()) {
+      throw std::invalid_argument("BatchAllocAndWrite size mismatch");
+    }
+    if (GetLayoutId().plain()) {
+      return BatchAllocAndWrite(specs);
+    }
+    std::vector<uint64_t> handles;
+    handles.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      handles.push_back(AllocAndWrite(keys[i], specs[i].data, specs[i].size));
+    }
+    return handles;
+  }
+
+  struct LayoutId {
+    uint32_t strategy = 0;
+    uint64_t checksum = 0;
+    bool plain() const { return strategy == 0; }
+  };
+
+  virtual LayoutId GetLayoutId() const { return {}; }
+
+  virtual void ResetStats() {}
   virtual std::string GetInfo() const { return "(no info)"; }
   virtual std::string ExtraResultFields() const { return ""; }
 };

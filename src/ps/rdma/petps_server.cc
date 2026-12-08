@@ -36,6 +36,7 @@
 #include "ps/rdma/rc_transport.h"
 #include "ps/rdma/rdma_protocol.h"
 #include "ps/rdma/rdma_status.h"
+#include "ps/rdma/shard_routing.h"
 
 DEFINE_string(config_path, "", "config file path");
 DEFINE_int32(thread_num, 1, "RC write poll thread count");
@@ -191,6 +192,15 @@ public:
         static_cast<std::size_t>(transport_->TotalSlots()), std::uint64_t{0});
     inflight_seq_.assign(
         static_cast<std::size_t>(transport_->TotalSlots()), std::uint64_t{0});
+    const std::size_t lane_count =
+        static_cast<std::size_t>(transport_->config().num_clients) *
+        static_cast<std::size_t>(transport_->config().qps_per_client_per_shard);
+    completion_failures_.assign(lane_count, 0);
+    lane_unhealthy_.assign(lane_count, 0);
+    unhealthy_response_epoch_.assign(lane_count, std::uint64_t{0});
+    injected_completion_failures_.store(
+        std::max(0, FLAGS_rdma_rc_server_fail_completion_count),
+        std::memory_order_relaxed);
     get_payload_worker_count_ = FLAGS_rdma_rc_server_get_workers;
     if (get_payload_worker_count_ < 0) {
       LOG(FATAL) << "--rdma_rc_server_get_workers must be non-negative";
@@ -203,6 +213,8 @@ public:
     get_payload_completions_.resize(
         static_cast<std::size_t>(std::max(1, thread_count_)));
     next_rebuild_check_ns_.assign(
+        static_cast<std::size_t>(std::max(1, thread_count_)), 0);
+    rebuild_poll_backoff_ms_.assign(
         static_cast<std::size_t>(std::max(1, thread_count_)), 0);
   }
 
@@ -699,6 +711,107 @@ private:
     }
   }
 
+  std::size_t LaneOrdinal(int client_id, int qp_index) const {
+    const std::size_t qp_count =
+        static_cast<std::size_t>(transport_->config().qps_per_client_per_shard);
+    return static_cast<std::size_t>(client_id) * qp_count +
+           static_cast<std::size_t>(qp_index);
+  }
+
+  int CompletionFailureThreshold() const {
+    return std::max(1, FLAGS_rdma_rc_server_completion_failure_threshold);
+  }
+
+  // The unhealthy flag is cleared only when the lane's response epoch moved,
+  // i.e. the client rebuilt the lane; a later successful write on the old
+  // epoch must not re-ack a lane the client has not repaired yet.
+  bool LaneUnhealthy(int client_id, int qp_index) {
+    const std::size_t ordinal = LaneOrdinal(client_id, qp_index);
+    if (lane_unhealthy_[ordinal] == 0) {
+      return false;
+    }
+    const std::uint64_t epoch = transport_->ResponseEpoch(client_id, qp_index);
+    if (epoch != unhealthy_response_epoch_[ordinal]) {
+      lane_unhealthy_[ordinal]      = 0;
+      completion_failures_[ordinal] = 0;
+      LOG(INFO) << "component=rdma_rc_server event=lane_unhealthy_cleared"
+                << " shard=" << shard_id_ << " client_id=" << client_id
+                << " qp=" << qp_index << " epoch=" << epoch;
+      return false;
+    }
+    return true;
+  }
+
+  void NoteCompletionFailure(int client_id, int qp_index) {
+    const std::size_t ordinal = LaneOrdinal(client_id, qp_index);
+    const int failures        = ++completion_failures_[ordinal];
+    if (lane_unhealthy_[ordinal] != 0 ||
+        failures < CompletionFailureThreshold()) {
+      return;
+    }
+    lane_unhealthy_[ordinal] = 1;
+    unhealthy_response_epoch_[ordinal] =
+        transport_->ResponseEpoch(client_id, qp_index);
+    LOG(WARNING) << "component=rdma_rc_server event=lane_unhealthy"
+                 << " shard=" << shard_id_ << " client_id=" << client_id
+                 << " qp=" << qp_index << " consecutive_failures=" << failures
+                 << " epoch=" << unhealthy_response_epoch_[ordinal];
+  }
+
+  void NoteCompletionSuccess(int client_id, int qp_index) {
+    completion_failures_[LaneOrdinal(client_id, qp_index)] = 0;
+  }
+
+  // Test-only fault injection: consume one pending injected completion failure.
+  bool ConsumeInjectedCompletionFailure() {
+    int remaining =
+        injected_completion_failures_.load(std::memory_order_relaxed);
+    while (remaining > 0) {
+      if (injected_completion_failures_.compare_exchange_weak(
+              remaining, remaining - 1, std::memory_order_relaxed)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // A failed completion leaves the client waiting for a status word that never
+  // arrives. Retry just the status word with the lane error (dropping any
+  // payload) so the client unblocks now instead of burning its wait timeout.
+  void ReportUnhealthyLane(
+      int client_id,
+      int qp_index,
+      int slot_in_qp,
+      const petps::RcShardServerTransport::ResponseView& response,
+      std::uint64_t seq) {
+    if (!LaneUnhealthy(client_id, qp_index)) {
+      return;
+    }
+    response.status->status =
+        static_cast<std::int32_t>(petps::RpcStatus::kLaneUnhealthy);
+    response.status->response_bytes = 0;
+    try {
+      transport_->CompleteResponseStatusOnly(
+          client_id, qp_index, slot_in_qp, response, seq);
+      LOG(WARNING) << "component=rdma_rc_server"
+                   << " event=lane_unhealthy_reported" << " shard=" << shard_id_
+                   << " client_id=" << client_id << " qp=" << qp_index
+                   << " seq=" << seq;
+    } catch (const std::exception& error) {
+      LOG(WARNING) << "component=rdma_rc_server"
+                   << " event=lane_unhealthy_report_failed"
+                   << " shard=" << shard_id_ << " client_id=" << client_id
+                   << " qp=" << qp_index << " seq=" << seq << " error=\""
+                   << error.what() << "\"";
+    } catch (...) {
+      LOG(WARNING) << "component=rdma_rc_server"
+                   << " event=lane_unhealthy_report_failed"
+                   << " shard=" << shard_id_ << " client_id=" << client_id
+                   << " qp=" << qp_index << " seq=" << seq
+                   << " error=\"unknown exception\"";
+    }
+  }
+
   void CompleteResponseForSlot(
       int slot,
       int client_id,
@@ -709,8 +822,39 @@ private:
       bool profile_enabled) {
     std::atomic_thread_fence(std::memory_order_release);
     const std::uint64_t complete_start_ns = profile_enabled ? NowNs() : 0;
-    transport_->CompleteResponse(
-        client_id, qp_index, slot_in_qp, response, seq);
+    bool completed                        = false;
+    try {
+      if (ConsumeInjectedCompletionFailure()) {
+        throw std::runtime_error("injected completion failure");
+      }
+      transport_->CompleteResponse(
+          client_id, qp_index, slot_in_qp, response, seq);
+      completed = true;
+    } catch (const std::exception& error) {
+      // The dispatch above is guarded for the same reason: an exception that
+      // escapes the polling thread terminates the process, taking every client
+      // on this shard down. A completion failure is reported and the sequence
+      // is still retired below so the poll loop does not spin on it; the client
+      // times out or rebuilds the lane instead.
+      RECSTORE_LOG_EVERY_MS(ERROR, 1000)
+          << "component=rdma_rc_server event=completion_exception"
+          << " shard=" << shard_id_ << " slot=" << slot
+          << " client_id=" << client_id << " qp=" << qp_index << " seq=" << seq
+          << " error=\"" << error.what() << "\"";
+      NoteCompletionFailure(client_id, qp_index);
+      ReportUnhealthyLane(client_id, qp_index, slot_in_qp, response, seq);
+    } catch (...) {
+      RECSTORE_LOG_EVERY_MS(ERROR, 1000)
+          << "component=rdma_rc_server event=completion_exception"
+          << " shard=" << shard_id_ << " slot=" << slot
+          << " client_id=" << client_id << " qp=" << qp_index << " seq=" << seq
+          << " error=\"unknown exception\"";
+      NoteCompletionFailure(client_id, qp_index);
+      ReportUnhealthyLane(client_id, qp_index, slot_in_qp, response, seq);
+    }
+    if (completed) {
+      NoteCompletionSuccess(client_id, qp_index);
+    }
     if (profile_enabled) {
       profile_.complete_response_ns.fetch_add(
           NowNs() - complete_start_ns, std::memory_order_relaxed);
@@ -736,8 +880,31 @@ private:
       bool profile_enabled) {
     std::atomic_thread_fence(std::memory_order_release);
     const std::uint64_t complete_start_ns = profile_enabled ? NowNs() : 0;
-    transport_->CompleteResponseStatusOnly(
-        client_id, qp_index, slot_in_qp, response, seq);
+    bool completed                        = false;
+    try {
+      transport_->CompleteResponseStatusOnly(
+          client_id, qp_index, slot_in_qp, response, seq);
+      completed = true;
+    } catch (const std::exception& error) {
+      RECSTORE_LOG_EVERY_MS(ERROR, 1000)
+          << "component=rdma_rc_server event=completion_exception"
+          << " shard=" << shard_id_ << " slot=" << slot
+          << " client_id=" << client_id << " qp=" << qp_index << " seq=" << seq
+          << " error=\"" << error.what() << "\"";
+      NoteCompletionFailure(client_id, qp_index);
+      ReportUnhealthyLane(client_id, qp_index, slot_in_qp, response, seq);
+    } catch (...) {
+      RECSTORE_LOG_EVERY_MS(ERROR, 1000)
+          << "component=rdma_rc_server event=completion_exception"
+          << " shard=" << shard_id_ << " slot=" << slot
+          << " client_id=" << client_id << " qp=" << qp_index << " seq=" << seq
+          << " error=\"unknown exception\"";
+      NoteCompletionFailure(client_id, qp_index);
+      ReportUnhealthyLane(client_id, qp_index, slot_in_qp, response, seq);
+    }
+    if (completed) {
+      NoteCompletionSuccess(client_id, qp_index);
+    }
     if (profile_enabled) {
       profile_.complete_response_ns.fetch_add(
           NowNs() - complete_start_ns, std::memory_order_relaxed);
@@ -754,6 +921,10 @@ private:
   }
 
   void DrainGetPayloadCompletions(int poll_thread_id, bool profile_enabled) {
+    if (!GetPayloadOffloadEnabled()) {
+      MaybeReportRebuildFenceStats();
+      return;
+    }
     GetPayloadCompletion completion;
     while (TryPopGetPayloadCompletion(poll_thread_id, &completion)) {
       if (completion.stale ||
@@ -846,6 +1017,13 @@ private:
     std::uint64_t response_offset = 0;
     std::uint64_t wr_count        = 0;
     std::size_t zero_cursor       = 0;
+    // The QP may have been granted fewer SGEs per WR than requested, so the
+    // batch width follows the negotiated value instead of the compile-time cap.
+    const std::size_t max_sges = std::max<std::size_t>(
+        1,
+        std::min<std::size_t>(kMaxDirectSgesPerWr,
+                              transport_->MaxResponseSgesPerWr(
+                                  descriptor.client_id, descriptor.qp_index)));
     for (std::size_t row = 0; row < rows.size();) {
       std::array<petps::RawVerbsSge, kMaxDirectSgesPerWr> sges{};
       std::size_t sge_count = 0;
@@ -883,7 +1061,7 @@ private:
             continue;
           }
         }
-        if (sge_count == kMaxDirectSgesPerWr) {
+        if (sge_count == max_sges) {
           break;
         }
         sges[sge_count++] = petps::RawVerbsSge{src, row_bytes};
@@ -927,6 +1105,21 @@ private:
                  int thread_id,
                  int slot_in_qp,
                  std::uint64_t response_epoch) {
+    if (FLAGS_rdma_rc_fake_get_mode == "throw") {
+      // Test-only fault injection for the ProcessSlot handler guard: proves a
+      // throwing handler cannot terminate the shard and still completes the
+      // request with kInternalError instead of leaving the client to time out.
+      throw std::runtime_error("injected handler failure");
+    }
+    // The key array is read straight out of the payload; a descriptor whose
+    // payload does not hold exactly key_count keys would read past it.
+    if (!petps::GetPayloadMatchesKeyCount(
+            descriptor.key_count, descriptor.payload_bytes)) {
+      response->status->status =
+          static_cast<std::int32_t>(petps::RpcStatus::kInvalidPayload);
+      response->status->response_bytes = 0;
+      return false;
+    }
     if (FLAGS_rdma_rc_fake_get_mode == "status_only") {
       response->status->status =
           static_cast<std::int32_t>(petps::RpcStatus::kOk);
@@ -971,7 +1164,25 @@ private:
     CachePS::FlatGetProfile get_profile;
     CachePS::FlatGetProfile* get_profile_ptr =
         FLAGS_rdma_rc_profile_interval_ms > 0 ? &get_profile : nullptr;
-    if ((descriptor.flags & petps::kRcFlagGetDirectSg) != 0) {
+    const bool want_found =
+        (descriptor.flags & petps::kRcFlagGetWithFound) != 0;
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(descriptor.embedding_dim) * sizeof(float);
+    if (want_found &&
+        (row_bytes == 0 ||
+         static_cast<std::size_t>(descriptor.value_size) != row_bytes ||
+         static_cast<std::size_t>(descriptor.response_bytes) !=
+             static_cast<std::size_t>(descriptor.key_count) *
+                 (row_bytes + 1))) {
+      // The mask has its own fixed stride; a mismatched layout would make the
+      // client read rows out of the mask bytes.
+      response->status->status =
+          static_cast<std::int32_t>(petps::RpcStatus::kInvalidPayload);
+      response->status->response_bytes = 0;
+      return false;
+    }
+    // Found masks are not a row SGE, so a found GET always takes the copy path.
+    if (!want_found && (descriptor.flags & petps::kRcFlagGetDirectSg) != 0) {
       const bool direct_ok = HandleGetDirectSg(
           descriptor,
           keys,
@@ -999,7 +1210,10 @@ private:
         descriptor.key_count,
         descriptor.embedding_dim,
         thread_id,
-        get_profile_ptr);
+        get_profile_ptr,
+        want_found ? petps::FixedSlotFoundMask(
+                         response->payload, descriptor.key_count, row_bytes)
+                   : nullptr);
     if (get_profile_ptr != nullptr) {
       AccumulateFlatGetProfile(get_profile);
     }
@@ -1051,7 +1265,10 @@ private:
     }
 
     const bool ok = cache_ps_->UpdateParameter(
-        std::string(table_name), reader, static_cast<unsigned>(thread_id));
+        std::string(table_name),
+        reader,
+        static_cast<unsigned>(thread_id),
+        descriptor.learning_rate);
     response->status->status = static_cast<std::int32_t>(
         ok ? petps::RpcStatus::kOk : petps::RpcStatus::kInvalidPayload);
     response->status->response_bytes = 0;
@@ -1082,7 +1299,8 @@ private:
         grads,
         descriptor.key_count,
         descriptor.embedding_dim,
-        static_cast<unsigned>(thread_id));
+        static_cast<unsigned>(thread_id),
+        descriptor.learning_rate);
     response->status->status = static_cast<std::int32_t>(
         ok ? petps::RpcStatus::kOk : petps::RpcStatus::kInvalidPayload);
     response->status->response_bytes = 0;
@@ -1145,6 +1363,13 @@ private:
         ready_published_.exchange(true, std::memory_order_acq_rel)) {
       return;
     }
+    if (FLAGS_rdma_rc_server_ready_delay_ms > 0) {
+      LOG(INFO) << "component=rdma_control_plane event=server_ready_delayed"
+                << " server_id=" << FLAGS_global_id
+                << " delay_ms=" << FLAGS_rdma_rc_server_ready_delay_ms;
+      std::this_thread::sleep_for(
+          std::chrono::milliseconds(FLAGS_rdma_rc_server_ready_delay_ms));
+    }
     control_plane_client_.PublishServerReady(FLAGS_global_id);
     LOG(INFO) << "component=rdma_control_plane event=server_ready_published"
               << " server_id=" << FLAGS_global_id
@@ -1205,20 +1430,10 @@ private:
     }
   }
 
-  bool ProcessSlot(int slot, int thread_id, bool profile_enabled) {
-    int client_id  = -1;
-    int qp_index   = -1;
-    int slot_in_qp = -1;
-    transport_->DecodeSlotIndex(slot, &client_id, &qp_index, &slot_in_qp);
-    auto* commit = transport_->RequestCommitAt(slot);
-    if (commit->state.load(std::memory_order_acquire) != petps::kRcSlotReady) {
-      if (profile_enabled) {
-        profile_.not_ready_slots.fetch_add(1, std::memory_order_relaxed);
-        poller_profiles_.at(static_cast<std::size_t>(thread_id))
-            ->not_ready_slots.fetch_add(1, std::memory_order_relaxed);
-      }
-      return false;
-    }
+  bool ProcessSlot(int slot,
+                   petps::CommitWord* commit,
+                   int thread_id,
+                   bool profile_enabled) {
     const std::uint64_t seq = commit->seq.load(std::memory_order_acquire);
     if (seq == 0) {
       if (profile_enabled) {
@@ -1247,6 +1462,10 @@ private:
       profile_.ready_slots.fetch_add(1, std::memory_order_relaxed);
     }
 
+    int client_id  = -1;
+    int qp_index   = -1;
+    int slot_in_qp = -1;
+    transport_->DecodeSlotIndex(slot, &client_id, &qp_index, &slot_in_qp);
     auto* descriptor = transport_->RequestDescriptorAt(slot);
     std::string error;
     if (!petps::ValidateRequestDescriptor(
@@ -1300,102 +1519,171 @@ private:
         static_cast<std::int32_t>(petps::RpcStatus::kInvalidPayload);
     response.status->response_bytes = 0;
 
-    if (descriptor->shard_id != static_cast<std::uint32_t>(shard_id_)) {
-      LOG(ERROR) << "component=rdma_rc_server event=wrong_shard"
-                 << " expected_shard=" << shard_id_
-                 << " actual_shard=" << descriptor->shard_id << " slot=" << slot
-                 << " client_id=" << descriptor->client_id
-                 << " qp=" << descriptor->qp_index << " seq=" << seq << " op="
-                 << descriptor->op << " key_count=" << descriptor->key_count;
-      if (profile_enabled) {
-        profile_.wrong_shard.fetch_add(1, std::memory_order_relaxed);
-      }
+    // A handler exception must not escape this thread: std::thread's entry
+    // point terminates the process, so one malformed request would take the
+    // whole shard down. The guard sits around the dispatch rather than around
+    // the poll loop because the completion below also advances last_seq_; if
+    // the slot were left unconsumed, the next scan would find the same ready
+    // seq and throw again at polling rate.
+    auto fail_request = [&](const char* what) {
+      LOG(ERROR) << "component=rdma_rc_server event=handler_exception"
+                 << " shard=" << shard_id_ << " slot=" << slot << " client_id="
+                 << client_id << " qp=" << qp_index << " seq=" << seq
+                 << " op=" << descriptor->op << " error=\"" << what << "\"";
       response.status->status =
-          static_cast<std::int32_t>(petps::RpcStatus::kWrongShard);
-    } else if (descriptor->op ==
-               static_cast<std::uint16_t>(petps::RcOp::kGet)) {
-      if (GetPayloadOffloadEnabled()) {
-        const GetPayloadTask task{
-            slot,
-            client_id,
-            qp_index,
-            slot_in_qp,
-            thread_id,
-            seq,
-            transport_->ResponseEpoch(client_id, qp_index),
-            *descriptor,
-            payload,
-            response,
-        };
-        if (!EnqueueGetPayloadTask(task)) {
-          return false;
-        }
-        inflight_seq_[static_cast<std::size_t>(slot)] = seq;
-        return true;
-      } else {
-        const std::uint64_t handle_start_ns = profile_enabled ? NowNs() : 0;
-        const bool payload_written_direct   = HandleGet(
-            *descriptor,
-            payload,
-            &response,
-            thread_id,
-            slot_in_qp,
-            transport_->ResponseEpoch(client_id, qp_index));
+          static_cast<std::int32_t>(petps::RpcStatus::kInternalError);
+      response.status->response_bytes = 0;
+    };
+    try {
+      if (LaneUnhealthy(client_id, qp_index)) {
+        // The lane lost a completion and the client has not rebuilt it yet.
+        // Acknowledging a request here would make the client believe a lane
+        // that cannot deliver responses is healthy.
+        VLOG(1) << "component=rdma_rc_server event=lane_unhealthy_request"
+                << " shard=" << shard_id_ << " slot=" << slot << " client_id="
+                << client_id << " qp=" << qp_index << " seq=" << seq;
+        response.status->status =
+            static_cast<std::int32_t>(petps::RpcStatus::kLaneUnhealthy);
+        response.status->response_bytes = 0;
+      } else if (descriptor->shard_id !=
+                 static_cast<std::uint32_t>(shard_id_)) {
+        LOG(ERROR) << "component=rdma_rc_server event=wrong_shard"
+                   << " expected_shard=" << shard_id_
+                   << " actual_shard=" << descriptor->shard_id
+                   << " slot=" << slot << " client_id=" << descriptor->client_id
+                   << " qp=" << descriptor->qp_index << " seq=" << seq << " op="
+                   << descriptor->op << " key_count=" << descriptor->key_count;
         if (profile_enabled) {
-          profile_.handled_get.fetch_add(1, std::memory_order_relaxed);
-          profile_.handle_get_ns.fetch_add(
-              NowNs() - handle_start_ns, std::memory_order_relaxed);
-          poller_profiles_.at(static_cast<std::size_t>(thread_id))
-              ->handled_get.fetch_add(1, std::memory_order_relaxed);
+          profile_.wrong_shard.fetch_add(1, std::memory_order_relaxed);
         }
-        if (payload_written_direct) {
-          CompleteResponseStatusOnlyForSlot(
+        response.status->status =
+            static_cast<std::int32_t>(petps::RpcStatus::kWrongShard);
+      } else if (descriptor->op ==
+                 static_cast<std::uint16_t>(petps::RcOp::kGet)) {
+        if (GetPayloadOffloadEnabled()) {
+          const GetPayloadTask task{
               slot,
               client_id,
               qp_index,
               slot_in_qp,
-              response,
+              thread_id,
               seq,
-              profile_enabled);
+              transport_->ResponseEpoch(client_id, qp_index),
+              *descriptor,
+              payload,
+              response,
+          };
+          if (!EnqueueGetPayloadTask(task)) {
+            return false;
+          }
+          inflight_seq_[static_cast<std::size_t>(slot)] = seq;
           return true;
+        } else {
+          const std::uint64_t handle_start_ns = profile_enabled ? NowNs() : 0;
+          const bool payload_written_direct   = HandleGet(
+              *descriptor,
+              payload,
+              &response,
+              thread_id,
+              slot_in_qp,
+              transport_->ResponseEpoch(client_id, qp_index));
+          if (profile_enabled) {
+            profile_.handled_get.fetch_add(1, std::memory_order_relaxed);
+            profile_.handle_get_ns.fetch_add(
+                NowNs() - handle_start_ns, std::memory_order_relaxed);
+            poller_profiles_.at(static_cast<std::size_t>(thread_id))
+                ->handled_get.fetch_add(1, std::memory_order_relaxed);
+          }
+          if (payload_written_direct) {
+            CompleteResponseStatusOnlyForSlot(
+                slot,
+                client_id,
+                qp_index,
+                slot_in_qp,
+                response,
+                seq,
+                profile_enabled);
+            return true;
+          }
+        }
+      } else if (descriptor->op ==
+                 static_cast<std::uint16_t>(petps::RcOp::kPut)) {
+        const std::uint64_t handle_start_ns = profile_enabled ? NowNs() : 0;
+        HandlePut(*descriptor, payload, &response, thread_id);
+        if (profile_enabled) {
+          profile_.handled_put.fetch_add(1, std::memory_order_relaxed);
+          profile_.handle_put_ns.fetch_add(
+              NowNs() - handle_start_ns, std::memory_order_relaxed);
+        }
+      } else if (descriptor->op ==
+                 static_cast<std::uint16_t>(petps::RcOp::kUpdate)) {
+        const std::uint64_t handle_start_ns = profile_enabled ? NowNs() : 0;
+        HandleUpdate(*descriptor, payload, &response, thread_id);
+        if (profile_enabled) {
+          profile_.handled_update.fetch_add(1, std::memory_order_relaxed);
+          profile_.handle_update_ns.fetch_add(
+              NowNs() - handle_start_ns, std::memory_order_relaxed);
+        }
+      } else if (descriptor->op ==
+                 static_cast<std::uint16_t>(petps::RcOp::kUpdateFlat)) {
+        const std::uint64_t handle_start_ns = profile_enabled ? NowNs() : 0;
+        HandleUpdateFlat(*descriptor, payload, &response, thread_id);
+        if (profile_enabled) {
+          profile_.handled_update.fetch_add(1, std::memory_order_relaxed);
+          profile_.handle_update_ns.fetch_add(
+              NowNs() - handle_start_ns, std::memory_order_relaxed);
+        }
+      } else if (descriptor->op == static_cast<std::uint16_t>(
+                                       petps::RcOp::kSparseGradientCommit)) {
+        if (descriptor->response_bytes != sizeof(int64_t)) {
+          throw std::invalid_argument("Invalid gradient commit response size");
+        }
+        const std::string table(petps::DescriptorTableName(*descriptor));
+        std::string packet(payload, descriptor->payload_bytes);
+        int exact_owner = -1;
+        try {
+          recstore::SparseGradientCommitHeader header;
+          if (packet.size() >= sizeof(header))
+            std::memcpy(&header, packet.data(), sizeof(header));
+          if (header.version == 4) {
+            header = recstore::DecodeSparseGradientCommit(packet);
+            if (deployment_.num_shards != 2 ||
+                deployment_.hash_method != "city_hash")
+              throw std::invalid_argument(
+                  "Owner replacement requires two city_hash shards");
+            exact_owner = shard_id_;
+            for (size_t row = 0; row < header.rows; ++row) {
+              uint64_t key;
+              std::memcpy(&key, packet.data() + sizeof(header) + row * 8, 8);
+              if (recstore::shard_routing::PartitionKey(
+                      key, 2, deployment_.hash_method) != shard_id_)
+                throw std::invalid_argument(
+                    "Owner replacement key routed to wrong shard");
+            }
+          }
+        } catch (...) {
+          cache_ps_->FailSparseGradientSession(table, packet);
+          throw;
+        }
+        const int64_t committed = cache_ps_->SparseGradientCommit(
+            table, std::move(packet), thread_id, exact_owner);
+        std::memcpy(response.payload, &committed, sizeof(committed));
+        response.status->status = static_cast<int32_t>(petps::RpcStatus::kOk);
+        response.status->response_bytes = sizeof(committed);
+      } else if (descriptor->op ==
+                 static_cast<std::uint16_t>(petps::RcOp::kInitTable)) {
+        const std::uint64_t handle_start_ns = profile_enabled ? NowNs() : 0;
+        HandleInitTable(*descriptor, payload, &response);
+        if (profile_enabled) {
+          profile_.handled_init.fetch_add(1, std::memory_order_relaxed);
+          profile_.handle_init_ns.fetch_add(
+              NowNs() - handle_start_ns, std::memory_order_relaxed);
         }
       }
-    } else if (descriptor->op ==
-               static_cast<std::uint16_t>(petps::RcOp::kPut)) {
-      const std::uint64_t handle_start_ns = profile_enabled ? NowNs() : 0;
-      HandlePut(*descriptor, payload, &response, thread_id);
-      if (profile_enabled) {
-        profile_.handled_put.fetch_add(1, std::memory_order_relaxed);
-        profile_.handle_put_ns.fetch_add(
-            NowNs() - handle_start_ns, std::memory_order_relaxed);
-      }
-    } else if (descriptor->op ==
-               static_cast<std::uint16_t>(petps::RcOp::kUpdate)) {
-      const std::uint64_t handle_start_ns = profile_enabled ? NowNs() : 0;
-      HandleUpdate(*descriptor, payload, &response, thread_id);
-      if (profile_enabled) {
-        profile_.handled_update.fetch_add(1, std::memory_order_relaxed);
-        profile_.handle_update_ns.fetch_add(
-            NowNs() - handle_start_ns, std::memory_order_relaxed);
-      }
-    } else if (descriptor->op ==
-               static_cast<std::uint16_t>(petps::RcOp::kUpdateFlat)) {
-      const std::uint64_t handle_start_ns = profile_enabled ? NowNs() : 0;
-      HandleUpdateFlat(*descriptor, payload, &response, thread_id);
-      if (profile_enabled) {
-        profile_.handled_update.fetch_add(1, std::memory_order_relaxed);
-        profile_.handle_update_ns.fetch_add(
-            NowNs() - handle_start_ns, std::memory_order_relaxed);
-      }
-    } else if (descriptor->op ==
-               static_cast<std::uint16_t>(petps::RcOp::kInitTable)) {
-      const std::uint64_t handle_start_ns = profile_enabled ? NowNs() : 0;
-      HandleInitTable(*descriptor, payload, &response);
-      if (profile_enabled) {
-        profile_.handled_init.fetch_add(1, std::memory_order_relaxed);
-        profile_.handle_init_ns.fetch_add(
-            NowNs() - handle_start_ns, std::memory_order_relaxed);
-      }
+    } catch (const std::exception& error) {
+      fail_request(error.what());
+    } catch (...) {
+      fail_request("unknown exception");
     }
 
     CompleteResponseForSlot(
@@ -1411,17 +1699,15 @@ private:
       return;
     }
     const std::uint64_t now = NowNs();
-    const std::uint64_t interval =
-        static_cast<std::uint64_t>(
-            std::max(1, FLAGS_rdma_lane_rebuild_poll_ms)) *
-        1000000ULL;
     std::uint64_t& next =
         next_rebuild_check_ns_.at(static_cast<std::size_t>(thread_id));
     if (now < next) {
       return;
     }
-    next               = now + interval;
+    const int base_ms  = std::max(1, FLAGS_rdma_lane_rebuild_poll_ms);
+    const int max_ms   = std::max(base_ms, FLAGS_rdma_lane_rebuild_poll_max_ms);
     const int qp_count = transport_->config().qps_per_client_per_shard;
+    int rebuilt_total  = 0;
     for (int qp_index = thread_id; qp_index < qp_count;
          qp_index += thread_count_) {
       try {
@@ -1432,6 +1718,7 @@ private:
               << " shard=" << shard_id_ << " qp=" << qp_index
               << " count=" << rebuilt;
         }
+        rebuilt_total += rebuilt;
       } catch (const std::exception& error) {
         LOG(WARNING)
             << "component=rdma_rc_server event=client_lane_rebuild_error"
@@ -1439,6 +1726,19 @@ private:
             << error.what() << "\"";
       }
     }
+    // Each quiet round doubles the next interval: an idle deployment should not
+    // pay one GetMeta per client-lane every 50ms. A rebuild resets the backoff
+    // so the next attempt is caught at the base interval.
+    int& backoff_ms =
+        rebuild_poll_backoff_ms_.at(static_cast<std::size_t>(thread_id));
+    if (rebuilt_total > 0) {
+      backoff_ms = 0;
+    } else {
+      const int current = backoff_ms > 0 ? backoff_ms : base_ms;
+      backoff_ms        = std::min(max_ms, current * 2);
+    }
+    const int next_ms = backoff_ms > 0 ? backoff_ms : base_ms;
+    next              = now + static_cast<std::uint64_t>(next_ms) * 1000000ULL;
   }
 
   void ScanAssignedSlots(
@@ -1452,6 +1752,7 @@ private:
     const int slots_per_qp = transport_->config().slots_per_qp;
     const int num_clients  = transport_->config().num_clients;
     const int lane_slots   = num_clients * slots_per_qp;
+    std::uint64_t not_ready_slots = 0;
     for (int qp_index = thread_id; qp_index < qp_count;
          qp_index += thread_count_) {
       for (int lane_slot = worker_id; lane_slot < lane_slots;
@@ -1459,12 +1760,25 @@ private:
         const int client_id  = lane_slot / slots_per_qp;
         const int slot_in_qp = lane_slot % slots_per_qp;
         const int slot_index =
-            transport_->SlotIndex(client_id, qp_index, slot_in_qp);
+            transport_->SlotIndexUnchecked(client_id, qp_index, slot_in_qp);
+        auto* commit = transport_->RequestCommitAtUnchecked(slot_index);
         ++(*scanned_slots);
-        if (ProcessSlot(slot_index, thread_id, profile_enabled)) {
+        if (commit->state.load(std::memory_order_acquire) !=
+            petps::kRcSlotReady) {
+          ++not_ready_slots;
+          continue;
+        }
+        if (ProcessSlot(slot_index, commit, thread_id, profile_enabled)) {
           ++(*ready_slots);
         }
       }
+    }
+    if (profile_enabled && not_ready_slots != 0) {
+      profile_.not_ready_slots.fetch_add(
+          not_ready_slots, std::memory_order_relaxed);
+      poller_profiles_.at(static_cast<std::size_t>(thread_id))
+          ->not_ready_slots.fetch_add(
+              not_ready_slots, std::memory_order_relaxed);
     }
   }
 
@@ -1545,10 +1859,18 @@ private:
   std::thread heartbeat_thread_;
   std::vector<std::uint64_t> last_seq_;
   std::vector<std::uint64_t> inflight_seq_;
+  // Per (client_id, qp_index) consecutive completion failures, unhealthy flag,
+  // and the response epoch the flag was set on. Each element is touched only by
+  // the polling thread that owns that qp_index.
+  std::vector<int> completion_failures_;
+  std::vector<std::uint8_t> lane_unhealthy_;
+  std::vector<std::uint64_t> unhealthy_response_epoch_;
+  std::atomic<int> injected_completion_failures_{0};
   std::vector<std::unique_ptr<PollerProfile>> poller_profiles_;
   int get_payload_worker_count_ = 0;
   std::vector<std::thread> get_payload_workers_;
   std::vector<std::uint64_t> next_rebuild_check_ns_;
+  std::vector<int> rebuild_poll_backoff_ms_;
   std::mutex get_payload_mu_;
   std::condition_variable get_payload_cv_;
   std::deque<GetPayloadTask> get_payload_tasks_;

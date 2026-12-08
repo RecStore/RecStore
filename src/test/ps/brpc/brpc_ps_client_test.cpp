@@ -65,8 +65,26 @@ void TestFactoryClient() {
   CHECK(client.GetParameter(keys_array, values) == 0);
   CHECK(TensorEq(values, {1, 0, 0, 2, 2, 0, 3, 3, 3}));
 
+  {
+    std::vector<float> flat(9, 0.0f);
+    std::vector<uint8_t> found(3, 0xff);
+    CHECK(client.GetParameterFlatWithFound(
+        keys_array, flat.data(), found.data(), 3, 3));
+    CHECK(found == std::vector<uint8_t>({1, 1, 1}));
+    CHECK(flat == std::vector<float>({1, 0, 0, 2, 2, 0, 3, 3, 3}));
+  }
+
   client.ClearPS();
   CHECK(client.GetParameter(keys_array, values) == 0);
+
+  {
+    std::vector<float> flat(9, -1.0f);
+    std::vector<uint8_t> found(3, 0xff);
+    CHECK(client.GetParameterFlatWithFound(
+        keys_array, flat.data(), found.data(), 3, 3));
+    CHECK(found == std::vector<uint8_t>({0, 0, 0}));
+    CHECK(flat == std::vector<float>(9, 0.0f));
+  }
 
   std::cout << "load fake data" << std::endl;
   CHECK(client.LoadFakeData(100));
@@ -194,6 +212,58 @@ void TestAsyncReadWriteConcurrency() {
   CHECK(client.ClearPS());
 }
 
+void TestLearningRateGuard() {
+  std::cout << "\n=== Testing bRPC Learning Rate Guard ===" << std::endl;
+
+  BRPCParameterClient client("127.0.0.1", kBrpcTestPort0, 1);
+  CHECK(client.InitEmbeddingTable("lr_guard", {128, 4}) >= 0);
+
+  std::vector<uint64_t> keys = {1, 2};
+  std::vector<float> flat(8, 0.1f);
+  base::RecTensor grads(flat.data(), {2, 4});
+  base::ConstArray<uint64_t> keys_array(keys);
+
+  // The test server uses the default SGD learning rate (0.01).
+  CHECK(client.UpdateParameter("lr_guard", keys_array, grads, 0.01f) == 0);
+  CHECK(client.UpdateParameter("lr_guard", keys_array, grads, 0.02f) == -1);
+  // 0 means "not advertised" and keeps the legacy behaviour.
+  CHECK(client.UpdateParameter("lr_guard", keys_array, grads) == 0);
+}
+
+void TestCheckpointRoundTrip() {
+  std::cout << "\n=== Testing bRPC Checkpoint Round Trip ===" << std::endl;
+
+  BRPCParameterClient client("127.0.0.1", kBrpcTestPort0, 1);
+  client.ClearPS();
+
+  std::vector<uint64_t> keys      = {7, 8, 9};
+  std::vector<float> written_flat = {
+      1.5f, -2.0f, 3.25f, 4.0f, 5.5f, -6.0f, -7.25f, 8.0f, 9.5f};
+  auto written   = OwnedEmbedding(3, 3, written_flat);
+  auto retrieved = OwnedEmbedding(3, 3, std::vector<float>(9, -1.0f));
+  base::ConstArray<uint64_t> keys_array(keys);
+  CHECK(client.PutParameter(keys, written));
+
+  const std::string metadata =
+      R"({"checkpoint_id":"brpc-roundtrip-v1",)"
+      R"("identity":{"test":"brpc-checkpoint"}})";
+  const std::string path = "/tmp/recstore-brpc-checkpoint-roundtrip.bin";
+  CHECK(client.SaveCheckpoint(path, metadata));
+
+  // Clear() empties the shard and drops the active identity, so the following
+  // load runs the real restore path instead of the idempotent no-op.
+  CHECK(client.ClearPS());
+  CHECK(client.LoadCheckpoint(path, metadata));
+  CHECK(client.GetParameter(keys_array, retrieved) == 0);
+  CHECK(TensorEq(retrieved, written_flat));
+
+  // A different identity must be rejected once this shard has loaded one.
+  CHECK(!client.LoadCheckpoint(
+      path, R"({"checkpoint_id":"other","identity":{"test":"other"}})"));
+
+  std::cout << "Checkpoint round trip passed." << std::endl;
+}
+
 int main(int argc, char** argv) {
   base::Init(&argc, &argv);
   xmh::Reporter::StartReportThread(2000);
@@ -212,6 +282,8 @@ int main(int argc, char** argv) {
     TestDirectClient();
     TestPrefetch();
     TestAsyncReadWriteConcurrency();
+    TestCheckpointRoundTrip();
+    TestLearningRateGuard();
 
     std::cout << "\nAll bRPC tests passed." << std::endl;
   } catch (const std::exception& e) {

@@ -21,8 +21,9 @@
 #include "ps.pb.h"
 #include "ps/base/base_ps_server.h"
 #include "ps/base/cache_ps_impl.h"
+#include "ps/base/checkpoint_restore_startup.h"
 #include "ps/base/parameters.h"
-#include "recstore_config.h"
+#include "ps/base/shard_endpoint.h"
 #include "src/base/config.h"
 
 #ifdef ENABLE_PERF_REPORT
@@ -158,104 +159,116 @@ private:
 #ifdef ENABLE_PERF_REPORT
     auto start_time = std::chrono::high_resolution_clock::now();
 #endif
-    base::ConstArray<uint64_t> keys_array(request->keys());
-    bool isPerf = request->has_perf() && request->perf();
-    if (isPerf) {
-      xmh::PerfCounter::Record("PS Get Keys", keys_array.Size());
-    }
-    xmh::Timer timer_ps_get_req("PS GetParameter Req");
-    ParameterCompressor compressor(std::numeric_limits<int>::max());
-    std::vector<std::string> blocks;
-    RECSTORE_LOG_EVERY_MS(INFO, 1000)
-        << "[PS] Getting " << keys_array.Size() << " keys";
-    int total_dim = 0;
+    // One engine exception must not kill the whole server process; report it
+    // as an RPC error like the RDMA/local_shm transports do.
+    try {
+      base::ConstArray<uint64_t> keys_array(request->keys());
+      bool isPerf = request->has_perf() && request->perf();
+      if (isPerf) {
+        xmh::PerfCounter::Record("PS Get Keys", keys_array.Size());
+      }
+      xmh::Timer timer_ps_get_req("PS GetParameter Req");
+      ParameterCompressor compressor(std::numeric_limits<int>::max());
+      std::vector<std::string> blocks;
+      RECSTORE_LOG_EVERY_MS(INFO, 1000)
+          << "[PS] Getting " << keys_array.Size() << " keys";
+      int total_dim = 0;
 #ifdef ENABLE_PERF_REPORT
-    auto cache_start_time = std::chrono::high_resolution_clock::now();
+      auto cache_start_time = std::chrono::high_resolution_clock::now();
 #endif
-    std::vector<ParameterPack> packs;
-    packs.reserve(keys_array.Size());
-    cache_ps_->GetParameterRun2Completion(keys_array, packs, 0);
+      std::vector<ParameterPack> packs;
+      packs.reserve(keys_array.Size());
+      cache_ps_->GetParameterRun2Completion(keys_array, packs, 0);
 
-    for (auto& pack : packs) {
-      compressor.AddItem(pack, &blocks);
-      total_dim += pack.dim;
-    }
+      for (auto& pack : packs) {
+        compressor.AddItem(pack, &blocks);
+        total_dim += pack.dim;
+      }
 #ifdef ENABLE_PERF_REPORT
-    auto cache_end_time = std::chrono::high_resolution_clock::now();
-    auto cache_duration =
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            cache_end_time - cache_start_time)
-            .count();
-    double start_us_for_cache =
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            start_time.time_since_epoch())
-            .count();
-    std::string report_id_for_cache =
-        "grpc_server::GetParameter|" +
-        std::to_string(static_cast<uint64_t>(start_us_for_cache));
-    report("embread_stages",
-           report_id_for_cache.c_str(),
-           "cache_lookup_us",
-           static_cast<double>(cache_duration));
-#endif
-
-    compressor.ToBlock(&blocks);
-    CHECK_EQ(blocks.size(), 1);
-    reply->mutable_parameter_value()->swap(blocks[0]);
-    total_get_requests_++;
-    total_get_keys_ += keys_array.Size();
-    total_get_bytes_ += total_dim * sizeof(float);
-
-    if (isPerf) {
-      timer_ps_get_req.end();
-    } else {
-      timer_ps_get_req.destroy();
-    }
-
-#ifdef ENABLE_PERF_REPORT
-    auto end_time = std::chrono::high_resolution_clock::now();
-    double start_us =
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            start_time.time_since_epoch())
-            .count();
-    auto duration =
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            end_time - start_time)
-            .count();
-
-    std::string report_id = "grpc_server::GetParameter|" +
-                            std::to_string(static_cast<uint64_t>(start_us));
-
-    std::string op_latency_key =
-        "EmbRead|" + std::to_string(static_cast<uint64_t>(start_us));
-    report("op_latency",
-           op_latency_key.c_str(),
-           "recserver_us",
-           static_cast<double>(duration));
-
-    report("embread_stages",
-           report_id.c_str(),
-           "duration_us",
-           static_cast<double>(duration));
-
-    report("embread_stages",
-           report_id.c_str(),
-           "request_size",
-           static_cast<double>(keys_array.Size()));
-
-    std::string unique_id =
-        "embread_debug|" + std::to_string(static_cast<uint64_t>(start_us));
-    FlameGraphData grpc_server_data = {
-        "grpc_ps_server::GetParameter",
-        start_us,
-        2, // level
-        static_cast<double>(duration),
-        static_cast<double>(duration)};
-    report_flame_graph(
-        "emb_read_flame_map", unique_id.c_str(), grpc_server_data);
+      auto cache_end_time = std::chrono::high_resolution_clock::now();
+      auto cache_duration =
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              cache_end_time - cache_start_time)
+              .count();
+      double start_us_for_cache =
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              start_time.time_since_epoch())
+              .count();
+      std::string report_id_for_cache =
+          "grpc_server::GetParameter|" +
+          std::to_string(static_cast<uint64_t>(start_us_for_cache));
+      report("embread_stages",
+             report_id_for_cache.c_str(),
+             "cache_lookup_us",
+             static_cast<double>(cache_duration));
 #endif
 
-    return Status::OK;
+      compressor.ToBlock(&blocks);
+      CHECK_EQ(blocks.size(), 1);
+      reply->mutable_parameter_value()->swap(blocks[0]);
+      total_get_requests_++;
+      total_get_keys_ += keys_array.Size();
+      total_get_bytes_ += total_dim * sizeof(float);
+
+      if (isPerf) {
+        timer_ps_get_req.end();
+      } else {
+        timer_ps_get_req.destroy();
+      }
+
+#ifdef ENABLE_PERF_REPORT
+      auto end_time = std::chrono::high_resolution_clock::now();
+      double start_us =
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              start_time.time_since_epoch())
+              .count();
+      auto duration =
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              end_time - start_time)
+              .count();
+
+      std::string report_id = "grpc_server::GetParameter|" +
+                              std::to_string(static_cast<uint64_t>(start_us));
+
+      std::string op_latency_key =
+          "EmbRead|" + std::to_string(static_cast<uint64_t>(start_us));
+      report("op_latency",
+             op_latency_key.c_str(),
+             "recserver_us",
+             static_cast<double>(duration));
+
+      report("embread_stages",
+             report_id.c_str(),
+             "duration_us",
+             static_cast<double>(duration));
+
+      report("embread_stages",
+             report_id.c_str(),
+             "request_size",
+             static_cast<double>(keys_array.Size()));
+
+      std::string unique_id =
+          "embread_debug|" + std::to_string(static_cast<uint64_t>(start_us));
+      FlameGraphData grpc_server_data = {
+          "grpc_ps_server::GetParameter",
+          start_us,
+          2, // level
+          static_cast<double>(duration),
+          static_cast<double>(duration)};
+      report_flame_graph(
+          "emb_read_flame_map", unique_id.c_str(), grpc_server_data);
+#endif
+
+      return Status::OK;
+    } catch (const std::exception& e) {
+      LOG(ERROR) << "[PS] GetParameter failed: " << e.what();
+      reply->Clear();
+      return Status(grpc::StatusCode::INTERNAL, e.what());
+    } catch (...) {
+      LOG(ERROR) << "[PS] GetParameter failed: unknown exception";
+      reply->Clear();
+      return Status(grpc::StatusCode::INTERNAL, "unknown exception");
+    }
   }
 
   Status Command(ServerContext* context,
@@ -290,17 +303,13 @@ private:
         return Status(grpc::StatusCode::INVALID_ARGUMENT,
                       "checkpoint command requires path and metadata");
       }
+      std::string shard_metadata;
+      std::string metadata_error;
+      if (!CachePS::PrepareCheckpointMetadata(
+              request->arg2(0), shard_id_, &shard_metadata, &metadata_error)) {
+        return Status(grpc::StatusCode::INVALID_ARGUMENT, metadata_error);
+      }
       try {
-        nlohmann::json metadata = nlohmann::json::parse(request->arg2(0));
-        if (!metadata.is_object() || !metadata.contains("identity") ||
-            !metadata["identity"].is_object() ||
-            !metadata.contains("checkpoint_id") ||
-            !metadata["checkpoint_id"].is_string()) {
-          return Status(grpc::StatusCode::INVALID_ARGUMENT,
-                        "invalid checkpoint metadata");
-        }
-        metadata["shard_id"]             = shard_id_;
-        const std::string shard_metadata = metadata.dump();
         const bool save = request->command() == PSCommand::SAVE_CHECKPOINT;
         const bool ok =
             save ? cache_ps_->SaveCheckpoint(request->arg1(0), shard_metadata)
@@ -311,8 +320,6 @@ private:
               save ? "checkpoint save failed" : "checkpoint load failed");
         }
         reply->set_reply("ok");
-      } catch (const nlohmann::json::exception& e) {
-        return Status(grpc::StatusCode::INVALID_ARGUMENT, e.what());
       } catch (const std::exception& e) {
         return Status(grpc::StatusCode::FAILED_PRECONDITION, e.what());
       }
@@ -381,9 +388,14 @@ private:
 #ifdef ENABLE_PERF_REPORT
     auto start_time = std::chrono::high_resolution_clock::now();
 #endif
+    const auto& payload = request->parameter_value();
     const ParameterCompressReader* reader =
-        reinterpret_cast<const ParameterCompressReader*>(
-            request->parameter_value().data());
+        reinterpret_cast<const ParameterCompressReader*>(payload.data());
+    if (!reader->Valid(static_cast<int>(payload.size()))) {
+      LOG(ERROR) << "PutParameter invalid payload, size=" << payload.size();
+      return Status(
+          grpc::StatusCode::INVALID_ARGUMENT, "PutParameter invalid payload");
+    }
     int size = reader->item_size();
     LOG(INFO) << "[PS] PutParameter: " << size << " keys";
     uint64_t total_bytes = 0;
@@ -391,7 +403,12 @@ private:
     for (int i = 0; i < size; i++) {
       total_bytes += reader->item(i)->dim * sizeof(float);
     }
-    cache_ps_->PutParameter(reader, 0);
+    try {
+      cache_ps_->PutParameter(reader, 0);
+    } catch (const std::exception& error) {
+      LOG(ERROR) << "PutParameter failed: " << error.what();
+      return Status(grpc::StatusCode::INTERNAL, error.what());
+    }
     LOG(INFO) << "[PS] PutParameter done: " << size << " keys";
     total_put_requests_++;
     total_put_keys_ += size;
@@ -415,6 +432,19 @@ private:
            static_cast<double>(duration));
 #endif
 
+    return Status::OK;
+  }
+
+  Status SparseGradientCommit(
+      ServerContext*,
+      const recstoreps::SparseGradientCommitRequest* request,
+      recstoreps::SparseGradientCommitResponse* reply) override {
+    try {
+      reply->set_committed_step(cache_ps_->SparseGradientCommit(
+          request->table_name(), request->payload(), 0));
+    } catch (const std::exception& error) {
+      reply->set_error(error.what());
+    }
     return Status::OK;
   }
 
@@ -449,7 +479,8 @@ private:
 #ifdef ENABLE_PERF_REPORT
       before_cache_update_time = std::chrono::high_resolution_clock::now();
 #endif
-      success = cache_ps_->UpdateParameter(table_name, reader, 0);
+      success = cache_ps_->UpdateParameter(
+          table_name, reader, 0, request->learning_rate());
 
       RECSTORE_LOG_EVERY_MS(INFO, 2000)
           << "UpdateParameter: table=" << table_name << ", keys=" << size;
@@ -644,6 +675,8 @@ public:
             }
 
             auto cache_ps = std::make_unique<CachePS>(shard_config);
+            recstore::RestoreCheckpointFromServerConfig(
+                cache_ps.get(), shard, config_["cache_ps"]);
             ParameterServiceImpl service(cache_ps.get(), shard);
 
             grpc::EnableDefaultHealthCheckService(true);
@@ -693,8 +726,27 @@ public:
       // Single-server startup
       std::cout << "Starting single parameter server" << std::endl;
       std::string server_address("0.0.0.0:15000");
+      int service_shard_id = 0;
+      try {
+        const auto endpoint = recstore::SelectSingleShardEndpoint(
+            config_["cache_ps"], local_shard_id);
+        if (endpoint.has_value()) {
+          server_address   = recstore::FormatShardEndpoint(*endpoint);
+          service_shard_id = endpoint->shard;
+          std::cout << "Using configured single-shard listen address "
+                    << server_address << std::endl;
+        } else {
+          LOG(WARNING) << "cache_ps.servers is missing; falling back to "
+                       << server_address;
+        }
+      } catch (const std::exception& e) {
+        LOG(FATAL) << "Invalid single-shard listen configuration: " << e.what();
+        return;
+      }
       auto cache_ps = std::make_unique<CachePS>(config_["cache_ps"]);
-      ParameterServiceImpl service(cache_ps.get(), 0);
+      recstore::RestoreCheckpointFromServerConfig(
+          cache_ps.get(), service_shard_id, config_["cache_ps"]);
+      ParameterServiceImpl service(cache_ps.get(), service_shard_id);
 
       std::atomic<bool> metrics_running{true};
       std::thread metrics_thread([&service, &metrics_running]() {

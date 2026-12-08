@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import sys
 from dataclasses import asdict, dataclass, field
@@ -25,38 +24,6 @@ except ImportError:
         cache_capacity: int = 0
         embedding_dim: int = 128
         plugin_config: Dict[str, Any] = field(default_factory=dict)
-
-
-# Model plugins that contribute their own CLI arguments (routed into
-# ``RunConfig.model_args``).  DLRM is built in and needs none; others live in
-# their own ``model_zoo/<Model>/`` package.  Missing packages are skipped so the
-# CLI still works when only a subset of models is present.
-_MODEL_ARG_PLUGIN_MODULES = ()
-
-
-def _import_model_plugin(path: str):
-    """Import a model plugin module, tolerating both the ``model_zoo`` on-path
-    layout (production) and the repo-root layout (tests)."""
-    for candidate in (path, f"model_zoo.{path}"):
-        try:
-            return importlib.import_module(candidate)
-        except ImportError:
-            continue
-    return None
-
-
-def _iter_model_arg_plugins():
-    for path in _MODEL_ARG_PLUGIN_MODULES:
-        module = _import_model_plugin(path)
-        if module is not None:
-            yield module.PLUGIN
-
-
-def _model_arg_dests() -> list[str]:
-    dests: list[str] = []
-    for plugin in _iter_model_arg_plugins():
-        dests.extend(getattr(plugin, "ARG_DESTS", ()))
-    return dests
 
 
 DEFAULT_NUM_EMBEDDINGS_PER_FEATURE = [
@@ -124,10 +91,6 @@ def resolve_num_embeddings_per_feature(
     return cap_default_num_embeddings_per_feature(int(num_embeddings))
 
 
-def format_num_embeddings_per_feature(values: Sequence[int]) -> str:
-    return ",".join(str(int(value)) for value in values)
-
-
 def total_num_embeddings_per_feature(values: Sequence[int]) -> int:
     return sum(int(value) for value in values)
 
@@ -176,7 +139,6 @@ class RunConfig:
     over_arch_layer_sizes: str = "1024,1024,512,256,1"
     # Dense compute model: "dlrm" (default).
     model: str = "dlrm"
-    model_args: dict = field(default_factory=dict)
     backend: str = "recstore"
     nproc: int = 1
     nnodes: int = 1
@@ -186,6 +148,8 @@ class RunConfig:
     single_node_owner_policy: str = "hash_mod_world_size"
     enable_gpu_cache: bool = False
     gpu_cache_capacity: int = 0
+    enable_native_gpu_cache: bool = False
+    native_gpu_cache_capacity: int = 0
     disable_gpu_cache_lookup_bypass: bool = False
     optimization: OptimizationConfig = field(default_factory=OptimizationConfig)
     master_addr: str = "127.0.0.1"
@@ -196,11 +160,19 @@ class RunConfig:
     recstore_index_type: str = "DRAM_EXTENDIBLE_HASH"
     ps_kv_backend: str = "recstore_dram"
     tiered_dram_capacity_multiplier: float = 2.0
+    tiered_cache_policy: str = "clock"
+    tiered_promote_min_misses: int = 0
+    tiered_clock_cost_aware: bool = False
     torchrec_profiler: bool = False
     torchrec_dist_mode: str = "replicated"
     torchrec_memory_mode: str = "hbm"
     torchrec_timing_sync_mode: str = "stage"
     torchrec_align_recstore_init: bool = False
+    validation_state: bool = False
+    report_metrics: bool = False
+    ps_pipeline_early_submit: bool = False
+    ps_pipeline_dependency_split: bool = False
+    dense_cuda_graph: bool = False
     torchrec_profiler_warmup: int = 0
     torchrec_profiler_active: int = 2
     torchrec_profiler_repeat: int = 1
@@ -229,6 +201,9 @@ class RunConfig:
     save_checkpoint: bool = False
     checkpoint_path: str = ""
     checkpoint_all_ranks: bool = False
+    sparse_checkpoint_dir: str = ""
+    sparse_checkpoint_every_steps: int = 0
+    sparse_checkpoint_keep: int = 2
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -280,6 +255,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Number of embedding rows to keep in the RecStore GPU cache.",
     )
     parser.add_argument(
+        "--enable-native-gpu-cache",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable the process-local RecStore GPU cache without BagPipe. "
+            "Single rank only, and mutually exclusive with --enable-gpu-cache. "
+            "Most useful with --read-mode direct; prefetch already materializes "
+            "batches, and direct needs a local_shm slot_buffer_bytes large "
+            "enough for the flat response (e.g. 128 MiB)."
+        ),
+    )
+    parser.add_argument(
+        "--native-gpu-cache-capacity",
+        type=int,
+        default=0,
+        help=(
+            "Resident embedding rows for --enable-native-gpu-cache. "
+            "0 falls back to --gpu-cache-capacity, then 160000."
+        ),
+    )
+    parser.add_argument(
         "--disable-gpu-cache-lookup-bypass",
         action="store_true",
         default=False,
@@ -313,18 +309,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--optimization-cache-capacity",
         type=int,
         default=0,
-        help="GPU cache capacity (number of embedding rows) for plugins that use it.",
+        help="BagPipe GPU cache capacity in sets of 64 embedding rows.",
     )
     parser.add_argument(
         "--optimization-prescan",
         action="store_true",
         default=False,
         help=(
-            "BagPipe: pre-scan the dataset once before training to build the "
-            "complete shared-ID set (oracle prescan). Without it the fallback "
-            "set only covers the first steps and every ID outside it must "
-            "take the cross-rank sparse aggregation path each step."
+            "BagPipe: precompute CPU access plans for a repeatable training "
+            "sequence. GPU parameter storage remains bounded by cache capacity."
         ),
+    )
+    parser.add_argument(
+        "--bagpipe-aggregation", choices=["ps", "collective"], default="ps",
+        help="BagPipe sparse gradient aggregation: PS (phase 2) or trainer collective (phase 1).",
     )
     parser.add_argument("--master-addr", type=str, default="127.0.0.1")
     parser.add_argument("--master-port", type=int, default=29500)
@@ -363,6 +361,32 @@ def build_parser() -> argparse.ArgumentParser:
             "kv_capacity * value_size_bytes * multiplier."
         ),
     )
+    parser.add_argument(
+        "--tiered-cache-policy",
+        type=str,
+        default="clock",
+        help=(
+            "tiering.cache_policy for recstore_tiered: 'LRU' (read cache on), "
+            "'none' (cache-off baseline), or 'clock' (hot-row exchange)."
+        ),
+    )
+    parser.add_argument(
+        "--tiered-promote-min-misses",
+        type=int,
+        default=0,
+        help=(
+            "tiering.promote_min_misses for recstore_tiered: SSD misses needed "
+            "before a row is promoted. 0 keeps the library default."
+        ),
+    )
+    parser.add_argument(
+        "--tiered-clock-cost-aware",
+        action="store_true",
+        help=(
+            "Break heat ties between CLOCK eviction candidates by SSD write "
+            "cost, so clean residents are preferred over dirty ones."
+        ),
+    )
     parser.add_argument("--num-embeddings", type=int, default=200000)
     parser.add_argument(
         "--num-embeddings-per-feature",
@@ -384,12 +408,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--read-mode",
         type=str,
         default="prefetch",
-        choices=["direct", "prefetch", "bagpipe"],
+        choices=["direct", "prefetch", "bagpipe", "ps_pipeline"],
         help=(
-            "Embedding read strategy: direct=sync pull; prefetch=async with "
-            "prefetch_depth window (may observe stale updates); bagpipe=async "
-            "with update-aware stalls (not wired yet)."
+            "Embedding read strategy: direct=sync pull (large flat lookups need "
+            "local_shm slot_buffer_bytes above the default 8 MiB, e.g. 128 MiB "
+            "for a 4096-batch of 26 features); prefetch=async with "
+            "prefetch_depth window (may observe stale updates; it already "
+            "materializes batches, so the native GPU cache is neutral on it); "
+            "bagpipe=async with update-aware stalls; ps_pipeline=cache-free "
+            "reads after global SGD commits."
         ),
+    )
+    parser.add_argument(
+        "--dense-cuda-graph", action="store_true",
+        help="Capture FP32 dense forward/backward for PS pipeline or replicated TorchRec.",
+    )
+    parser.add_argument(
+        "--ps-pipeline-early-submit", action="store_true",
+        help="PS pipeline: submit sparse SGD from the gradient-ready hook.",
+    )
+    parser.add_argument(
+        "--ps-pipeline-dependency-split", action="store_true",
+        help="Two-rank PS pipeline: read next-batch clean rows before current SGD commits.",
     )
     parser.add_argument(
         "--prefetch-depth",
@@ -562,6 +602,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--hps-torch-gpucacheper", type=float, default=1.0)
     parser.add_argument(
+        "--validation-state",
+        action="store_true",
+        help="Export exact local embedding and dense tensors for numerical validation after training.",
+    )
+    parser.add_argument(
+        "--report-metrics",
+        action="store_true",
+        help="Also emit per-step e2e metrics (e2e_step table) through the configured sinks.",
+    )
+    parser.add_argument(
         "--save-checkpoint",
         action="store_true",
         default=False,
@@ -578,6 +628,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Save per-rank checkpoint files (rank0.pt, rank1.pt, ...) in distributed mode.",
+    )
+    parser.add_argument(
+        "--sparse-checkpoint-every-steps",
+        type=int,
+        default=0,
+        help="Rank 0 saves a committed PS (sparse) checkpoint every N steps; requires a multi-node GRPC/BRPC run, 0 disables it.",
+    )
+    parser.add_argument(
+        "--sparse-checkpoint-dir",
+        type=str,
+        default="",
+        help="PS checkpoint root. Defaults to <output_root>/outputs/<run_id>/sparse_checkpoints.",
+    )
+    parser.add_argument(
+        "--sparse-checkpoint-keep",
+        type=int,
+        default=2,
+        help="Committed PS checkpoint versions to keep (default 2).",
     )
     return parser
 
@@ -624,6 +692,7 @@ def parse_config(argv: list[str] | None = None) -> RunConfig:
         # Drop removed fields so older worker JSON still loads.
         raw.pop("enable_single_node_distributed_fast_path", None)
         raw.pop("read_before_update", None)
+        raw.pop("model_args", None)
         raw = _migrate_legacy_optim_fields(raw)
         if isinstance(raw.get("optimization"), dict):
             raw["optimization"] = OptimizationConfig(**raw["optimization"])
@@ -645,15 +714,13 @@ def parse_config(argv: list[str] | None = None) -> RunConfig:
         cache_capacity=int(cfg_kwargs.pop("optimization_cache_capacity", 0)),
         embedding_dim=int(cfg_kwargs.get("embedding_dim", 128)),
         prescan=bool(cfg_kwargs.pop("optimization_prescan", False)),
+        aggregation=str(cfg_kwargs.pop("bagpipe_aggregation", "ps")),
     )
     cfg_kwargs["optimization"] = optimization
 
-    # Route model-specific args into model_args.
-    model_args = {d: cfg_kwargs.pop(d) for d in _model_arg_dests() if d in cfg_kwargs}
     if cfg_kwargs["nproc_per_node"] is None:
         cfg_kwargs["nproc_per_node"] = cfg_kwargs.get("nproc", 1)
     cfg = RunConfig(**cfg_kwargs)
-    cfg.model_args = model_args
     if disable_recstore_fusion:
         cfg.recstore_enable_fusion = False
     if ns.no_start_server:
@@ -672,9 +739,22 @@ def dump_run_config(cfg: RunConfig, path: Path) -> Path:
     return path
 
 
+def validate_dense_cuda_graph(cfg: RunConfig) -> None:
+    if not cfg.dense_cuda_graph:
+        return
+    if cfg.ps_pipeline_early_submit:
+        raise RuntimeError("--dense-cuda-graph cannot combine with --ps-pipeline-early-submit")
+    if cfg.backend == "recstore" and cfg.read_mode.strip().lower() == "ps_pipeline":
+        return
+    if cfg.backend == "torchrec" and cfg.torchrec_dist_mode == "replicated":
+        return
+    raise RuntimeError("--dense-cuda-graph requires RecStore ps_pipeline or replicated TorchRec")
+
+
 def validate_hps_torch_config(cfg: RunConfig) -> None:
     if cfg.backend != "hps_torch":
         return
+    validate_dense_cuda_graph(cfg)
     resolve_num_embeddings_per_feature(cfg.num_embeddings, cfg.num_embeddings_per_feature)
     if cfg.nnodes != 1:
         raise RuntimeError("hps_torch backend currently supports single-node runs only.")
@@ -689,6 +769,7 @@ def validate_hps_torch_config(cfg: RunConfig) -> None:
 def validate_torchrec_config(cfg: RunConfig) -> None:
     if cfg.backend != "torchrec":
         return
+    validate_dense_cuda_graph(cfg)
     resolve_num_embeddings_per_feature(cfg.num_embeddings, cfg.num_embeddings_per_feature)
 
     if cfg.nnodes <= 0:
@@ -716,9 +797,71 @@ def validate_torchrec_config(cfg: RunConfig) -> None:
             raise RuntimeError("fair_remote requires world_size greater than 1.")
 
 
+NATIVE_GPU_CACHE_DEFAULT_CAPACITY = 160_000
+
+
+def resolve_native_gpu_cache_capacity(cfg: RunConfig, world_size: int) -> int:
+    """Resolve the native GPU cache capacity and reject unsupported layouts.
+
+    The native cache is process-local: one rank owns every resident row and
+    invalidates it on write. A second rank would need a cross-rank invalidation
+    protocol, and BagPipe already installs its own cache policy, so both are
+    rejected instead of silently corrupting residency. Returns 0 when the
+    native cache stays off.
+    """
+    if not cfg.enable_native_gpu_cache:
+        return 0
+    bagpipe = (
+        cfg.enable_gpu_cache
+        or cfg.read_mode.strip().lower() == "bagpipe"
+        or cfg.optimization.plugin == "bagpipe"
+    )
+    if bagpipe:
+        raise ValueError(
+            "--enable-native-gpu-cache is mutually exclusive with the BagPipe "
+            "GPU cache (--enable-gpu-cache, --read-mode bagpipe, or "
+            "--optimization-plugin bagpipe)"
+        )
+    if int(world_size) != 1:
+        raise ValueError(
+            "--enable-native-gpu-cache is single-rank only: the native GPU "
+            "cache has no cross-rank invalidation protocol, but "
+            f"world_size={int(world_size)}"
+        )
+    capacity = int(
+        cfg.native_gpu_cache_capacity
+        or cfg.gpu_cache_capacity
+        or NATIVE_GPU_CACHE_DEFAULT_CAPACITY
+    )
+    if capacity <= 0:
+        raise ValueError("--native-gpu-cache-capacity must be positive")
+    return capacity
+
+
 def validate_recstore_config(cfg: RunConfig) -> None:
+    if cfg.ps_pipeline_dependency_split and (
+            cfg.backend != "recstore" or cfg.read_mode.strip().lower() != "ps_pipeline"
+            or cfg.nnodes * cfg.nproc_per_node != 2 or cfg.steps < 1):
+        raise RuntimeError("--ps-pipeline-dependency-split requires RecStore ps_pipeline, world=2, and positive steps")
     if cfg.backend != "recstore":
         return
+    if cfg.sparse_checkpoint_every_steps < 0:
+        raise RuntimeError("--sparse-checkpoint-every-steps must be non-negative.")
+    if cfg.sparse_checkpoint_keep < 1:
+        raise RuntimeError("--sparse-checkpoint-keep must be at least 1.")
+    if cfg.sparse_checkpoint_every_steps > 0:
+        if cfg.nnodes == 1:
+            raise RuntimeError(
+                "--sparse-checkpoint-every-steps requires a real PS: the "
+                "single-node path runs local_shm or hierkv, neither of which "
+                "has a checkpoint command"
+            )
+        if cfg.ps_type.upper() not in {"GRPC", "BRPC"}:
+            raise RuntimeError(
+                "--sparse-checkpoint-every-steps requires --ps-type GRPC or BRPC; "
+                "the RDMA data plane has no checkpoint command"
+            )
+    validate_dense_cuda_graph(cfg)
     resolve_num_embeddings_per_feature(cfg.num_embeddings, cfg.num_embeddings_per_feature)
 
     recstore_profiler_subargs_nondefault = any(
@@ -742,11 +885,18 @@ def validate_recstore_config(cfg: RunConfig) -> None:
     if cfg.node_rank < 0 or cfg.node_rank >= cfg.nnodes:
         raise RuntimeError("--node-rank must be within [0, nnodes).")
     read_mode = str(cfg.read_mode).strip().lower()
-    if read_mode not in {"direct", "prefetch", "bagpipe"}:
+    if read_mode not in {"direct", "prefetch", "bagpipe", "ps_pipeline"}:
         raise RuntimeError(
-            "--read-mode must be one of: direct, prefetch, bagpipe"
+            "--read-mode must be one of: direct, prefetch, bagpipe, ps_pipeline"
         )
     cfg.read_mode = read_mode
+    if cfg.ps_pipeline_early_submit and read_mode != "ps_pipeline":
+        raise RuntimeError("--ps-pipeline-early-submit requires --read-mode ps_pipeline")
+    if read_mode == "ps_pipeline":
+        if cfg.optimization.plugin != "none" or cfg.enable_gpu_cache or cfg.optimization.prescan:
+            raise RuntimeError("--read-mode ps_pipeline requires plugin=none, no GPU cache, and no prescan")
+        if not cfg.recstore_enable_fusion:
+            raise RuntimeError("--read-mode ps_pipeline requires embedding fusion")
     # When read_mode=bagpipe, auto-enable the bagpipe optimization plugin
     # so the runner picks up the BagPipeReadPath + BagPipeSparseSGD path.
     if read_mode == "bagpipe" and cfg.optimization.plugin == "none":
@@ -760,6 +910,12 @@ def validate_recstore_config(cfg: RunConfig) -> None:
             cfg.optimization.lookahead = cfg.prefetch_depth or 4
     # Validate OptimizationConfig
     opt = cfg.optimization
+    if opt.plugin == "bagpipe_planned":
+        raise RuntimeError(
+            "bagpipe_planned has been merged into bagpipe; use "
+            "--read-mode bagpipe --optimization-prescan"
+        )
+    resolve_native_gpu_cache_capacity(cfg, cfg.nnodes * cfg.nproc_per_node)
     if opt.plugin != "none" and opt.lookahead <= 0:
         raise RuntimeError(
             f"--optimization-plugin {opt.plugin!r} requires --optimization-lookahead > 0"
@@ -774,6 +930,14 @@ def validate_recstore_config(cfg: RunConfig) -> None:
         raise RuntimeError("--prefetch-issue-depth must be non-negative")
     if cfg.tiered_dram_capacity_multiplier < 0:
         raise RuntimeError("--tiered-dram-capacity-multiplier must be non-negative")
+    policy = str(cfg.tiered_cache_policy).strip().lower()
+    if policy not in {"lru", "none", "clock"}:
+        raise RuntimeError("--tiered-cache-policy must be 'LRU', 'none', or 'clock'")
+    cfg.tiered_cache_policy = {"lru": "LRU", "none": "none", "clock": "clock"}[policy]
+    if cfg.tiered_promote_min_misses < 0:
+        raise RuntimeError("--tiered-promote-min-misses must be non-negative")
+    if cfg.tiered_clock_cost_aware and cfg.tiered_cache_policy != "clock":
+        raise RuntimeError("--tiered-clock-cost-aware requires --tiered-cache-policy=clock")
     if cfg.nnodes == 1:
         if cfg.single_node_ps_backend not in {"local_shm", "hierkv"}:
             raise RuntimeError(
@@ -833,6 +997,8 @@ def populate_default_paths(cfg: RunConfig) -> None:
         cfg.hps_torch_main_agg_csv = str(outputs_base / "hps_torch_main_agg.csv")
     if not cfg.checkpoint_path:
         cfg.checkpoint_path = str(outputs_base / "checkpoint.pt")
+    if not cfg.sparse_checkpoint_dir:
+        cfg.sparse_checkpoint_dir = str(outputs_base / "sparse_checkpoints")
 
     cfg.recstore_main_csv = str(Path(cfg.recstore_main_csv).resolve())
     cfg.recstore_main_agg_csv = str(Path(cfg.recstore_main_agg_csv).resolve())

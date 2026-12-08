@@ -1,8 +1,14 @@
 #include "optimizer.h"
 #include "ps/local_shm/local_shm_stage_report.h"
+#include "storage/index/dram/extendible_hash.h"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+
+#if defined(__x86_64__) || defined(__i386__)
+#  include <immintrin.h>
+#endif
 
 namespace {
 
@@ -29,6 +35,40 @@ void ValidateFlatUpdateArgs(const base::ConstArray<uint64_t>& keys,
   if (keys.Size() != static_cast<size_t>(num_rows)) {
     throw std::runtime_error("UpdateFlat keys size mismatch");
   }
+}
+
+// Splits one direct sparse update into its stages so the perf report can tell
+// index probing, value-store reads, the in-place write-back, and the
+// missing-row inserts apart. The stage buckets are disjoint.
+void ReportSgdUpdateFlatBreakdown(const BaseKV::UpdateFlatStats& stats,
+                                  const ExtendibleHashInsertCounters& hash) {
+  constexpr double kNsPerUs = 1000.0;
+  recstore::ReportLocalShmStageMetric(
+      "sgd_update_tag_us", stats.tag_ns / kNsPerUs);
+  recstore::ReportLocalShmStageMetric(
+      "sgd_update_batch_get_us", stats.batch_get_ns / kNsPerUs);
+  recstore::ReportLocalShmStageMetric(
+      "sgd_update_index_us", stats.index_lookup_ns / kNsPerUs);
+  recstore::ReportLocalShmStageMetric(
+      "sgd_update_store_read_us", stats.store_read_ns / kNsPerUs);
+  recstore::ReportLocalShmStageMetric(
+      "sgd_update_writeback_us", stats.writeback_ns / kNsPerUs);
+  recstore::ReportLocalShmStageMetric(
+      "sgd_update_missing_write_us", stats.missing_write_ns / kNsPerUs);
+  recstore::ReportLocalShmStageMetric(
+      "sgd_update_miss_alloc_us", stats.missing_alloc_ns / kNsPerUs);
+  recstore::ReportLocalShmStageMetric(
+      "sgd_update_miss_index_us", stats.missing_index_ns / kNsPerUs);
+  recstore::ReportLocalShmStageMetric(
+      "sgd_update_miss_track_us", stats.missing_track_ns / kNsPerUs);
+  recstore::ReportLocalShmStageMetric(
+      "sgd_update_missing_rows", static_cast<double>(stats.missing_rows));
+  recstore::ReportLocalShmStageMetric(
+      "sgd_update_index_inserts", static_cast<double>(hash.insert_calls));
+  recstore::ReportLocalShmStageMetric(
+      "sgd_update_index_splits", static_cast<double>(hash.split_calls));
+  recstore::ReportLocalShmStageMetric(
+      "sgd_update_index_split_us", hash.split_ns / kNsPerUs);
 }
 
 void CheckUpdateKeyTag(
@@ -141,31 +181,26 @@ void SGD::Update(
     CheckUpdateKeyTag(keys[0], it->second->Tag(), table);
   }
 
-  std::vector<base::ConstArray<float>> current_values;
-  it->second->BatchGet(keys, &current_values, tid);
-
-  for (int i = 0; i < size; ++i) {
-    const auto* item = reader->item(i);
-    if (current_values[i].Size() == 0) {
-      // If key not found, we fallback to Put to initialize it
-      std::vector<float> zero_init(item->dim, 0.0f);
-      for (int j = 0; j < item->dim; ++j) {
-        zero_init[j] = -learning_rate_ * item->data()[j];
-      }
-      std::string val_str(
-          (char*)zero_init.data(), zero_init.size() * sizeof(float));
-      it->second->Put(item->key, val_str, tid);
-      continue;
-    }
-
-    float* data = const_cast<float*>(current_values[i].Data());
-    int dim     = std::min(current_values[i].Size(), item->dim);
-
-#pragma omp simd
-    for (int j = 0; j < dim; ++j) {
-      data[j] -= learning_rate_ * item->data()[j];
-    }
+  const int64_t embedding_dim = it->second->EmbeddingDim();
+  if (embedding_dim <= 0) {
+    throw std::runtime_error("SGD requires a positive embedding dimension");
   }
+  if (size == 0)
+    return;
+  std::vector<float> flat_grads(
+      static_cast<size_t>(size) * embedding_dim, 0.0f);
+  for (int i = 0; i < size; ++i) {
+    const auto* item    = reader->item(i);
+    const int64_t count = std::min<int64_t>(embedding_dim, item->dim);
+    std::copy_n(item->data(), count, flat_grads.data() + i * embedding_dim);
+  }
+  // Use the same explicit SSD writeback path as flat transport updates.
+  UpdateFlat(table,
+             base::ConstArray<uint64_t>(keys),
+             flat_grads.data(),
+             size,
+             embedding_dim,
+             tid);
 }
 
 void SGD::UpdateFlat(
@@ -190,12 +225,35 @@ void SGD::UpdateFlat(
     CheckUpdateKeyTag(keys[0], it->second->Tag(), table);
   }
 
+  // Only ask for the sub-stage breakdown when the stage report is actually on;
+  // otherwise the per-update and per-insert clock reads are pure overhead.
+  const bool collect_stats       = recstore::IsLocalShmStageReportEnabled();
   const auto direct_update_start = std::chrono::steady_clock::now();
+  BaseKV::UpdateFlatStats update_stats;
+  ExtendibleHashInsertCounters hash_before;
+  if (collect_stats) {
+    GetExtendibleHashInsertCounters(&hash_before);
+  }
   if (it->second->ApplySgdUpdateFlat(
-          keys, grads, num_rows, embedding_dim, learning_rate_, tid)) {
+          keys,
+          grads,
+          num_rows,
+          embedding_dim,
+          learning_rate_,
+          tid,
+          collect_stats ? &update_stats : nullptr)) {
     recstore::ReportLocalShmStageMetric(
         "sgd_update_direct_us",
         recstore::LocalShmElapsedUs(direct_update_start));
+    if (collect_stats) {
+      ExtendibleHashInsertCounters hash_after;
+      GetExtendibleHashInsertCounters(&hash_after);
+      const ExtendibleHashInsertCounters hash_delta{
+          hash_after.insert_calls - hash_before.insert_calls,
+          hash_after.split_calls - hash_before.split_calls,
+          hash_after.split_ns - hash_before.split_ns};
+      ReportSgdUpdateFlatBreakdown(update_stats, hash_delta);
+    }
     return;
   }
 
@@ -213,10 +271,10 @@ void SGD::UpdateFlat(
     const auto& current   = current_values[static_cast<size_t>(row)];
     if (current.Size() == 0) {
       ++missing_rows;
-      std::vector<float> zero_init(static_cast<size_t>(embedding_dim), 0.0f);
-      for (int64_t col = 0; col < embedding_dim; ++col) {
+      std::vector<float> zero_init(static_cast<size_t>(embedding_dim));
+#pragma omp simd
+      for (int64_t col = 0; col < embedding_dim; ++col)
         zero_init[static_cast<size_t>(col)] = -learning_rate_ * row_grad[col];
-      }
       std::string val_str(reinterpret_cast<char*>(zero_init.data()),
                           zero_init.size() * sizeof(float));
       it->second->Put(keys[static_cast<size_t>(row)], val_str, tid);
@@ -229,9 +287,8 @@ void SGD::UpdateFlat(
 
     float* data = const_cast<float*>(current.Data());
 #pragma omp simd
-    for (int64_t col = 0; col < embedding_dim; ++col) {
+    for (int64_t col = 0; col < embedding_dim; ++col)
       data[col] -= learning_rate_ * row_grad[col];
-    }
   }
   recstore::ReportLocalShmStageMetric(
       "sgd_update_apply_us", recstore::LocalShmElapsedUs(apply_start));
@@ -550,50 +607,62 @@ void RowWiseAdaGrad::UpdateFlat(
   }
 }
 
-namespace {
-
-// The step is stored as a tagged scalar in its own table.  Keep its key away
-// from normal embedding ids (the top 8 bits are reserved for TensorType).
-constexpr uint64_t kAdamWStepKey = (std::numeric_limits<uint64_t>::max() >> 8);
-
-} // namespace
-
 int AdamW::Init(const std::vector<std::string> table_name,
                 const EmbeddingTableConfig& config,
                 BaseKV* base_kv) {
+  // Compute the tags first so an overflowing table_id fails before it claims
+  // anything.
+  const TAG_TYPE param_tag = MakeTensorTag(
+      config.table_id, AdamW::kTensorParameter, AdamW::kTensorsPerTable);
+  const TAG_TYPE first_moment_tag = MakeTensorTag(
+      config.table_id, AdamW::kTensorFirstMoment, AdamW::kTensorsPerTable);
+  const TAG_TYPE second_moment_tag = MakeTensorTag(
+      config.table_id, AdamW::kTensorSecondMoment, AdamW::kTensorsPerTable);
+  const TAG_TYPE step_tag = MakeTensorTag(
+      config.table_id, AdamW::kTensorStep, AdamW::kTensorsPerTable);
+
+  // #400: the tags carry table_id, so two tables only collide when they are
+  // registered under the same backend table_id. Reject that instead of letting
+  // one table overwrite the other's parameter, moments and step.
   for (const auto& name : table_name) {
-    const std::vector<uint64_t> shape = {
-        config.num_embeddings, config.embedding_dim};
-    auto* param_tensor = new SparseTensor();
-    auto mutable_name  = name;
-    auto mutable_shape = shape;
-    param_tensor->init(
-        mutable_name, PARAMETER, PARAMETER, mutable_shape, base_kv);
-    tensor_map_[name] = param_tensor;
-
-    auto* first_moment           = new SparseTensor();
-    const std::string first_name = name + "_adamw_m";
-    auto mutable_first_name      = first_name;
-    first_moment->init(
-        mutable_first_name, MOMENT_1, MOMENT_1, mutable_shape, base_kv);
-    tensor_map_[first_name] = first_moment;
-
-    auto* second_moment           = new SparseTensor();
-    const std::string second_name = name + "_adamw_v";
-    auto mutable_second_name      = second_name;
-    second_moment->init(
-        mutable_second_name, MOMENT_2, MOMENT_2, mutable_shape, base_kv);
-    tensor_map_[second_name] = second_moment;
-
-    auto* step_tensor                = new SparseTensor();
-    const std::string step_name      = name + "_adamw_step";
-    auto mutable_step_name           = step_name;
-    std::vector<uint64_t> step_shape = {1, 1};
-    step_tensor->init(
-        mutable_step_name, MOMENT_1, MOMENT_1, step_shape, base_kv);
-    tensor_map_[step_name] = step_tensor;
+    const auto owner = table_id_owners_.find(config.table_id);
+    if (owner == table_id_owners_.end()) {
+      table_id_owners_.emplace(config.table_id, name);
+    } else if (owner->second != name) {
+      throw std::runtime_error(
+          "AdamW table_id " + std::to_string(config.table_id) +
+          " is already registered as '" + owner->second + "', so '" + name +
+          "' would share its parameter/moment/step keys (RecStore issue #400)");
+    }
   }
-  return static_cast<int>(PARAMETER);
+
+  for (const auto& name : table_name) {
+    std::vector<uint64_t> shape = {config.num_embeddings, config.embedding_dim};
+    InitOrReuseTensor(&tensor_map_, name, PARAMETER, param_tag, shape, base_kv);
+    InitOrReuseTensor(
+        &tensor_map_,
+        name + "_adamw_m",
+        MOMENT_1,
+        first_moment_tag,
+        shape,
+        base_kv);
+    InitOrReuseTensor(
+        &tensor_map_,
+        name + "_adamw_v",
+        MOMENT_2,
+        second_moment_tag,
+        shape,
+        base_kv);
+    std::vector<uint64_t> step_shape = {1, 1};
+    InitOrReuseTensor(
+        &tensor_map_,
+        name + "_adamw_step",
+        MOMENT_1,
+        step_tag,
+        step_shape,
+        base_kv);
+  }
+  return static_cast<int>(param_tag);
 }
 
 void AdamW::Update(
@@ -639,6 +708,108 @@ void AdamW::UpdateFlat(
   UpdateRows(table, keys.Data(), grads, num_rows, embedding_dim, tid);
 }
 
+struct AdamWRowParams {
+  float beta1;
+  float one_minus_beta1;
+  float beta2;
+  float one_minus_beta2;
+  float correction1;
+  float correction2;
+  float decay;
+  float learning_rate;
+  float epsilon;
+};
+
+void AdamWRowUpdateScalar(
+    const float* grads,
+    float* param,
+    float* first,
+    float* second,
+    int64_t dim,
+    const AdamWRowParams& q) {
+  for (int64_t col = 0; col < dim; ++col) {
+    const float grad  = grads[col];
+    first[col]        = q.beta1 * first[col] + q.one_minus_beta1 * grad;
+    second[col]       = q.beta2 * second[col] + q.one_minus_beta2 * grad * grad;
+    const float m_hat = first[col] * q.correction1;
+    const float v_hat = second[col] * q.correction2;
+    param[col]        = q.decay * param[col] -
+                 q.learning_rate * m_hat / (std::sqrt(v_hat) + q.epsilon);
+  }
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+// Default-on AVX2/FMA path. The scalar version stays available for CPUs
+// without AVX2 and for A/B runs via RECSTORE_OPTIMIZER_AVX2=0.
+__attribute__((target("avx2,fma"), noinline)) void AdamWRowUpdateAvx2(
+    const float* grads,
+    float* param,
+    float* first,
+    float* second,
+    int64_t dim,
+    const AdamWRowParams& q) {
+  const __m256 vbeta1       = _mm256_set1_ps(q.beta1);
+  const __m256 vone_minus_1 = _mm256_set1_ps(q.one_minus_beta1);
+  const __m256 vbeta2       = _mm256_set1_ps(q.beta2);
+  const __m256 vone_minus_2 = _mm256_set1_ps(q.one_minus_beta2);
+  const __m256 vcorr1       = _mm256_set1_ps(q.correction1);
+  const __m256 vcorr2       = _mm256_set1_ps(q.correction2);
+  const __m256 vdecay       = _mm256_set1_ps(q.decay);
+  const __m256 vlr          = _mm256_set1_ps(q.learning_rate);
+  const __m256 veps         = _mm256_set1_ps(q.epsilon);
+
+  int64_t col = 0;
+  for (; col + 8 <= dim; col += 8) {
+    const __m256 grad = _mm256_loadu_ps(grads + col);
+    const __m256 p    = _mm256_loadu_ps(param + col);
+    __m256 m1         = _mm256_loadu_ps(first + col);
+    __m256 m2         = _mm256_loadu_ps(second + col);
+    m1 = _mm256_fmadd_ps(vbeta1, m1, _mm256_mul_ps(vone_minus_1, grad));
+    m2 = _mm256_fmadd_ps(
+        vbeta2, m2, _mm256_mul_ps(vone_minus_2, _mm256_mul_ps(grad, grad)));
+    const __m256 m_hat   = _mm256_mul_ps(m1, vcorr1);
+    const __m256 v_hat   = _mm256_mul_ps(m2, vcorr2);
+    const __m256 denom   = _mm256_add_ps(_mm256_sqrt_ps(v_hat), veps);
+    const __m256 updated = _mm256_fmsub_ps(
+        vdecay, p, _mm256_div_ps(_mm256_mul_ps(vlr, m_hat), denom));
+    _mm256_storeu_ps(first + col, m1);
+    _mm256_storeu_ps(second + col, m2);
+    _mm256_storeu_ps(param + col, updated);
+  }
+  for (; col < dim; ++col) {
+    const float grad  = grads[col];
+    first[col]        = q.beta1 * first[col] + q.one_minus_beta1 * grad;
+    second[col]       = q.beta2 * second[col] + q.one_minus_beta2 * grad * grad;
+    const float m_hat = first[col] * q.correction1;
+    const float v_hat = second[col] * q.correction2;
+    param[col]        = q.decay * param[col] -
+                 q.learning_rate * m_hat / (std::sqrt(v_hat) + q.epsilon);
+  }
+}
+#endif
+
+using AdamWRowUpdateFn = void (*)(
+    const float*, float*, float*, float*, int64_t, const AdamWRowParams&);
+
+AdamWRowUpdateFn SelectAdamWRowUpdate() {
+#if defined(__x86_64__) || defined(__i386__)
+  static const AdamWRowUpdateFn selected = [] {
+    const char* disable = std::getenv("RECSTORE_OPTIMIZER_AVX2");
+    if (disable != nullptr && std::strcmp(disable, "0") == 0) {
+      return &AdamWRowUpdateScalar;
+    }
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+      return &AdamWRowUpdateAvx2;
+    }
+    return &AdamWRowUpdateScalar;
+  }();
+  return selected;
+#else
+  return &AdamWRowUpdateScalar;
+#endif
+}
+
 void AdamW::UpdateRows(
     const std::string& table,
     const uint64_t* keys,
@@ -654,9 +825,14 @@ void AdamW::UpdateRows(
       second_it == tensor_map_.end() || step_it == tensor_map_.end()) {
     throw std::runtime_error("AdamW state table not found for table " + table);
   }
+  // Client keys must already name this table; otherwise a mis-tagged update
+  // would write another table's rows into this one's key space.
+  if (num_rows > 0) {
+    CheckUpdateKeyTag(keys[0], param_it->second->Tag(), table);
+  }
 
   std::string step_value;
-  step_it->second->Get(kAdamWStepKey, step_value, tid);
+  step_it->second->Get(AdamW::kStepKey, step_value, tid);
   float step =
       step_value.empty() ? 0.0f : base::ConstArray<float>(step_value).Data()[0];
   step += 1.0f;
@@ -677,6 +853,17 @@ void AdamW::UpdateRows(
   const float decay       = 1.0f - learning_rate_ * weight_decay_;
   const float correction1 = 1.0f / bias1;
   const float correction2 = 1.0f / bias2;
+  const AdamWRowParams row_params{
+      beta1_,
+      1.0f - beta1_,
+      beta2_,
+      1.0f - beta2_,
+      correction1,
+      correction2,
+      decay,
+      learning_rate_,
+      epsilon_};
+  const AdamWRowUpdateFn row_update = SelectAdamWRowUpdate();
   for (int64_t row = 0; row < num_rows; ++row) {
     const auto index      = static_cast<size_t>(row);
     const float* row_grad = grads + row * embedding_dim;
@@ -710,19 +897,12 @@ void AdamW::UpdateRows(
                 second[index].Data() + embedding_dim,
                 moment2.begin());
     }
-    for (int64_t col = 0; col < embedding_dim; ++col) {
-      const float grad = row_grad[col];
-      moment1[static_cast<size_t>(col)] =
-          beta1_ * moment1[static_cast<size_t>(col)] + (1.0f - beta1_) * grad;
-      moment2[static_cast<size_t>(col)] =
-          beta2_ * moment2[static_cast<size_t>(col)] +
-          (1.0f - beta2_) * grad * grad;
-      const float m_hat = moment1[static_cast<size_t>(col)] * correction1;
-      const float v_hat = moment2[static_cast<size_t>(col)] * correction2;
-      param[static_cast<size_t>(col)] =
-          decay * param[static_cast<size_t>(col)] -
-          learning_rate_ * m_hat / (std::sqrt(v_hat) + epsilon_);
-    }
+    row_update(row_grad,
+               param.data(),
+               moment1.data(),
+               moment2.data(),
+               embedding_dim,
+               row_params);
     const std::string param_value(reinterpret_cast<const char*>(param.data()),
                                   param.size() * sizeof(float));
     const std::string first_value(reinterpret_cast<const char*>(moment1.data()),
@@ -736,5 +916,5 @@ void AdamW::UpdateRows(
   }
   const std::string next_step(
       reinterpret_cast<const char*>(&step), sizeof(float));
-  step_it->second->Put(kAdamWStepKey, next_step, tid);
+  step_it->second->Put(AdamW::kStepKey, next_step, tid);
 }

@@ -46,12 +46,6 @@ def repo_root_from_this_file() -> Path:
 
 
 
-def estimate_recstore_kv_capacity(num_embeddings: int, table_count: int = 26) -> int:
-    # Keep the runtime capacity close to the benchmark scale so ps_server
-    # initialization does not reserve the oversized repository default.
-    return max(int(num_embeddings) * int(table_count) * 2, 100_000)
-
-
 def estimate_recstore_kv_capacity_for_tables(
     num_embeddings_per_feature: list[int],
 ) -> int:
@@ -155,6 +149,9 @@ def main(argv: list[str] | None = None) -> int:
                 index_type=cfg.recstore_index_type,
                 ps_kv_backend=cfg.ps_kv_backend,
                 tiered_dram_capacity_multiplier=cfg.tiered_dram_capacity_multiplier,
+                tiered_cache_policy=cfg.tiered_cache_policy,
+                tiered_promote_min_misses=cfg.tiered_promote_min_misses,
+                tiered_clock_cost_aware=cfg.tiered_clock_cost_aware,
             )
         runtime_dir = runtime_dir.resolve()
         runtime_cfg_path = runtime_dir / "recstore_config.json"

@@ -16,14 +16,14 @@ endif()
 add_library(kv_engine
   kv_engine_register.cc
 )
-target_link_libraries(kv_engine PUBLIC base)
+target_link_libraries(kv_engine PUBLIC base Folly::folly)
 if(USE_PMKV MATCHES "ON")
   target_link_libraries(kv_engine PUBLIC ${LIBPMEMKV_LIBRARIES})
 endif()
 
 target_link_libraries(
   kv_engine
-  PUBLIC pet_kv index io_backend
+  PUBLIC pet_kv index io_backend ssd_layout
   # spdk_wrapper
 )
   # INTERFACE pet_kv dash_hash PMHashPCLHT PMHashLevel PMHashClevel PMHashCCEHVM)
@@ -59,10 +59,11 @@ target_link_libraries(
   PUBLIC
     pthread
     base
-    -Wl,--whole-archive
-    kv_engine
-    -Wl,--no-whole-archive
-    ps_common)
+    # kv_engine holds the BaseKV/index/value/allocator factory registrations.
+    # Without a referenced symbol the linker drops the shared library under
+    # --as-needed and every factory lookup fails at runtime.
+    -Wl,--no-as-needed
+    -Wl,--whole-archive kv_engine -Wl,--no-whole-archive)
 target_link_libraries(benchmark_kv_engine PUBLIC OpenMP::OpenMP_CXX)
 if(USE_GPERF_PROFILING)
   target_compile_options(benchmark_kv_engine PRIVATE -fno-omit-frame-pointer)

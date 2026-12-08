@@ -175,10 +175,6 @@ bool BRPCParameterClient::Initialize() { return true; }
 
 int BRPCParameterClient::GetParameter(const base::ConstArray<uint64_t>& keys,
                                       base::RecTensor& values) {
-#ifdef ENABLE_PERF_REPORT
-  auto start_time = std::chrono::high_resolution_clock::now();
-#endif
-
   if (!recstore::IsFloatEmbeddingValues(
           values, static_cast<int64_t>(keys.Size()))) {
     return -1;
@@ -186,12 +182,46 @@ int BRPCParameterClient::GetParameter(const base::ConstArray<uint64_t>& keys,
   if (keys.Size() == 0) {
     return 0;
   }
-  const int64_t D = values.shape(1);
-  float* dst      = values.data_as<float>();
+  return GetParameterImpl(
+      keys, values.data_as<float>(), values.shape(1), nullptr);
+}
+
+bool BRPCParameterClient::GetParameterFlatWithFound(
+    const base::ConstArray<uint64_t>& keys,
+    float* values,
+    uint8_t* found,
+    int64_t num_rows,
+    int64_t embedding_dim) {
+  if (values == nullptr || found == nullptr || embedding_dim <= 0) {
+    return false;
+  }
+  if (num_rows != static_cast<int64_t>(keys.Size())) {
+    return false;
+  }
+  if (num_rows == 0) {
+    return true;
+  }
+  std::memset(found, 0, static_cast<size_t>(num_rows));
+  return GetParameterImpl(keys, values, embedding_dim, found) == 0;
+}
+
+int BRPCParameterClient::GetParameterImpl(
+    const base::ConstArray<uint64_t>& keys,
+    float* dst,
+    int64_t embedding_dim,
+    uint8_t* found) {
+#ifdef ENABLE_PERF_REPORT
+  auto start_time = std::chrono::high_resolution_clock::now();
+#endif
+
+  const int64_t D = embedding_dim;
   std::memset(dst, 0, keys.Size() * static_cast<size_t>(D) * sizeof(float));
 
   if (FLAGS_parameter_client_random_init_brpc) {
     std::fill(dst, dst + keys.Size() * static_cast<size_t>(D), 0.1f);
+    if (found != nullptr) {
+      std::fill(found, found + keys.Size(), static_cast<uint8_t>(1));
+    }
     return 0;
   }
 
@@ -306,7 +336,7 @@ int BRPCParameterClient::GetParameter(const base::ConstArray<uint64_t>& keys,
       return -1;
     }
 
-    CopyCompressItemsToFlat(parameters, dst, D, row_offset);
+    CopyCompressItemsToFlat(parameters, dst, D, row_offset, found);
     row_offset += static_cast<size_t>(key_size);
   }
 
@@ -611,6 +641,48 @@ bool BRPCParameterClient::LoadCkpt(
   return true;
 }
 
+bool BRPCParameterClient::SaveCheckpoint(const std::string& path,
+                                         const std::string& metadata) {
+  return Checkpoint(path, metadata, true);
+}
+
+bool BRPCParameterClient::LoadCheckpoint(const std::string& path,
+                                         const std::string& metadata) {
+  return Checkpoint(path, metadata, false);
+}
+
+bool BRPCParameterClient::Checkpoint(
+    const std::string& path, const std::string& metadata, bool save) {
+  if (path.empty() || metadata.empty()) {
+    LOG(ERROR) << "Checkpoint path and metadata must be non-empty";
+    return false;
+  }
+  CommandRequest request;
+  CommandResponse response;
+  request.set_command(
+      save ? PSCommand::SAVE_CHECKPOINT : PSCommand::LOAD_CHECKPOINT);
+  request.add_arg1(path);
+  request.add_arg2(metadata);
+
+  brpc::Controller cntl;
+  // A full dump of a large table takes far longer than the default 5s RPC
+  // budget; mirror the gRPC client's 600s checkpoint deadline.
+  cntl.set_timeout_ms(600000);
+  recstoreps_brpc::ParameterService_Stub stub(channel_.get());
+  stub.Command(&cntl, &request, &response, nullptr);
+
+  if (cntl.Failed()) {
+    LOG(ERROR) << "bRPC checkpoint " << (save ? "save" : "load")
+               << " failed: " << cntl.ErrorText();
+    return false;
+  }
+  if (response.reply() != "ok") {
+    LOG(ERROR) << "bRPC checkpoint unexpected reply: " << response.reply();
+    return false;
+  }
+  return true;
+}
+
 bool BRPCParameterClient::PutParameter(const std::vector<uint64_t>& keys,
                                        const base::RecTensor& values) {
 #ifdef ENABLE_PERF_REPORT
@@ -683,15 +755,21 @@ void BRPCParameterClient::Command(recstore::PSCommand command) {
   case recstore::PSCommand::DUMP_FAKE_DATA: {
     DumpFakeData(4096);
   } break;
+  case recstore::PSCommand::SAVE_CHECKPOINT:
+  case recstore::PSCommand::LOAD_CHECKPOINT:
+    LOG(ERROR) << "bRPC backend does not support checkpoint commands";
+    break;
   default:
     LOG(ERROR) << "Unknown PS command: " << static_cast<int>(command);
     break;
   }
 }
 
-int BRPCParameterClient::UpdateParameter(const std::string& table_name,
-                                         const base::ConstArray<uint64_t>& keys,
-                                         const base::RecTensor& grads) {
+int BRPCParameterClient::UpdateParameter(
+    const std::string& table_name,
+    const base::ConstArray<uint64_t>& keys,
+    const base::RecTensor& grads,
+    float learning_rate) {
 #ifdef ENABLE_PERF_REPORT
   auto start_time         = std::chrono::high_resolution_clock::now();
   const uint64_t trace_id = recstore::g_trace_id;
@@ -722,6 +800,7 @@ int BRPCParameterClient::UpdateParameter(const std::string& table_name,
   UpdateParameterRequest request;
   UpdateParameterResponse response;
   request.set_table_name(table_name);
+  request.set_learning_rate(learning_rate);
 
   brpc::Controller cntl;
 #ifdef ENABLE_PERF_REPORT
@@ -821,4 +900,21 @@ int BRPCParameterClient::InitEmbeddingTable(
 #endif
 
   return response.success() ? response.tag() : -1;
+}
+
+int64_t BRPCParameterClient::ExchangeSparseGradientCommit(
+    const std::string& table, const std::string& payload) {
+  recstoreps_brpc::SparseGradientCommitRequest request;
+  recstoreps_brpc::SparseGradientCommitResponse response;
+  request.set_table_name(table);
+  request.set_payload(payload);
+  brpc::Controller controller;
+  recstoreps_brpc::ParameterService_Stub stub(channel_.get());
+  stub.SparseGradientCommit(&controller, &request, &response, nullptr);
+  if (controller.Failed() || !response.error().empty()) {
+    throw std::runtime_error(
+        "SparseGradientCommit: " +
+        (controller.Failed() ? controller.ErrorText() : response.error()));
+  }
+  return response.committed_step();
 }

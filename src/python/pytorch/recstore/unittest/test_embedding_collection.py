@@ -66,7 +66,7 @@ class _FakeKVClient:
             return torch.empty((0, self.embedding_dim), dtype=torch.float32)
         return torch.stack(rows, dim=0)
 
-    def update_async(self, name, ids, grads):
+    def update_async(self, name, ids, grads, learning_rate=0.0):
         handle = self._next_handle
         self._next_handle += 1
         self.update_async_calls.append(
@@ -209,11 +209,14 @@ class TestRecStoreEmbeddingCollection(unittest.TestCase):
         )
         self.assertTrue(torch.equal(out["f1"].lengths(), torch.tensor([2], dtype=torch.int32)))
         self.assertTrue(torch.equal(out["f2"].lengths(), torch.tensor([1], dtype=torch.int32)))
-        self.assertEqual(len(fake.pull_calls), 2)
+        self.assertEqual(len(fake.pull_calls), 1)
         self.assertEqual(fake.pull_calls[0][0], "t0")
-        self.assertTrue(torch.equal(fake.pull_calls[0][1], torch.tensor([1, 2], dtype=torch.int64)))
-        self.assertEqual(fake.pull_calls[1][0], "t0")
-        self.assertTrue(torch.equal(fake.pull_calls[1][1], torch.tensor([19], dtype=torch.int64)))
+        self.assertTrue(
+            torch.equal(
+                fake.pull_calls[0][1],
+                torch.tensor([1, 2, 19], dtype=torch.int64),
+            )
+        )
         self.assertEqual(len(fake.init_data_calls), 2)
         self.assertFalse(fake.init_data_calls[0]["initialize_values"])
         self.assertFalse(fake.init_data_calls[1]["initialize_values"])
@@ -429,6 +432,284 @@ class TestRecStoreEmbeddingCollection(unittest.TestCase):
         self.assertEqual(fake.register_tensor_meta_calls[0]["name"], "t0")
         self.assertEqual(fake.register_tensor_meta_calls[0]["shape"], (8, 4))
         self.assertEqual(fake.init_embedding_table_calls, [("t0", 8, 4)])
+
+    def test_fused_forward_single_dedup_pull_matches_per_feature_values(self):
+        fake = _FakeKVClient()
+        ec = RecStoreEmbeddingCollection(
+            [
+                {
+                    "name": "t0",
+                    "embedding_dim": 4,
+                    "num_embeddings": 8,
+                    "feature_names": ["f1", "f2"],
+                }
+            ],
+            kv_client=fake,
+            enable_fusion=True,
+            fusion_k=4,
+        )
+        fake.set_rows(
+            torch.tensor([1, 2, 3], dtype=torch.int64),
+            torch.tensor(
+                [
+                    [1.0, 1.1, 1.2, 1.3],
+                    [2.0, 2.1, 2.2, 2.3],
+                    [3.0, 3.1, 3.2, 3.3],
+                ],
+                dtype=torch.float32,
+            ),
+        )
+        features = _FakeKeyedJaggedTensor(
+            {
+                "f1": _FakeJaggedTensor(
+                    torch.tensor([1, 1, 2], dtype=torch.int64),
+                    torch.tensor([2, 1], dtype=torch.int32),
+                ),
+                "f2": _FakeJaggedTensor(
+                    torch.tensor([1, 3], dtype=torch.int64),
+                    torch.tensor([2], dtype=torch.int32),
+                ),
+            }
+        )
+
+        out = ec(features)
+
+        self.assertEqual(len(fake.pull_calls), 1)
+        self.assertEqual(fake.pull_calls[0][0], "t0")
+        self.assertTrue(
+            torch.equal(
+                fake.pull_calls[0][1],
+                torch.tensor([1, 2, 3], dtype=torch.int64),
+            )
+        )
+        # Forward values are identical to pulling each feature separately.
+        self.assertTrue(
+            torch.equal(
+                out["f1"].values(),
+                fake.pull("t0", torch.tensor([1, 1, 2], dtype=torch.int64)),
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                out["f2"].values(),
+                fake.pull("t0", torch.tensor([1, 3], dtype=torch.int64)),
+            )
+        )
+        self.assertTrue(
+            torch.equal(out["f1"].lengths(), torch.tensor([2, 1], dtype=torch.int32))
+        )
+        self.assertTrue(
+            torch.equal(out["f2"].lengths(), torch.tensor([2], dtype=torch.int32))
+        )
+
+        grad_f1 = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+        grad_f2 = torch.arange(8, dtype=torch.float32).reshape(2, 4) + 100.0
+        out["f1"].values().backward(grad_f1)
+        out["f2"].values().backward(grad_f2)
+
+        self.assertEqual(len(ec._trace), 2)
+        self.assertEqual(ec._trace[0]["name"], "t0")
+        self.assertTrue(
+            torch.equal(
+                ec._trace[0]["ids"],
+                torch.tensor([1, 1, 2], dtype=torch.int64),
+            )
+        )
+        self.assertTrue(torch.equal(ec._trace[0]["grads"], grad_f1))
+        self.assertEqual(ec._trace[1]["name"], "t0")
+        self.assertTrue(
+            torch.equal(
+                ec._trace[1]["ids"],
+                torch.tensor([1, 3], dtype=torch.int64),
+            )
+        )
+        self.assertTrue(torch.equal(ec._trace[1]["grads"], grad_f2))
+
+    def test_fused_forward_keeps_empty_feature_fallback(self):
+        fake = _FakeKVClient()
+        ec = RecStoreEmbeddingCollection(
+            [
+                {
+                    "name": "t0",
+                    "embedding_dim": 4,
+                    "num_embeddings": 8,
+                    "feature_names": ["f1", "f2"],
+                }
+            ],
+            kv_client=fake,
+            enable_fusion=True,
+            fusion_k=4,
+        )
+        fake.set_rows(
+            torch.tensor([1], dtype=torch.int64),
+            torch.tensor([[1.0, 1.1, 1.2, 1.3]], dtype=torch.float32),
+        )
+        features = _FakeKeyedJaggedTensor(
+            {
+                "f1": _FakeJaggedTensor(
+                    torch.empty((0,), dtype=torch.int64),
+                    torch.tensor([0], dtype=torch.int32),
+                ),
+                "f2": _FakeJaggedTensor(
+                    torch.tensor([1], dtype=torch.int64),
+                    torch.tensor([1], dtype=torch.int32),
+                ),
+            }
+        )
+
+        out = ec(features)
+
+        self.assertEqual(len(fake.pull_calls), 1)
+        self.assertTrue(
+            torch.equal(
+                fake.pull_calls[0][1],
+                torch.tensor([1], dtype=torch.int64),
+            )
+        )
+        self.assertEqual(tuple(out["f1"].values().shape), (0, 4))
+        self.assertTrue(
+            torch.equal(
+                out["f2"].values(),
+                torch.tensor([[1.0, 1.1, 1.2, 1.3]], dtype=torch.float32),
+            )
+        )
+
+    def test_fused_forward_dedupes_single_non_empty_feature(self):
+        fake = _FakeKVClient()
+        ec = RecStoreEmbeddingCollection(
+            [
+                {
+                    "name": "t0",
+                    "embedding_dim": 4,
+                    "num_embeddings": 8,
+                    "feature_names": ["f1", "f2"],
+                }
+            ],
+            kv_client=fake,
+            enable_fusion=True,
+            fusion_k=4,
+        )
+        fake.set_rows(
+            torch.tensor([1, 2], dtype=torch.int64),
+            torch.tensor(
+                [
+                    [1.0, 1.1, 1.2, 1.3],
+                    [2.0, 2.1, 2.2, 2.3],
+                ],
+                dtype=torch.float32,
+            ),
+        )
+        features = _FakeKeyedJaggedTensor(
+            {
+                "f1": _FakeJaggedTensor(
+                    torch.empty((0,), dtype=torch.int64),
+                    torch.tensor([0], dtype=torch.int32),
+                ),
+                "f2": _FakeJaggedTensor(
+                    torch.tensor([2, 1, 2, 1], dtype=torch.int64),
+                    torch.tensor([4], dtype=torch.int32),
+                ),
+            }
+        )
+
+        out = ec(features)
+
+        self.assertEqual(len(fake.pull_calls), 1)
+        self.assertTrue(
+            torch.equal(
+                fake.pull_calls[0][1],
+                torch.tensor([1, 2], dtype=torch.int64),
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                out["f2"].values(),
+                fake.pull("t0", torch.tensor([2, 1, 2, 1], dtype=torch.int64)),
+            )
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_fused_forward_cuda_transfers_unique_rows_before_expanding(self):
+        fake = _FakeKVClient()
+        ec = RecStoreEmbeddingCollection(
+            [
+                {
+                    "name": "t0",
+                    "embedding_dim": 4,
+                    "num_embeddings": 8,
+                    "feature_names": ["f1", "f2"],
+                }
+            ],
+            kv_client=fake,
+            enable_fusion=True,
+            fusion_k=4,
+        )
+        fake.set_rows(
+            torch.tensor([1, 2, 3], dtype=torch.int64),
+            torch.tensor(
+                [
+                    [1.0, 1.1, 1.2, 1.3],
+                    [2.0, 2.1, 2.2, 2.3],
+                    [3.0, 3.1, 3.2, 3.3],
+                ],
+                dtype=torch.float32,
+            ),
+        )
+        device = torch.device("cuda")
+        features = _FakeKeyedJaggedTensor(
+            {
+                "f1": _FakeJaggedTensor(
+                    torch.tensor([1, 1, 2], dtype=torch.int64, device=device),
+                    torch.tensor([3], dtype=torch.int32, device=device),
+                ),
+                "f2": _FakeJaggedTensor(
+                    torch.tensor([2, 3, 1, 3], dtype=torch.int64, device=device),
+                    torch.tensor([4], dtype=torch.int32, device=device),
+                ),
+            }
+        )
+
+        # Spy on Tensor.to to verify unique rows (3 rows) are moved to CUDA once
+        # rather than expanding on CPU and copying 7 rows across features.
+        orig_to = torch.Tensor.to
+        h2d_row_counts: list[int] = []
+        d2h_calls = 0
+
+        def _spy_to(self_tensor, *args, **kwargs):
+            nonlocal d2h_calls
+            out_tensor = orig_to(self_tensor, *args, **kwargs)
+            if self_tensor.device.type == "cpu" and out_tensor.device.type == "cuda":
+                if self_tensor.dtype == torch.float32 and self_tensor.ndim == 2:
+                    h2d_row_counts.append(int(self_tensor.size(0)))
+            elif self_tensor.device.type == "cuda" and out_tensor.device.type == "cpu":
+                d2h_calls += 1
+            return out_tensor
+
+        try:
+            torch.Tensor.to = _spy_to
+            out = ec(features)
+        finally:
+            torch.Tensor.to = orig_to
+
+        self.assertEqual(len(fake.pull_calls), 1)
+        self.assertEqual(out["f1"].values().device.type, "cuda")
+        self.assertEqual(out["f2"].values().device.type, "cuda")
+        self.assertEqual(h2d_row_counts, [3])
+        # Only one D2H inside _FakeKVClient.pull (unique_ids -> cpu); zero D2H
+        # for inverse slices.
+        self.assertLessEqual(d2h_calls, 1)
+        self.assertTrue(
+            torch.equal(
+                out["f1"].values().cpu(),
+                fake.pull("t0", torch.tensor([1, 1, 2], dtype=torch.int64)),
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                out["f2"].values().cpu(),
+                fake.pull("t0", torch.tensor([2, 3, 1, 3], dtype=torch.int64)),
+            )
+        )
 
 
 if __name__ == "__main__":

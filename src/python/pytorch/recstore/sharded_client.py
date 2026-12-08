@@ -3,11 +3,13 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import json
+import os
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+import numpy as np
 import torch
 
 _LOCAL_FAST_PATH_BACKENDS = {"local_shm", "hierkv"}
@@ -144,6 +146,42 @@ def _city_hash64_of_uint64(key: int) -> int:
     return int(city_hash64(raw, len(raw)))
 
 
+_CITYHASH_K2 = np.uint64(0x9AE16A3B2F90404F)
+
+
+def _rotate_right_u64(value: np.ndarray, shift: int) -> np.ndarray:
+    shift_value = np.uint64(shift)
+    return (value >> shift_value) | (value << np.uint64(64 - shift))
+
+
+def _hash_len_16_u64(
+    u: np.ndarray, v: np.ndarray, mul: np.uint64
+) -> np.ndarray:
+    a = (u ^ v) * mul
+    a ^= a >> np.uint64(47)
+    b = (v ^ a) * mul
+    b ^= b >> np.uint64(47)
+    b *= mul
+    return b
+
+
+def _city_hash64_uint64_array(keys_u64: np.ndarray) -> np.ndarray:
+    """Vectorized CityHash64 for 8-byte keys.
+
+    Mirrors ``HashLen0to16(s, 8)`` from third_party/cityhash/src/city.cc.
+    NumPy uint64 arithmetic wraps modulo 2**64, matching C++ ``uint64_t``.
+    """
+    keys = np.ascontiguousarray(keys_u64, dtype=np.uint64)
+    with np.errstate(over="ignore"):
+        # mul = k2 + 8 * 2; a = Fetch64(s) + k2; b = Fetch64(s) (len == 8).
+        mul = _CITYHASH_K2 + np.uint64(16)
+        a = keys + _CITYHASH_K2
+        b = keys
+        c = _rotate_right_u64(b, 37) * mul + a
+        d = (_rotate_right_u64(a, 25) + b) * mul
+        return _hash_len_16_u64(c, d, mul)
+
+
 class ShardedRecstoreClient:
     def __init__(self, client, runtime_dir: Path) -> None:
         cfg = _load_runtime_config(runtime_dir)
@@ -232,18 +270,67 @@ class ShardedRecstoreClient:
     def activate_shard(self, shard: int) -> None:
         self._activate_shard(shard)
 
-    def _group_indices(self, keys: torch.Tensor) -> list[tuple[int, torch.Tensor]]:
-        shard_to_indices: dict[int, list[int]] = {}
-        shard_order: list[int] = []
-        for idx, key in enumerate(keys.tolist()):
-            shard = self._shard_for_key(int(key))
-            if shard not in shard_to_indices:
-                shard_to_indices[shard] = []
-                shard_order.append(shard)
-            shard_to_indices[shard].append(idx)
+    def _shard_index_arrays(
+        self, keys: torch.Tensor
+    ) -> list[tuple[int, np.ndarray]]:
+        """Return (shard, ascending index array) groups for ``keys``.
+
+        Shards are ordered by first appearance in ``keys`` and each index
+        array is ascending, matching the reference per-key grouping.
+        """
+        num_keys = int(keys.numel())
+        if num_keys == 0:
+            return []
+        if self._num_shards <= 1:
+            return [(0, np.arange(num_keys, dtype=np.int64))]
+        keys_cpu = keys.detach()
+        if keys_cpu.device.type != "cpu":
+            keys_cpu = keys_cpu.to("cpu")
+        keys_np = keys_cpu.contiguous().numpy()
+        if self._hash_method == "simple_mod":
+            # np.remainder uses floor semantics like Python's int % int.
+            if keys_np.dtype.kind == "u":
+                shards = np.remainder(
+                    keys_np.astype(np.uint64, copy=False),
+                    np.uint64(self._num_shards),
+                ).astype(np.int64)
+            else:
+                shards = np.remainder(
+                    keys_np.astype(np.int64, copy=False),
+                    np.int64(self._num_shards),
+                )
+        else:
+            if keys_np.dtype.kind == "u":
+                keys_u64 = keys_np.astype(np.uint64, copy=False)
+            else:
+                keys_u64 = keys_np.astype(np.int64, copy=False).view(np.uint64)
+            hashes = _city_hash64_uint64_array(keys_u64)
+            shards = (hashes % np.uint64(self._num_shards)).astype(np.int64)
+        # Stable sort keeps original index order inside each shard.
+        order = np.argsort(shards, kind="stable")
+        sorted_shards = shards[order]
+        is_group_start = np.empty(sorted_shards.size, dtype=bool)
+        is_group_start[0] = True
+        np.not_equal(
+            sorted_shards[1:], sorted_shards[:-1], out=is_group_start[1:]
+        )
+        starts = np.flatnonzero(is_group_start)
+        ends = np.append(starts[1:], sorted_shards.size)
+        group_shards = sorted_shards[starts]
+        # Reorder the sorted groups by each shard's first appearance.
         return [
-            (shard, torch.tensor(indices, dtype=torch.long))
-            for shard, indices in ((shard, shard_to_indices[shard]) for shard in shard_order)
+            (int(group_shards[pos]), order[starts[pos]:ends[pos]])
+            for pos in np.argsort(order[starts], kind="stable")
+        ]
+
+    def _group_indices(self, keys: torch.Tensor) -> list[tuple[int, torch.Tensor]]:
+        if keys.numel() == 0:
+            return []
+        if self._num_shards <= 1:
+            return [(0, torch.arange(int(keys.numel()), dtype=torch.long))]
+        return [
+            (shard, torch.from_numpy(indices))
+            for shard, indices in self._shard_index_arrays(keys)
         ]
 
     def _normalize_ids(self, ids: torch.Tensor, *, keep_device: bool = False) -> torch.Tensor:
@@ -314,18 +401,9 @@ class ShardedRecstoreClient:
         keep_key_device: bool = False,
     ) -> list[tuple[int, torch.Tensor, torch.Tensor]]:
         ids_cpu = self._normalize_ids(keys)
-        shard_to_indices: dict[int, list[int]] = {}
-        shard_order: list[int] = []
-        for idx, key in enumerate(ids_cpu.tolist()):
-            shard = self._shard_for_key(int(key))
-            if shard not in shard_to_indices:
-                shard_to_indices[shard] = []
-                shard_order.append(shard)
-            shard_to_indices[shard].append(idx)
         grouped: list[tuple[int, torch.Tensor, torch.Tensor]] = []
-        for shard in shard_order:
-            indices = shard_to_indices[shard]
-            index_tensor = torch.tensor(indices, dtype=torch.long)
+        for shard, indices in self._shard_index_arrays(ids_cpu):
+            index_tensor = torch.from_numpy(indices)
             key_source = keys if keep_key_device else ids_cpu
             if keep_key_device and key_source.device.type != "cpu":
                 index_for_source = index_tensor.to(key_source.device)
@@ -880,7 +958,13 @@ class ShardedRecstoreClient:
             "lookup_values_h2d_enqueue_ms": float(values[6]),
         }
 
-    def local_update_flat(self, name: str, ids: torch.Tensor, grads: torch.Tensor) -> None:
+    def local_update_flat(
+        self,
+        name: str,
+        ids: torch.Tensor,
+        grads: torch.Tensor,
+        learning_rate: float = 0.0,
+    ) -> None:
         if name not in self._tensor_meta:
             raise RuntimeError(f"Tensor '{name}' has not been initialized.")
         self._require_active_shard("local_update_flat")
@@ -897,7 +981,9 @@ class ShardedRecstoreClient:
             raise ValueError(
                 f"grads second dimension must match embedding dim {embedding_dim} for tensor '{name}'"
             )
-        self._client.ops.local_update_flat(name, normalized_ids, normalized_grads)
+        self._client.ops.local_update_flat(
+            name, normalized_ids, normalized_grads, float(learning_rate)
+        )
         if normalized_ids.device.type == "cpu":
             self._clear_gpu_cache_if_available()
 
@@ -915,9 +1001,40 @@ class ShardedRecstoreClient:
             "local_update_shm_call_ms": float(values[3]),
             "local_update_backend_call_ms": float(values[3]),
             "local_update_stage_wait_ms": float(values[4]) if len(values) > 4 else 0.0,
+            "local_update_slot_acquire_ms": (
+                float(values[5]) if len(values) > 9 else 0.0
+            ),
+            "local_update_copy_enqueue_ms": (
+                float(values[6]) if len(values) > 9 else 0.0
+            ),
+            "local_update_wait_ms": float(values[7]) if len(values) > 9 else 0.0,
+            "local_update_server_queue_wait_ms": (
+                float(values[8]) if len(values) > 9 else 0.0
+            ),
+            "local_update_server_backend_ms": (
+                float(values[9]) if len(values) > 9 else 0.0
+            ),
         }
 
-    def emb_update_table(self, table_name: str, keys: torch.Tensor, grads: torch.Tensor) -> None:
+    def sparse_gradient_commit_async(self, name, ids, grads, **kwargs):
+        if not (self._uses_native_distributed_backend() or self._num_shards == 1
+                or self.is_shared_local_shm_table()):
+            raise RuntimeError("BagPipe requires native PS routing or a shared SHM table")
+        return self._client.sparse_gradient_commit_async(name, ids, grads, **kwargs)
+
+    def sparse_gradient_commit_wait(self, handle):
+        self._client.sparse_gradient_commit_wait(handle)
+
+    def sparse_gradient_commit_close(self, name, **kwargs):
+        self._client.sparse_gradient_commit_close(name, **kwargs)
+
+    def emb_update_table(
+        self,
+        table_name: str,
+        keys: torch.Tensor,
+        grads: torch.Tensor,
+        learning_rate: float = 0.0,
+    ) -> None:
         if keys.numel() == 0:
             return
         if self._uses_native_distributed_backend():
@@ -925,13 +1042,16 @@ class ShardedRecstoreClient:
                 table_name,
                 self._normalize_ids(keys),
                 self._normalize_grads(grads),
+                float(learning_rate),
             )
             return
         for shard, index_tensor in self._group_indices(keys):
             self._activate_shard(shard)
             shard_keys = keys.index_select(0, index_tensor).contiguous()
             shard_grads = grads.index_select(0, index_tensor).contiguous()
-            self._client.emb_update_table(table_name, shard_keys, shard_grads)
+            self._client.emb_update_table(
+                table_name, shard_keys, shard_grads, float(learning_rate)
+            )
 
     def emb_write_values(self, name: str, ids: torch.Tensor, values: torch.Tensor) -> None:
         """Write (set) embedding values directly to the PS for a subset of
@@ -1133,7 +1253,13 @@ class ShardedRecstoreClient:
             out = out.to(device)
         return out
 
-    def update_async(self, name: str, ids: torch.Tensor, grads: torch.Tensor) -> int:
+    def update_async(
+        self,
+        name: str,
+        ids: torch.Tensor,
+        grads: torch.Tensor,
+        learning_rate: float = 0.0,
+    ) -> int:
         if name not in self._tensor_meta:
             raise RuntimeError(f"Tensor {name} has not been initialized.")
         normalized_ids = self._normalize_ids(ids, keep_device=True)
@@ -1142,14 +1268,21 @@ class ShardedRecstoreClient:
             raise RuntimeError("ids and grads must have the same number of rows for update_async")
         handle = self._next_async_handle
         self._next_async_handle += 1
-        self._pending_async_ops[handle] = (name, normalized_ids, normalized_grads)
+        # Own the buffers: the caller may reuse or mutate the input tensors
+        # before wait(), which is also what KVClient stores for a staged update.
+        self._pending_async_ops[handle] = (
+            name,
+            normalized_ids.clone(),
+            normalized_grads.clone(),
+            float(learning_rate),
+        )
         return handle
 
     def wait(self, handle: int) -> None:
         pending = self._pending_async_ops.pop(int(handle), None)
         if pending is None:
             return
-        name, ids, grads = pending
+        name, ids, grads, learning_rate = pending
         if ids.numel() == 0:
             return
         updated_on_cpu = ids.device.type == "cpu"
@@ -1158,6 +1291,7 @@ class ShardedRecstoreClient:
                 name,
                 self._normalize_ids(ids),
                 self._normalize_grads(grads),
+                learning_rate,
             )
             if updated_on_cpu and self._clear_gpu_cache_after_cpu_update:
                 self._clear_gpu_cache_if_available()
@@ -1172,6 +1306,8 @@ class ShardedRecstoreClient:
                 grad_index = index_tensor
             shard_grads = grads.index_select(0, grad_index).contiguous()
             self._activate_shard(shard)
-            self._client.emb_update_table(name, shard_keys, shard_grads)
+            self._client.emb_update_table(
+                name, shard_keys, shard_grads, learning_rate
+            )
         if updated_on_cpu and self._clear_gpu_cache_after_cpu_update:
             self._clear_gpu_cache_if_available()

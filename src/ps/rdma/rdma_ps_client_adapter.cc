@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -66,6 +68,27 @@ namespace {
 bool AdapterProfileEnabled() {
   const char* value = std::getenv("RECSTORE_RDMA_ADAPTER_PROFILE");
   return value != nullptr && std::string(value) != "0";
+}
+
+// Only a shard/lane failure may be retried: server-side status errors and
+// argument validation failures are deterministic and would fail again.
+bool IsRetryableTransportError(const std::exception& error) {
+  return dynamic_cast<const petps::ShardUnreachableError*>(&error) != nullptr;
+}
+
+std::int64_t RetryBackoffMs(int retry_index) {
+  std::int64_t delay = std::max(0, FLAGS_rdma_op_retry_backoff_ms);
+  for (int i = 0; i < retry_index; ++i) {
+    delay = std::min<std::int64_t>(delay * 2, 2000);
+  }
+  return delay;
+}
+
+void SleepBeforeRetry(const char* op, int retry_index) {
+  const std::int64_t backoff_ms = RetryBackoffMs(retry_index);
+  LOG(WARNING) << "component=rdma_adapter event=op_retry op=" << op << " retry="
+               << (retry_index + 1) << " backoff_ms=" << backoff_ms;
+  std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
 }
 
 void SetIntFlagFromEnv(const char* env_name, int32_t* flag_value) {
@@ -198,13 +221,16 @@ ResolveEmbeddedRdmaClientIdentity(int num_shards, int configured_num_clients) {
 }
 
 std::vector<RDMAPSClientAdapter::ShardChunk> RDMAPSClientAdapter::BuildChunks(
-    base::ConstArray<uint64_t> keys, std::size_t max_keys_per_rpc) const {
+    base::ConstArray<uint64_t> keys,
+    std::size_t max_keys_per_rpc,
+    bool interleave) const {
   return shard_routing::BuildChunks(
       keys,
       deployment_.num_shards,
       deployment_.hash_method,
       deployment_.shard_to_endpoint_index,
-      max_keys_per_rpc);
+      max_keys_per_rpc,
+      interleave);
 }
 
 void InitializeRdmaProcessRuntime() {
@@ -372,13 +398,15 @@ int64_t RDMAPSClientAdapter::EmbeddingDimForKeys(
   return it->second;
 }
 
-std::size_t RDMAPSClientAdapter::MaxGetKeysPerRpc(int64_t embedding_dim) const {
+std::size_t RDMAPSClientAdapter::MaxGetKeysPerRpc(int64_t embedding_dim,
+                                                  bool with_found) const {
   const std::size_t value_size =
       static_cast<std::size_t>(embedding_dim) * sizeof(float);
   const std::size_t response_limited = petps::GetKeysPerRpcByResponseBudget(
       value_size,
       static_cast<std::size_t>(FLAGS_rdma_rc_mtu_bytes),
-      static_cast<std::size_t>(FLAGS_rdma_rc_target_response_mtu));
+      static_cast<std::size_t>(FLAGS_rdma_rc_target_response_mtu),
+      with_found);
   const std::size_t request_limited =
       petps::PutPayloadBudget(
           static_cast<std::size_t>(FLAGS_rdma_rc_request_slot_bytes)) /
@@ -435,23 +463,29 @@ int RDMAPSClientAdapter::SubmitGetParameter(
     float* values,
     bool isAsync,
     int async_req_id,
-    int64_t embedding_dim) {
+    int64_t embedding_dim,
+    bool write_status_word) {
   EnsureThreadInitialized();
   if (keys.Size() == 0) {
-    auto* status = reinterpret_cast<std::int32_t*>(values);
-    *status      = static_cast<std::int32_t>(petps::RpcStatus::kOk);
+    if (write_status_word) {
+      auto* status = reinterpret_cast<std::int32_t*>(values);
+      *status      = static_cast<std::int32_t>(petps::RpcStatus::kOk);
+    }
     return 0;
   }
   const int value_size =
       static_cast<int>(static_cast<std::size_t>(embedding_dim) * sizeof(float));
   return executor_->SubmitGetParameter(
-      BuildChunks(keys, MaxGetKeysPerRpc(embedding_dim)),
+      BuildChunks(keys,
+                  MaxGetKeysPerRpc(embedding_dim),
+                  /*interleave=*/true),
       keys.Size(),
       value_size,
       values,
       isAsync,
       async_req_id,
-      MaxInFlightGetRpcs());
+      MaxInFlightGetRpcs(),
+      write_status_word);
 }
 
 int RDMAPSClientAdapter::GetParameter(const base::ConstArray<uint64_t>& keys,
@@ -464,29 +498,107 @@ int RDMAPSClientAdapter::GetParameter(const base::ConstArray<uint64_t>& keys,
     return 0;
   }
   const int64_t embedding_dim = values.shape(1);
-  const int value_size =
-      static_cast<int>(static_cast<std::size_t>(embedding_dim) * sizeof(float));
 
-  const std::size_t response_bytes =
-      petps::FixedSlotResponseBytes(keys.Size(), value_size);
-  std::vector<float> recv_storage(
-      (response_bytes + sizeof(float) - 1) / sizeof(float), 0.0f);
-  float* recv = recv_storage.data();
-
-  const int rpc_id = SubmitGetParameter(keys, recv, false, 0, embedding_dim);
-  WaitRPCFinish(rpc_id);
-  const auto* status_word =
-      petps::FixedSlotStatusWord(recv, keys.Size(), value_size);
-  if (*status_word != static_cast<std::int32_t>(petps::RpcStatus::kOk)) {
-    RevokeRPCResource(rpc_id);
-    return -1;
+  // GET is idempotent, so a shard-unreachable failure may retry on another
+  // lane/slot. The lock is released between attempts: a retry may sleep while
+  // a lane rebuild finishes, and other training threads must keep working.
+  for (int retry = 0;; ++retry) {
+    try {
+      bool ok = false;
+      {
+        std::lock_guard<std::mutex> io_guard(io_mu_);
+        executor_->DrainBatchSlots();
+        // The shard merge writes every requested row, so submit the caller's
+        // tensor as the batch destination instead of round-tripping through a
+        // scratch buffer. `values` has no room for the trailing status word,
+        // so read the batch verdict from WaitBatch.
+        const int rpc_id = SubmitGetParameter(
+            keys,
+            values.data_as<float>(),
+            /*isAsync=*/false,
+            /*async_req_id=*/0,
+            embedding_dim,
+            /*write_status_word=*/false);
+        try {
+          ok = executor_->WaitBatch(rpc_id);
+        } catch (...) {
+          try {
+            RevokeRPCResource(rpc_id);
+          } catch (...) {
+          }
+          throw;
+        }
+        RevokeRPCResource(rpc_id);
+      }
+      return ok ? 0 : -1;
+    } catch (const std::exception& error) {
+      if (!IsRetryableTransportError(error) ||
+          retry >= FLAGS_rdma_op_retry_max_attempts) {
+        throw;
+      }
+    }
+    SleepBeforeRetry("get", retry);
   }
+}
 
-  std::memcpy(values.data_as<float>(),
-              recv,
-              keys.Size() * static_cast<std::size_t>(value_size));
-  RevokeRPCResource(rpc_id);
-  return 0;
+bool RDMAPSClientAdapter::GetParameterFlatWithFound(
+    const base::ConstArray<uint64_t>& keys,
+    float* values,
+    uint8_t* found,
+    int64_t num_rows,
+    int64_t embedding_dim) {
+  if (values == nullptr || found == nullptr || embedding_dim <= 0 ||
+      num_rows < 0 || keys.Size() != static_cast<std::size_t>(num_rows)) {
+    return false;
+  }
+  if (keys.Size() == 0) {
+    return true;
+  }
+  EnsureThreadInitialized();
+  const int value_size = static_cast<int>(embedding_dim * sizeof(float));
+  // Same idempotent-GET retry contract as GetParameter(): reacquire a lane/slot
+  // and keep the original `found` scatter target.
+  for (int retry = 0;; ++retry) {
+    try {
+      bool ok = false;
+      {
+        std::lock_guard<std::mutex> io_guard(io_mu_);
+        executor_->DrainBatchSlots();
+        // The per-shard chunks ask for masks; the executor scatters each
+        // chunk's mask back into `found` at the caller's original key
+        // positions.
+        const int rpc_id = executor_->SubmitGetParameter(
+            BuildChunks(keys,
+                        MaxGetKeysPerRpc(embedding_dim, /*with_found=*/true),
+                        /*interleave=*/true),
+            keys.Size(),
+            value_size,
+            values,
+            /*is_async=*/false,
+            /*async_req_id=*/0,
+            MaxInFlightGetRpcs(),
+            /*write_status_word=*/false,
+            found);
+        try {
+          ok = executor_->WaitBatch(rpc_id);
+        } catch (...) {
+          try {
+            RevokeRPCResource(rpc_id);
+          } catch (...) {
+          }
+          throw;
+        }
+        RevokeRPCResource(rpc_id);
+      }
+      return ok;
+    } catch (const std::exception& error) {
+      if (!IsRetryableTransportError(error) ||
+          retry >= FLAGS_rdma_op_retry_max_attempts) {
+        throw;
+      }
+    }
+    SleepBeforeRetry("get_found", retry);
+  }
 }
 
 int RDMAPSClientAdapter::PutParameter(const base::ConstArray<uint64_t>& keys,
@@ -498,24 +610,167 @@ int RDMAPSClientAdapter::PutParameter(const base::ConstArray<uint64_t>& keys,
     return 0;
   }
   EnsureThreadInitialized();
-  return executor_->PutParameter(
-      BuildChunks(keys, MaxPutKeysPerRpc(values.shape(1))), values);
+  const std::vector<ShardChunk> chunks =
+      BuildChunks(keys, MaxPutKeysPerRpc(values.shape(1)));
+  // PUT overwrites whole rows with the same payload, so replay converges. The
+  // executor is called again from scratch on retry; no UPDATE path takes this
+  // branch because its gradients are not idempotent.
+  for (int retry = 0;; ++retry) {
+    try {
+      std::lock_guard<std::mutex> io_guard(io_mu_);
+      executor_->DrainBatchSlots();
+      return executor_->PutParameter(chunks, values);
+    } catch (const std::exception& error) {
+      if (!IsRetryableTransportError(error) ||
+          retry >= FLAGS_rdma_op_retry_max_attempts) {
+        throw;
+      }
+    }
+    SleepBeforeRetry("put", retry);
+  }
 }
 
-int RDMAPSClientAdapter::UpdateParameter(const std::string& table_name,
-                                         const base::ConstArray<uint64_t>& keys,
-                                         const base::RecTensor& grads) {
+int64_t RDMAPSClientAdapter::SparseGradientCommit(
+    const std::string& table,
+    SparseGradientCommitHeader h,
+    const base::ConstArray<uint64_t>& keys,
+    const base::RecTensor& grads) {
+  EnsureClientInitialized();
+  EnsureThreadInitialized();
+  EnsureTableReady(table, h.dim);
+  std::lock_guard<std::mutex> io_guard(io_mu_);
+  executor_->DrainBatchSlots();
+  if (h.kind == 0 && (grads.dim() != 2 || grads.shape(1) != h.dim ||
+                      !IsFloatEmbeddingValues(grads, keys.Size()))) {
+    throw std::invalid_argument("Invalid RDMA sparse gradients");
+  }
+  if (h.version == 4) {
+    DecodeSparseGradientCommit(PackSparseGradientCommit(h));
+    if (deployment_.num_shards != 2 || deployment_.hash_method != "city_hash" ||
+        keys.Size() > 2 * 26 * 1024 ||
+        (h.kind != 0 && (keys.Size() || grads.shape(0))))
+      throw std::invalid_argument(
+          "Unsupported owner replacement deployment or bounds");
+    // Validate every candidate before the first RPC can publish any row.
+    for (size_t i = 0; i < keys.Size(); ++i) {
+      if ((i && keys[i - 1] >= keys[i]) ||
+          shard_routing::PartitionKey(keys[i], 2, deployment_.hash_method) !=
+              h.rank)
+        throw std::invalid_argument(
+            "Owner replacement requires sorted owned keys");
+    }
+    if (!CanonicalAllFinite(grads.data_as<float>(), keys.Size() * h.dim))
+      throw std::invalid_argument("Nonfinite owner candidate");
+  }
+  if (h.version == 4 && h.kind == 3) {
+    // Abort replies intentionally fail. An early shard error must not prevent
+    // the remaining owners from receiving the same sticky-failure notification.
+    std::exception_ptr first_error;
+    int64_t committed = std::numeric_limits<int64_t>::max();
+    const auto packet = PackSparseGradientCommit(h);
+    for (auto& client : shard_clients_) {
+      try {
+        const auto rpc = client->SubmitSparseGradientCommit(table, packet);
+        committed = std::min(committed, client->WaitSparseGradientCommit(rpc));
+      } catch (...) {
+        if (!first_error)
+          first_error = std::current_exception();
+      }
+    }
+    if (first_error)
+      std::rethrow_exception(first_error);
+    return committed;
+  }
+  const size_t raw_limit =
+      shard_clients_.front()->SparseGradientCommitPayloadLimit();
+  const size_t limit =
+      h.version == 4 ? std::min(size_t{1} << 20, raw_limit) : raw_limit;
+  const size_t row_bytes = 8 + size_t(h.dim) * 4;
+  if (limit < sizeof(h) + row_bytes)
+    throw std::runtime_error("Gradient row exceeds RDMA slot");
+  std::vector<std::vector<ShardChunk>> shards(shard_clients_.size());
+  if (h.kind == 0) {
+    for (auto& chunk : BuildChunks(keys, (limit - sizeof(h)) / row_bytes)) {
+      shards[chunk.client_index].push_back(std::move(chunk));
+    }
+  }
+  size_t rounds = 1;
+  for (auto& shard : shards) {
+    if (shard.empty())
+      shard.emplace_back(); // Empty-rank marker for every PS.
+    rounds = std::max(rounds, shard.size());
+    if (h.version == 4 && shard.size() > 64)
+      throw std::invalid_argument("Owner replacement exceeds 64 chunks");
+  }
+  std::vector<int64_t> committed(shards.size(), -1);
+  std::deque<std::pair<size_t, int>> pending;
+  auto drain_one = [&] {
+    const auto [client, rpc] = pending.front();
+    pending.pop_front();
+    committed[client] =
+        std::max(committed[client],
+                 shard_clients_[client]->WaitSparseGradientCommit(rpc));
+  };
+  try {
+    // Round-robin chunks across shards, with a bounded window of outstanding
+    // RC writes. Gather directly into each packet, without a full shard copy.
+    for (size_t round = 0; round < rounds; ++round) {
+      for (size_t client = 0; client < shards.size(); ++client) {
+        if (round >= shards[client].size())
+          continue;
+        const auto& chunk = shards[client][round];
+        h.chunk           = round;
+        h.chunks          = shards[client].size();
+        h.rows            = chunk.keys.size();
+        std::string packet(sizeof(h) + h.rows * row_bytes, '\0');
+        std::memcpy(packet.data(), &h, sizeof(h));
+        if (h.rows) {
+          std::memcpy(packet.data() + sizeof(h), chunk.keys.data(), h.rows * 8);
+          char* dst = packet.data() + sizeof(h) + h.rows * 8;
+          for (size_t row = 0; row < h.rows; ++row) {
+            std::memcpy(dst + row * h.dim * 4,
+                        grads.data_as<float>() + chunk.positions[row] * h.dim,
+                        h.dim * 4);
+          }
+        }
+        pending.emplace_back(
+            client,
+            shard_clients_[client]->SubmitSparseGradientCommit(table, packet));
+        if (pending.size() >= MaxInFlightGetRpcs())
+          drain_one();
+      }
+    }
+    while (!pending.empty())
+      drain_one();
+  } catch (...) {
+    while (!pending.empty()) {
+      try {
+        drain_one();
+      } catch (...) {
+      }
+    }
+    throw;
+  }
+  return *std::min_element(committed.begin(), committed.end());
+}
+
+int RDMAPSClientAdapter::UpdateParameter(
+    const std::string& table_name,
+    const base::ConstArray<uint64_t>& keys,
+    const base::RecTensor& grads,
+    float learning_rate) {
   if (keys.Size() == 0) {
     return 0;
   }
   return WaitUpdateParameter(
-      SubmitUpdateParameterAsync(table_name, keys, grads));
+      SubmitUpdateParameterAsync(table_name, keys, grads, learning_rate));
 }
 
 uint64_t RDMAPSClientAdapter::SubmitUpdateParameterAsync(
     const std::string& table_name,
     const base::ConstArray<uint64_t>& keys,
-    const base::RecTensor& grads) {
+    const base::RecTensor& grads,
+    float learning_rate) {
   if (keys.Size() == 0) {
     throw std::invalid_argument("RDMA update requires at least one key");
   }
@@ -525,13 +780,16 @@ uint64_t RDMAPSClientAdapter::SubmitUpdateParameterAsync(
   const int64_t embedding_dim = grads.shape(1);
   EnsureTableReady(table_name, embedding_dim);
   EnsureThreadInitialized();
+  std::lock_guard<std::mutex> io_guard(io_mu_);
+  executor_->DrainBatchSlots();
   return executor_->SubmitUpdateParameterFlat(
       table_name,
       keys,
       grads.data_as<float>(),
       static_cast<std::size_t>(embedding_dim),
       BuildChunks(keys, MaxPutKeysPerRpc(embedding_dim)),
-      MaxInFlightGetRpcs());
+      MaxInFlightGetRpcs(),
+      learning_rate);
 }
 
 int RDMAPSClientAdapter::WaitUpdateParameter(uint64_t update_id) {
@@ -541,6 +799,8 @@ int RDMAPSClientAdapter::WaitUpdateParameter(uint64_t update_id) {
 int RDMAPSClientAdapter::InitEmbeddingTable(
     const std::string& table_name, const EmbeddingTableConfig& config) {
   EnsureThreadInitialized();
+  std::lock_guard<std::mutex> io_guard(io_mu_);
+  executor_->DrainBatchSlots();
   int tag = -1;
   for (auto& shard_client : shard_clients_) {
     const int rc = shard_client->InitEmbeddingTable(
@@ -569,8 +829,15 @@ int RDMAPSClientAdapter::InitEmbeddingTable(
   return tag;
 }
 
-void RDMAPSClientAdapter::Command(PSCommand) {
+void RDMAPSClientAdapter::Command(PSCommand command) {
+  if (command == PSCommand::SAVE_CHECKPOINT ||
+      command == PSCommand::LOAD_CHECKPOINT) {
+    throw std::runtime_error(
+        "The RDMA data plane has no checkpoint command; save or load through "
+        "a gRPC or bRPC PS deployment");
+  }
   EnsureThreadInitialized();
+  std::lock_guard<std::mutex> io_guard(io_mu_);
   if (deployment_.num_shards <= 1) {
     if (client_ == nullptr) {
       throw std::runtime_error("RDMA adapter has no initialized client");
@@ -587,18 +854,23 @@ void RDMAPSClientAdapter::Command(PSCommand) {
 uint64_t
 RDMAPSClientAdapter::PrefetchParameter(const base::ConstArray<uint64_t>& keys) {
   EnsureThreadInitialized();
+  std::lock_guard<std::mutex> io_guard(io_mu_);
   if (keys.Size() == 0) {
     throw std::invalid_argument("RDMA prefetch requires at least one key");
   }
   const int64_t embedding_dim = EmbeddingDimForKeys(keys);
   const int value_size =
       static_cast<int>(static_cast<std::size_t>(embedding_dim) * sizeof(float));
+  const auto chunks = BuildChunks(
+      keys,
+      MaxGetKeysPerRpc(embedding_dim),
+      /*interleave=*/true);
+  const std::size_t max_in_flight = MaxInFlightGetRpcs();
+  if (!executor_->HasGetSlotCapacity(chunks, max_in_flight)) {
+    executor_->DrainBatchSlots();
+  }
   return executor_->SubmitPrefetch(
-      BuildChunks(keys, MaxGetKeysPerRpc(embedding_dim)),
-      keys.Size(),
-      embedding_dim,
-      value_size,
-      MaxInFlightGetRpcs());
+      chunks, keys.Size(), embedding_dim, value_size, max_in_flight);
 }
 
 bool RDMAPSClientAdapter::IsPrefetchDone(uint64_t prefetch_id) {
@@ -613,6 +885,8 @@ void RDMAPSClientAdapter::WaitForPrefetch(uint64_t prefetch_id) {
 
 bool RDMAPSClientAdapter::GetPrefetchResult(uint64_t prefetch_id,
                                             base::RecTensor& values) {
+  // Keep borrowed MR payloads live until the consumer has copied them.
+  std::lock_guard<std::mutex> io_guard(io_mu_);
   const auto result  = executor_->ReadPrefetch(prefetch_id);
   const bool discard = values.data() == nullptr && values.dim() == 0;
   if (!discard && !EnsureEmbeddingOutput(values, result.key_count)) {

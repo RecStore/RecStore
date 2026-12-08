@@ -14,17 +14,34 @@ namespace recstore {
 // (dist_sharded_client.h). All methods return 0 on success and a negative
 // value on error, except InitEmbeddingTable which returns the non-negative
 // table tag.
-class ShardClient {
+class ShardClient : public SparseGradientCommitClient {
 public:
   virtual ~ShardClient() = default;
 
   virtual int GetParameter(const base::ConstArray<uint64_t>& keys,
-                           base::RecTensor& values)                  = 0;
+                           base::RecTensor& values) = 0;
+  // Optional per-row hit mask for flat reads: found[row] is 1 when the key is
+  // present and the row was filled. Backends that cannot report presence
+  // return false and leave the caller's buffers untouched.
+  virtual bool GetParameterFlatWithFound(
+      const base::ConstArray<uint64_t>& keys,
+      float* values,
+      uint8_t* found,
+      int64_t num_rows,
+      int64_t embedding_dim) {
+    (void)keys;
+    (void)values;
+    (void)found;
+    (void)num_rows;
+    (void)embedding_dim;
+    return false;
+  }
   virtual int PutParameter(const base::ConstArray<uint64_t>& keys,
                            const base::RecTensor& values)            = 0;
   virtual int UpdateParameter(const std::string& table_name,
                               const base::ConstArray<uint64_t>& keys,
-                              const base::RecTensor& grads)          = 0;
+                              const base::RecTensor& grads,
+                              float learning_rate = 0.0f)            = 0;
   virtual int InitEmbeddingTable(const std::string& table_name,
                                  const EmbeddingTableConfig& config) = 0;
   virtual void Command(PSCommand command)                            = 0;

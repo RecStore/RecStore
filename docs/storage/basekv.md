@@ -42,7 +42,7 @@ base_kv_.reset(base::Factory<BaseKV, const BaseKVConfig&>::NewInstance(
     resolved.engine, resolved.cfg));
 ```
 
-`ResolveEngine`（`engine_selector.h`）只做两件事：读取 `engine_type`（缺省为 `KVEngineComposite`），校验名称在已知集合内。**不**解析 `index` / `value` 嵌套字段；具体校验在引擎或 `ValueStore` / `Index` 构造时完成。
+`ResolveEngine`（`engine_selector.h`）读取 `engine_type`（缺省为 `KVEngineComposite`）并校验引擎名称。`index` / `value` 嵌套字段的校验在引擎或 `ValueStore` / `Index` 构造时完成。
 
 已移除 `external_engine_type`；配置中若仍出现该字段会抛出 `invalid_argument`。
 
@@ -55,29 +55,13 @@ base_kv_.reset(base::Factory<BaseKV, const BaseKVConfig&>::NewInstance(
 | `KVEngineFasterKV` | `external/fasterkv/` | 顶层 `capacity`、`value_size`；可选 `fasterkv` 块 | 下文 |
 | `KVEngineHPSHashMap` | `external/hps/` | 顶层 `capacity`、`value_size`；无 `path` | 下文 |
 | `KVEngineHPSRocksDB` | `external/hps/` | 同上 + 必填 `path` | 下文 |
+| `KVEngineDETable` | `external/detable/` | 顶层 `capacity`、`value_size`；可选 `detable` 块（`library_path`、`block_size`） | — |
 
 ---
 
 ## KVEngineComposite（摘要）
 
-省略 `engine_type` 或显式写 `KVEngineComposite` 时使用嵌套配置：
-
-```json
-{
-  "engine_type": "KVEngineComposite",
-  "capacity": 1000000,
-  "index": { "type": "DRAM_PET_HASH" },
-  "value": {
-    "type": "DRAM_VALUE_STORE",
-    "default_value_size_hint": 512,
-    "path": "/dev/shm/recstore_kv/value",
-    "dram_allocator": {
-      "type": "CONCURRENT_SLAB_MEMORY_POOL",
-      "capacity_bytes": 512000000
-    }
-  }
-}
-```
+省略 `engine_type` 或显式写 `KVEngineComposite` 时使用嵌套配置，字段与完整示例见 [composite_kvengine.md](./composite_kvengine.md) 的配置骨架一节。
 
 常用顶层字段：
 
@@ -186,5 +170,3 @@ HugeCTR `DatabaseBackend` 适配，固定 float 对齐的 `value_size`。
   "value_size": 512
 }
 ```
-
----

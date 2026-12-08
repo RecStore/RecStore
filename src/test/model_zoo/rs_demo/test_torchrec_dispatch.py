@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import pickle
 import tempfile
 from pathlib import Path
 from unittest import mock
@@ -13,12 +12,12 @@ from model_zoo.rs_demo.cli import build_runner
 from model_zoo.rs_demo.config import RunConfig, dump_run_config, parse_config, validate_recstore_config
 from python.pytorch.recstore.optim.config import OptimizationConfig
 from python.pytorch.recstore.benchmark.report import write_stage_csv
+from model_zoo.rs_demo.runtime.worker_common import merge_rank_outputs as _merge_rank_outputs
 from model_zoo.rs_demo.runners.torchrec_runner import (
     TorchRecRunner,
     _barrier_for_step_alignment,
     _build_worker_fingerprint,
     _build_uvm_caching_constraints,
-    _merge_rank_outputs,
     _maybe_wrap_dense_module_for_dist,
     _write_or_verify_worker_fingerprint,
     _compute_or_load_shared_sharding_plan,
@@ -27,11 +26,21 @@ from model_zoo.rs_demo.runners.torchrec_runner import (
 
 
 class _FakeDist:
-    def __init__(self) -> None:
+    def __init__(self, broadcast_payload=None) -> None:
         self.barrier_calls = 0
+        self.broadcast_calls = 0
+        self._broadcast_payload = broadcast_payload
 
     def barrier(self, device_ids=None) -> None:
         self.barrier_calls += 1
+
+    def broadcast_object_list(self, payload, src=0) -> None:
+        # Single-process stand-in for torch.distributed: copy what the source
+        # rank would have broadcast into the destination list.
+        self.broadcast_calls += 1
+        if src != 0 or self._broadcast_payload is None:
+            return
+        payload[0] = self._broadcast_payload
 
 
 class _FakePlanner:
@@ -196,15 +205,13 @@ class TestTorchRecDispatch(unittest.TestCase):
 
         self.assertEqual(plan["token"], "rank0-plan")
         self.assertEqual(planner.calls, 1)
-        self.assertEqual(fake_dist.barrier_calls, 1)
+        self.assertEqual(fake_dist.broadcast_calls, 1)
 
     def test_nonzero_rank_loads_shared_sharding_plan(self) -> None:
-        fake_dist = _FakeDist()
+        fake_dist = _FakeDist({"token": "rank0-plan"})
         planner = _FakePlanner()
         with tempfile.TemporaryDirectory() as tmpdir:
             plan_path = Path(tmpdir) / "plan.pkl"
-            with plan_path.open("wb") as f:
-                pickle.dump({"token": "rank0-plan"}, f)
             plan = _compute_or_load_shared_sharding_plan(
                 dist=fake_dist,
                 rank=1,
@@ -216,7 +223,7 @@ class TestTorchRecDispatch(unittest.TestCase):
 
         self.assertEqual(plan["token"], "rank0-plan")
         self.assertEqual(planner.calls, 0)
-        self.assertEqual(fake_dist.barrier_calls, 1)
+        self.assertEqual(fake_dist.broadcast_calls, 1)
 
     def test_build_runner_torchrec_requires_dependency(self) -> None:
         cfg = RunConfig(backend="torchrec")
@@ -475,13 +482,13 @@ class TestTorchRecDispatch(unittest.TestCase):
             "model_zoo.rs_demo.runtime.worker_common.pick_socket_ifname",
             return_value="eno1",
         ), mock.patch(
-            "model_zoo.rs_demo.runners.torchrec_runner.subprocess.run",
+            "model_zoo.rs_demo.runners.base.subprocess.run",
             run_mock,
         ), mock.patch(
-            "model_zoo.rs_demo.runners.torchrec_runner._merge_rank_outputs",
+            "model_zoo.rs_demo.runners.base.merge_rank_outputs",
             return_value=[],
         ), mock.patch(
-            "model_zoo.rs_demo.runners.torchrec_runner.ensure_shared_dir",
+            "model_zoo.rs_demo.runners.base.ensure_shared_dir",
             return_value=None,
         ), mock.patch(
             "pathlib.Path.exists",
@@ -549,10 +556,10 @@ class TestTorchRecDispatch(unittest.TestCase):
                 "model_zoo.rs_demo.runtime.worker_common.pick_socket_ifname",
                 return_value=None,
             ), mock.patch(
-                "model_zoo.rs_demo.runners.torchrec_runner.subprocess.run",
+                "model_zoo.rs_demo.runners.base.subprocess.run",
                 side_effect=fake_subprocess_run,
             ), mock.patch(
-                "model_zoo.rs_demo.runners.torchrec_runner._merge_rank_outputs",
+                "model_zoo.rs_demo.runners.base.merge_rank_outputs",
                 return_value=[],
             ):
                 result = runner._run_distributed(Path("/app/RecStore"), cfg)
@@ -624,7 +631,6 @@ class TestTorchRecDispatch(unittest.TestCase):
                     torchrec_dist_mode="fair_remote",
                 ),
                 rank=1,
-                torch=torch,
             )
 
         self.assertEqual(dataset, fake_dataset)
@@ -649,7 +655,6 @@ class TestTorchRecDispatch(unittest.TestCase):
                     torchrec_dist_mode="replicated",
                 ),
                 rank=3,
-                torch=torch,
             )
 
         self.assertEqual(dataset, fake_dataset)
@@ -675,7 +680,6 @@ class TestTorchRecDispatch(unittest.TestCase):
                 local_rank=1,
                 use_dist=True,
                 fair_remote_mode=False,
-                torch=torch,
             )
 
         self.assertIs(wrapped, fake_ddp)

@@ -6,8 +6,11 @@
 
 namespace recstore {
 
-constexpr uint64_t kLocalShmMagic         = 0x52454353544F5245ULL; // "RECSTORE"
-constexpr uint32_t kLocalShmVersion       = 2;
+constexpr uint64_t kLocalShmMagic = 0x52454353544F5245ULL; // "RECSTORE"
+// Bump on every layout or opcode change. Clients and servers of different
+// versions must fail at attach with a version error instead of discovering the
+// mismatch later through an unknown opcode at runtime.
+constexpr uint32_t kLocalShmVersion       = 3;
 constexpr uint32_t kLocalShmReservedBytes = 64;
 
 enum class LocalQueueKind : uint32_t {
@@ -15,11 +18,15 @@ enum class LocalQueueKind : uint32_t {
 };
 
 enum class LocalOpcode : uint32_t {
-  kInvalid    = 0,
-  kInitTable  = 1,
-  kGet        = 2,
-  kPut        = 3,
-  kUpdateFlat = 4,
+  kInvalid              = 0,
+  kInitTable            = 1,
+  kGet                  = 2,
+  kPut                  = 3,
+  kUpdateFlat           = 4,
+  kSparseGradientCommit = 5,
+  // Same request as kGet; the response payload carries a trailing
+  // key_count-byte mask (1 = key present, 0 = missing).
+  kGetWithFound = 6,
 };
 
 enum class LocalSlotState : uint32_t {
@@ -92,7 +99,8 @@ struct alignas(64) LocalShmSlotHeader {
   uint32_t key_count;
 
   uint32_t embedding_dim;
-  uint32_t reserved0;
+  // Client optimizer learning rate; 0 means "not advertised".
+  float learning_rate;
 
   uint64_t input_bytes;
   uint64_t output_bytes;

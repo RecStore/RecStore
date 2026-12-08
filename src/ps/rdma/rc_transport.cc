@@ -460,18 +460,19 @@ RcShardClientTransport::RcShardClientTransport(const RcTransportConfig& config)
     Lane lane;
     const int raw_lane =
         RawLaneForLogicalClient(config_, config_.client_id, qp);
-    const std::size_t local_bytes =
-        static_cast<std::size_t>(config_.num_servers) *
-        static_cast<std::size_t>(RawLanesPerOsClient(config_)) *
-        ClientLaneBytes(config_);
-    RawVerbsConfig raw =
-        MakeRawConfig(config_, raw_lane, local_bytes, true, server_node_id_);
-    raw.reserved_region_offset = ClientShardLaneOffset(config_, raw_lane);
+    // Each lane owns only its own slot slice; peers keep addressing it with
+    // global offsets, which region_origin_offset maps back into the slice.
+    const std::uint64_t lane_origin = ClientShardLaneOffset(config_, raw_lane);
+    RawVerbsConfig raw              = MakeRawConfig(
+        config_, raw_lane, ClientLaneBytes(config_), true, server_node_id_);
+    raw.region_origin_offset = lane_origin;
+    // The whole slice is reserved for slots; nothing is bump-allocated here.
+    raw.reserved_region_offset = 0;
     raw.reserved_region_bytes  = ClientLaneBytes(config_);
     lane.verbs                 = std::make_unique<RawVerbsTransport>(raw);
     lane.lane_base             = lane.verbs->LocalPointer(GlobalAddress{
         static_cast<std::uint16_t>(config_.node_id),
-        static_cast<std::uint64_t>(ClientShardLaneOffset(config_, raw_lane)),
+        lane_origin,
     });
     std::memset(lane.lane_base, 0, ClientLaneBytes(config_));
     lane.submit_completion_pending.assign(
@@ -481,6 +482,13 @@ RcShardClientTransport::RcShardClientTransport(const RcTransportConfig& config)
     lane.verbs->PublishAndConnect();
     lanes_.push_back(std::move(lane));
   }
+  // Each lane registers only its own slot slice, so the total is
+  // lanes * ClientLaneBytes regardless of the shard count.
+  LOG(INFO) << "component=rdma_verbs event=client_region_lanes"
+            << " shard=" << server_node_id_
+            << " client_id=" << config_.client_id << " lanes=" << lanes_.size()
+            << " lane_bytes=" << ClientLaneBytes(config_)
+            << " total_bytes=" << lanes_.size() * ClientLaneBytes(config_);
 }
 
 RcShardClientTransport::~RcShardClientTransport() {
@@ -702,7 +710,10 @@ bool RcShardClientTransport::RebuildLane(int qp_index) {
   // peer rebuilt at least once since we took this snapshot", not "the peer
   // caught up to our counter".
   const std::uint64_t server_baseline =
-      lane.verbs->RefreshPeerMeta(server_node).lane_generation;
+      lane.verbs
+          ->RefreshPeerMeta(
+              server_node, std::max(1, FLAGS_rdma_lane_rebuild_wait_ms))
+          .lane_generation;
   // Bring both ends down before any new traffic: reset our QP, then publish a
   // bumped generation so the server knows to rebuild its side too.
   lane.verbs->RebuildQp(server_node);
@@ -722,10 +733,20 @@ bool RcShardClientTransport::RebuildLane(int qp_index) {
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
   while (true) {
+    const auto remaining_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now())
+            .count();
+    if (remaining_ms <= 0) {
+      break;
+    }
     try {
       // The server republishes once it has rebuilt, so an ack is "the peer
-      // rebuilt after our baseline snapshot".
-      const RawVerbsNodeMeta meta = lane.verbs->RefreshPeerMeta(server_node);
+      // rebuilt after our baseline snapshot". Keep the RPC inside the handshake
+      // budget: the default control-plane deadline is much longer than
+      // --rdma_lane_rebuild_wait_ms.
+      const RawVerbsNodeMeta meta = lane.verbs->RefreshPeerMeta(
+          server_node, static_cast<int>(remaining_ms));
       if (meta.lane_generation > server_baseline) {
         LOG(WARNING) << "component=rdma_rc_client event=lane_rebuilt"
                      << " shard=" << config_.shard_id << " qp=" << qp_index
@@ -790,6 +811,15 @@ RcShardServerTransport::RcShardServerTransport(const RcTransportConfig& config)
       lane.response_staging.push_back(response_slot);
     }
     lane.verbs->PublishAndConnect();
+  }
+  request_slots_.reserve(static_cast<std::size_t>(TotalSlots()));
+  for (int slot = 0; slot < TotalSlots(); ++slot) {
+    int client_id, qp_index, slot_in_qp;
+    DecodeSlotIndex(slot, &client_id, &qp_index, &slot_in_qp);
+    const Lane& lane = LaneAt(client_id, qp_index);
+    request_slots_.push_back(
+        static_cast<char*>(lane.request_slots) +
+        ServerRequestOffset(config_, client_id, slot_in_qp));
   }
 }
 
@@ -888,6 +918,11 @@ int RcShardServerTransport::SlotIndex(
   return GlobalSlotIndex(config_, client_id, qp_index, slot_in_qp);
 }
 
+int RcShardServerTransport::SlotIndexUnchecked(
+    int client_id, int qp_index, int slot_in_qp) const {
+  return GlobalSlotIndex(config_, client_id, qp_index, slot_in_qp);
+}
+
 void RcShardServerTransport::DecodeSlotIndex(
     int slot_index, int* client_id, int* qp_index, int* slot_in_qp) const {
   if (slot_index < 0 || slot_index >= TotalSlots()) {
@@ -897,13 +932,11 @@ void RcShardServerTransport::DecodeSlotIndex(
 }
 
 void* RcShardServerTransport::RequestSlot(int slot_index) const {
-  int client_id  = -1;
-  int qp_index   = -1;
-  int slot_in_qp = -1;
-  DecodeSlotIndex(slot_index, &client_id, &qp_index, &slot_in_qp);
-  const Lane& lane = LaneAt(client_id, qp_index);
-  return static_cast<char*>(lane.request_slots) +
-         ServerRequestOffset(config_, client_id, slot_in_qp);
+  if (slot_index < 0 ||
+      static_cast<std::size_t>(slot_index) >= request_slots_.size()) {
+    throw std::runtime_error("slot_index out of range");
+  }
+  return request_slots_[static_cast<std::size_t>(slot_index)];
 }
 
 RequestDescriptor*
@@ -919,6 +952,13 @@ char* RcShardServerTransport::RequestPayloadAt(int slot_index) const {
 CommitWord* RcShardServerTransport::RequestCommitAt(int slot_index) const {
   return reinterpret_cast<CommitWord*>(
       static_cast<char*>(RequestSlot(slot_index)) +
+      RequestCommitOffset(config_));
+}
+
+CommitWord*
+RcShardServerTransport::RequestCommitAtUnchecked(int slot_index) const {
+  return reinterpret_cast<CommitWord*>(
+      static_cast<char*>(request_slots_[static_cast<std::size_t>(slot_index)]) +
       RequestCommitOffset(config_));
 }
 
@@ -1022,6 +1062,15 @@ std::uint64_t
 RcShardServerTransport::ResponseEpoch(int client_id, int qp_index) const {
   return LaneAt(client_id, qp_index)
       .response_epoch.load(std::memory_order_acquire);
+}
+
+std::size_t RcShardServerTransport::MaxResponseSgesPerWr(
+    int client_id, int qp_index) const {
+  ValidateClientId(config_, client_id);
+  const Lane& lane = LaneAt(client_id, qp_index);
+  const int client_node_id =
+      config_.num_servers + OsClientIndexForLogicalClient(config_, client_id);
+  return lane.verbs->max_send_sge(static_cast<std::uint16_t>(client_node_id));
 }
 
 void RcShardServerTransport::WriteResponsePayloadSg(
@@ -1144,8 +1193,11 @@ bool RcShardServerTransport::RebuildClientLaneIfStale(
       config_.num_servers + OsClientIndexForLogicalClient(config_, client_id);
   RawVerbsNodeMeta meta;
   try {
-    meta =
-        lane.verbs->RefreshPeerMeta(static_cast<std::uint16_t>(client_node_id));
+    // Don't inherit the 30s control-plane deadline: this runs on a data-plane
+    // polling thread, and a sick control plane must not stall request service.
+    meta = lane.verbs->RefreshPeerMeta(
+        static_cast<std::uint16_t>(client_node_id),
+        std::max(1, FLAGS_rdma_lane_rebuild_poll_timeout_ms));
   } catch (const std::exception&) {
     return false;
   }

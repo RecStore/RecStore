@@ -47,6 +47,7 @@ class BenchmarkConfig:
     repeat: int = 3
     read_mode: str = "prefetch"
     prefetch_depth: int = 0
+    ps_threads: int = 0
     optimization_cache_capacity: int = 0
     bagpipe_prescan: bool = False
     optimization_lookahead: int = 0
@@ -108,7 +109,7 @@ def parse_server_spec(raw: str) -> ServerSpec:
         ssh_port=ssh_port,
         repo_root=Path(values.get("repo", values.get("repo_root", str(ROOT)))),
         ip=values.get("ip", "127.0.0.1"),
-        port=int(values.get("port", "15000")),
+        port=int(values.get("port", values.get("ps_port", "15000"))),
         shard_id=int(values.get("shard", values.get("shard_id", "0"))),
     )
 

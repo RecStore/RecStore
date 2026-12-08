@@ -4,10 +4,12 @@
 #include <grpcpp/grpcpp.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <future>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "base/array.h"
@@ -42,15 +44,68 @@ using recstoreps::UpdateParameterResponse;
 
 namespace {
 
-void SetRpcDeadline(grpc::ClientContext* context, int timeout_ms = 15000) {
+constexpr int kDefaultRpcDeadlineMs    = 15000;
+constexpr int kPrefetchPollIntervalMs  = 200;
+constexpr int kPrefetchMaxIdleRounds   = 150; // 200 ms * 150 = 30 s
+constexpr int kGetRetryFirstBackoffMs  = 50;
+constexpr int kGetRetrySecondBackoffMs = 200;
+
+// A shard that is temporarily unreachable surfaces as UNAVAILABLE; a request
+// that outlived its deadline is worth one more try as long as budget remains.
+// Every other code means the peer answered and the answer must not be replayed.
+bool IsRetryableGetStatus(const grpc::Status& status) {
+  return status.error_code() == grpc::StatusCode::UNAVAILABLE ||
+         status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED;
+}
+
+void SetRpcDeadline(grpc::ClientContext* context,
+                    int timeout_ms = kDefaultRpcDeadlineMs) {
   context->set_deadline(
       std::chrono::system_clock::now() + std::chrono::milliseconds(timeout_ms));
+}
+
+// Records the first failure of a prefetch batch. Later errors are ignored so
+// the reported cause stays the one that actually invalidated the responses.
+void MarkPrefetchFailed(PrefetchBatch* batch, const std::string& message) {
+  if (!batch->failed_) {
+    batch->failed_ = true;
+    batch->error_  = message;
+  }
+  LOG(ERROR) << "Prefetch failed: " << message;
+}
+
+// Consumes one completion event from a prefetch batch. Both transport
+// failures (ok == false) and non-OK RPC statuses invalidate the batch.
+void ConsumePrefetchCompletion(PrefetchBatch* batch, void* tag, bool ok) {
+  const auto index = reinterpret_cast<intptr_t>(tag);
+  if (index < 0 || index >= batch->batch_size_) {
+    MarkPrefetchFailed(
+        batch, fmt::format("unexpected completion tag {}", index));
+    return;
+  }
+  if (!ok) {
+    MarkPrefetchFailed(
+        batch, fmt::format("RPC for request {} did not complete", index));
+  } else if (!batch->status_[index].ok()) {
+    const grpc::Status& status = batch->status_[index];
+    MarkPrefetchFailed(
+        batch,
+        fmt::format("RPC for request {} failed: {} {}",
+                    index,
+                    static_cast<int>(status.error_code()),
+                    status.error_message()));
+  }
+  batch->completed_count_++;
 }
 
 } // namespace
 
 DEFINE_int32(get_parameter_threads, 4, "get clients per shard");
 DEFINE_bool(parameter_client_random_init, false, "");
+DEFINE_int32(grpc_get_max_attempts,
+             3,
+             "Attempts for a transport-level GET failure (UNAVAILABLE or "
+             "DEADLINE_EXCEEDED); 1 disables the retry.");
 
 // New constructor that takes JSON config.
 /*
@@ -116,10 +171,6 @@ GRPCParameterClient::GRPCParameterClient(
 
 int GRPCParameterClient::GetParameter(const base::ConstArray<uint64_t>& keys,
                                       base::RecTensor& values) {
-#ifdef ENABLE_PERF_REPORT
-  auto start_time = std::chrono::high_resolution_clock::now();
-#endif
-
   if (!recstore::IsFloatEmbeddingValues(
           values, static_cast<int64_t>(keys.Size()))) {
     return -1;
@@ -127,59 +178,172 @@ int GRPCParameterClient::GetParameter(const base::ConstArray<uint64_t>& keys,
   if (keys.Size() == 0) {
     return 0;
   }
-  const int64_t D = values.shape(1);
-  float* dst      = values.data_as<float>();
+  return GetParameterImpl(
+      keys, values.data_as<float>(), values.shape(1), nullptr);
+}
+
+bool GRPCParameterClient::GetParameterFlatWithFound(
+    const base::ConstArray<uint64_t>& keys,
+    float* values,
+    uint8_t* found,
+    int64_t num_rows,
+    int64_t embedding_dim) {
+  if (values == nullptr || found == nullptr || embedding_dim <= 0) {
+    return false;
+  }
+  if (num_rows != static_cast<int64_t>(keys.Size())) {
+    return false;
+  }
+  if (num_rows == 0) {
+    return true;
+  }
+  std::memset(found, 0, static_cast<size_t>(num_rows));
+  return GetParameterImpl(keys, values, embedding_dim, found) == 0;
+}
+
+int GRPCParameterClient::GetParameterImpl(
+    const base::ConstArray<uint64_t>& keys,
+    float* dst,
+    int64_t embedding_dim,
+    uint8_t* found) {
+#ifdef ENABLE_PERF_REPORT
+  auto start_time = std::chrono::high_resolution_clock::now();
+#endif
+
+  const int64_t D = embedding_dim;
   std::memset(dst, 0, keys.Size() * static_cast<size_t>(D) * sizeof(float));
 
   if (FLAGS_parameter_client_random_init) {
     std::fill(dst, dst + keys.Size() * static_cast<size_t>(D), 0.1f);
+    if (found != nullptr) {
+      std::fill(found, found + keys.Size(), static_cast<uint8_t>(1));
+    }
     return 0;
   }
-  get_param_key_sizes_.clear();
-  get_param_status_.clear();
-  get_param_requests_.clear();
-  get_param_responses_.clear();
-  get_param_resonse_readers_.clear();
-  get_param_contexts_.clear();
-
   int request_num =
       (keys.Size() + MAX_PARAMETER_BATCH - 1) / MAX_PARAMETER_BATCH;
 
-  get_param_status_.resize(request_num);
-  get_param_requests_.resize(request_num);
-  get_param_responses_.resize(request_num);
-  get_param_contexts_.resize(request_num);
+  // Retry only transport-level failures. A server-side or payload error is
+  // final: replaying it would just repeat the same rejection.
+#ifdef ENABLE_PERF_REPORT
+  const int64_t retries_before = get_param_retries_;
+#endif
+  const int max_attempts = std::max(1, FLAGS_grpc_get_max_attempts);
+  const auto overall_deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(kDefaultRpcDeadlineMs);
+  bool rpc_ok = false;
+  for (int attempt = 0; attempt < max_attempts && !rpc_ok; ++attempt) {
+    if (attempt > 0) {
+      const int backoff_ms =
+          attempt == 1 ? kGetRetryFirstBackoffMs : kGetRetrySecondBackoffMs;
+      const auto remaining =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              overall_deadline - std::chrono::steady_clock::now());
+      if (remaining.count() <= backoff_ms + 100) {
+        LOG(WARNING) << "GetParameter retry budget exhausted before attempt "
+                     << attempt + 1;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+    }
 
-  for (int start = 0, index = 0; start < keys.Size();
-       start += MAX_PARAMETER_BATCH, ++index) {
-    int key_size = std::min((int)(keys.Size() - start), MAX_PARAMETER_BATCH);
-    get_param_key_sizes_.emplace_back(key_size);
-    auto& status   = get_param_status_[index];
-    auto& request  = get_param_requests_[index];
-    auto& response = get_param_responses_[index];
-    request.set_keys(reinterpret_cast<const char*>(&keys[start]),
-                     sizeof(uint64_t) * key_size);
-    // rpc
-    // grpc::ClientContext context;
-    if (!get_param_contexts_[index]) {
+    get_param_key_sizes_.clear();
+    get_param_status_.clear();
+    get_param_requests_.clear();
+    get_param_responses_.clear();
+    get_param_resonse_readers_.clear();
+    get_param_contexts_.clear();
+
+    get_param_status_.resize(request_num);
+    get_param_requests_.resize(request_num);
+    get_param_responses_.resize(request_num);
+    get_param_contexts_.resize(request_num);
+
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            overall_deadline - std::chrono::steady_clock::now());
+    const int deadline_ms = std::max(1, static_cast<int>(remaining.count()));
+
+    for (int start = 0, index = 0; start < keys.Size();
+         start += MAX_PARAMETER_BATCH, ++index) {
+      int key_size = std::min((int)(keys.Size() - start), MAX_PARAMETER_BATCH);
+      get_param_key_sizes_.emplace_back(key_size);
+      auto& status   = get_param_status_[index];
+      auto& request  = get_param_requests_[index];
+      auto& response = get_param_responses_[index];
+      request.set_keys(reinterpret_cast<const char*>(&keys[start]),
+                       sizeof(uint64_t) * key_size);
+      // Each attempt needs fresh contexts: a ClientContext belongs to one RPC.
       get_param_contexts_[index] = std::make_unique<grpc::ClientContext>();
+      SetRpcDeadline(get_param_contexts_[index].get(), deadline_ms);
+      get_param_resonse_readers_.emplace_back(stubs_[0]->AsyncGetParameter(
+          get_param_contexts_[index].get(), request, cq_.get()));
+      auto& rpc = get_param_resonse_readers_.back();
+      rpc->Finish(&response,
+                  &status,
+                  reinterpret_cast<void*>(static_cast<intptr_t>(index)));
     }
-    get_param_resonse_readers_.emplace_back(stubs_[0]->AsyncGetParameter(
-        get_param_contexts_[index].get(), request, cq_.get()));
-    auto& rpc = get_param_resonse_readers_.back();
-    // GetParameter(&context, request, &response);
-    rpc->Finish(&response, &status, reinterpret_cast<void*>(index));
-  }
 
-  int get = 0;
-  while (get != request_num) {
-    void* got_tag;
-    bool ok = false;
-    cq_->Next(&got_tag, &ok);
-    if (unlikely(!ok)) {
-      LOG(ERROR) << "error";
+    bool transport_ok = true;
+    for (int completed = 0; completed < request_num; ++completed) {
+      void* got_tag = nullptr;
+      bool ok       = false;
+      if (!cq_->Next(&got_tag, &ok)) {
+        LOG(ERROR) << "GetParameter completion queue shut down after "
+                   << completed << "/" << request_num << " responses";
+        return -1;
+      }
+      const auto index = reinterpret_cast<intptr_t>(got_tag);
+      if (index < 0 || index >= request_num) {
+        LOG(ERROR) << "GetParameter unexpected completion tag " << index;
+        return -1;
+      }
+      if (!ok) {
+        LOG(ERROR) << "GetParameter RPC did not complete for request " << index
+                   << ": " << get_param_status_[index].error_code() << " "
+                   << get_param_status_[index].error_message();
+        transport_ok = false;
+      }
     }
-    get++;
+    if (!transport_ok) {
+      if (attempt + 1 >= max_attempts) {
+        return -1;
+      }
+      ++get_param_retries_;
+      LOG(WARNING) << "GetParameter retrying after an incomplete RPC "
+                   << "(attempt " << attempt + 2 << "/" << max_attempts << ")";
+      continue;
+    }
+
+    int failed_index = -1;
+    bool retryable   = false;
+    for (int i = 0; i < request_num; ++i) {
+      if (get_param_status_[i].ok()) {
+        continue;
+      }
+      failed_index = i;
+      retryable    = IsRetryableGetStatus(get_param_status_[i]);
+      LOG(WARNING) << "GetParameter RPC failed for request " << i << ": "
+                   << get_param_status_[i].error_code() << " "
+                   << get_param_status_[i].error_message()
+                   << (retryable ? " (retryable)" : " (not retryable)");
+      break;
+    }
+    if (failed_index >= 0) {
+      if (!retryable || attempt + 1 >= max_attempts) {
+        return -1;
+      }
+      ++get_param_retries_;
+      LOG(WARNING) << "GetParameter retrying (attempt " << attempt + 2 << "/"
+                   << max_attempts << ")";
+      continue;
+    }
+    rpc_ok = true;
+  }
+  if (!rpc_ok) {
+    LOG(ERROR) << "GetParameter failed after " << max_attempts << " attempt(s)";
+    return -1;
   }
 
 #ifdef ENABLE_PERF_REPORT
@@ -203,17 +367,23 @@ int GRPCParameterClient::GetParameter(const base::ConstArray<uint64_t>& keys,
 
   size_t row_offset = 0;
   for (int i = 0; i < get_param_responses_.size(); ++i) {
-    auto& response = get_param_responses_[i];
-    int key_size   = get_param_key_sizes_[i];
-    if (response.parameter_value().empty()) {
-      row_offset += static_cast<size_t>(key_size);
-      continue;
+    auto& response             = get_param_responses_[i];
+    int key_size               = get_param_key_sizes_[i];
+    const std::string& payload = response.parameter_value();
+    // The server emits one compressed item per requested key (missing rows
+    // carry dim == 0), so an empty payload for a non-empty request means the
+    // response is truncated or the peer is not the expected PS.
+    if (payload.empty()) {
+      LOG(ERROR) << "GetParameter empty payload for request " << i << " ("
+                 << key_size << " keys)";
+      return -1;
     }
-    auto parameters = reinterpret_cast<const ParameterCompressReader*>(
-        response.parameter_value().data());
-    if (parameters == nullptr || parameters->size == 0) {
-      row_offset += static_cast<size_t>(key_size);
-      continue;
+    auto parameters =
+        reinterpret_cast<const ParameterCompressReader*>(payload.data());
+    if (!parameters->Valid(static_cast<int>(payload.size()))) {
+      LOG(ERROR) << "GetParameter invalid payload for request " << i << ": "
+                 << payload.size() << " bytes";
+      return -1;
     }
     if (unlikely(parameters->size != key_size)) {
       LOG(ERROR) << "GetParameter error: " << parameters->size << " vs "
@@ -221,7 +391,7 @@ int GRPCParameterClient::GetParameter(const base::ConstArray<uint64_t>& keys,
       return -1;
     }
 
-    CopyCompressItemsToFlat(parameters, dst, D, row_offset);
+    CopyCompressItemsToFlat(parameters, dst, D, row_offset, found);
     row_offset += static_cast<size_t>(key_size);
   }
 
@@ -256,6 +426,14 @@ int GRPCParameterClient::GetParameter(const base::ConstArray<uint64_t>& keys,
          "request_size",
          static_cast<double>(keys.Size()));
 
+  if (const int64_t retries = get_param_retries_ - retries_before;
+      retries > 0) {
+    report("embread_stages",
+           "grpc_client::GetParameter",
+           "retry_count",
+           static_cast<double>(retries));
+  }
+
   FlameGraphData grpc_client_data = {
       "grpc_ps_client::GetParameter",
       start_us,
@@ -286,6 +464,7 @@ GRPCParameterClient::PrefetchParameter(const base::ConstArray<uint64_t>& keys) {
     if (!pb.contexts_[index]) {
       pb.contexts_[index] = std::make_unique<grpc::ClientContext>();
     }
+    SetRpcDeadline(pb.contexts_[index].get());
     auto& request  = pb.requests_[index];
     auto& response = pb.responses_[index];
     request.set_keys(reinterpret_cast<const char*>(&keys[start]),
@@ -315,38 +494,31 @@ bool GRPCParameterClient::IsPrefetchDone(uint64_t prefetch_id) {
     LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
     return false;
   }
-  auto& pb        = it->second;
-  int request_num = pb.batch_size_;
-  int get         = 0;
-
-  if (pb.completed_count_ == pb.batch_size_) {
+  auto& pb = it->second;
+  if (pb.completed_count_ >= pb.batch_size_) {
     return true;
   }
 
-  void* got_tag = nullptr;
-  bool ok       = false;
-  auto deadline =
-      std::chrono::system_clock::now() + std::chrono::milliseconds(0);
   for (;;) {
-    auto status = pb.cqs_->AsyncNext(&got_tag, &ok, deadline);
+    void* got_tag = nullptr;
+    bool ok       = false;
+    auto deadline = std::chrono::system_clock::now();
+    auto status   = pb.cqs_->AsyncNext(&got_tag, &ok, deadline);
     if (status == grpc::CompletionQueue::NextStatus::GOT_EVENT) {
-      if (unlikely(!ok)) {
-        LOG(ERROR) << "CompletionQueue returned not ok for prefetch";
-      }
-      pb.completed_count_++;
-      if (pb.completed_count_ == pb.batch_size_)
+      ConsumePrefetchCompletion(&pb, got_tag, ok);
+      if (pb.completed_count_ >= pb.batch_size_) {
         break;
-      deadline =
-          std::chrono::system_clock::now() + std::chrono::milliseconds(0);
+      }
       continue;
-    } else if (status == grpc::CompletionQueue::NextStatus::TIMEOUT) {
-      break;
-    } else {
-      LOG(ERROR) << "CompletionQueue shutdown during prefetch";
-      break;
     }
+    if (status == grpc::CompletionQueue::NextStatus::SHUTDOWN) {
+      MarkPrefetchFailed(&pb, "completion queue shut down during prefetch");
+    }
+    break;
   }
-  return (pb.completed_count_ == pb.batch_size_);
+  // A failed batch is terminal as well. Otherwise callers polling for
+  // completion would spin forever on a batch that can never succeed.
+  return pb.failed_ || pb.completed_count_ >= pb.batch_size_;
 }
 
 void GRPCParameterClient::WaitForPrefetch(uint64_t prefetch_id) {
@@ -356,42 +528,45 @@ void GRPCParameterClient::WaitForPrefetch(uint64_t prefetch_id) {
     LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
     return;
   }
-  auto& pb                     = it->second;
-  void* got_tag                = nullptr;
-  bool ok                      = false;
-  int idle_rounds              = 0;
-  constexpr auto kPollInterval = std::chrono::milliseconds(200);
-  constexpr int kMaxIdleRounds = 150; // 30s
+  auto& pb        = it->second;
+  int idle_rounds = 0;
   while (pb.completed_count_ < pb.batch_size_) {
-    auto deadline = std::chrono::system_clock::now() + kPollInterval;
-    auto status   = pb.cqs_->AsyncNext(&got_tag, &ok, deadline);
+    void* got_tag = nullptr;
+    bool ok       = false;
+    auto deadline = std::chrono::system_clock::now() +
+                    std::chrono::milliseconds(kPrefetchPollIntervalMs);
+    auto status = pb.cqs_->AsyncNext(&got_tag, &ok, deadline);
     if (status == grpc::CompletionQueue::NextStatus::GOT_EVENT) {
       idle_rounds = 0;
-      if (unlikely(!ok)) {
-        LOG(ERROR) << "CompletionQueue returned not ok for prefetch";
-      }
-      pb.completed_count_++;
+      ConsumePrefetchCompletion(&pb, got_tag, ok);
       continue;
     }
     if (status == grpc::CompletionQueue::NextStatus::TIMEOUT) {
-      idle_rounds++;
-      if (idle_rounds >= kMaxIdleRounds) {
-        LOG(ERROR) << "WaitForPrefetch timed out for prefetch_id "
-                   << prefetch_id << ", completed " << pb.completed_count_
-                   << "/" << pb.batch_size_;
+      if (++idle_rounds >= kPrefetchMaxIdleRounds) {
+        MarkPrefetchFailed(
+            &pb,
+            fmt::format("wait timed out for prefetch_id {} "
+                        "({}/{} responses)",
+                        prefetch_id,
+                        pb.completed_count_,
+                        pb.batch_size_));
         break;
       }
       continue;
     }
-    if (status == grpc::CompletionQueue::NextStatus::SHUTDOWN) {
-      LOG(ERROR) << "CompletionQueue shutdown while waiting prefetch";
-      break;
-    }
+    MarkPrefetchFailed(
+        &pb, "completion queue shut down while waiting prefetch");
+    break;
   }
 }
 
 bool GRPCParameterClient::GetPrefetchResult(uint64_t prefetch_id,
                                             base::RecTensor& values) {
+  // Callers of the single-shard API are not required to call
+  // WaitForPrefetch first; make sure every response has been consumed before
+  // inspecting statuses and payloads.
+  WaitForPrefetch(prefetch_id);
+
   std::lock_guard<std::mutex> lk(prefetch_mu_);
   auto it = prefetch_batches_.find(prefetch_id);
   if (it == prefetch_batches_.end()) {
@@ -400,6 +575,12 @@ bool GRPCParameterClient::GetPrefetchResult(uint64_t prefetch_id,
   }
   auto& pb        = it->second;
   int request_num = pb.batch_size_;
+
+  if (pb.failed_) {
+    LOG(ERROR) << "GetPrefetchResult failed for prefetch_id " << prefetch_id
+               << ": " << pb.error_;
+    return false;
+  }
 
   int keys_size = 0;
   for (const auto& size : pb.key_sizes_) {
@@ -421,18 +602,20 @@ bool GRPCParameterClient::GetPrefetchResult(uint64_t prefetch_id,
   size_t row_offset = 0;
 
   for (int i = 0; i < request_num; ++i) {
-    auto& response = pb.responses_[i];
-    int key_size   = pb.key_sizes_[i];
-    if (response.parameter_value().empty()) {
-      row_offset += static_cast<size_t>(key_size);
-      continue;
+    auto& response             = pb.responses_[i];
+    int key_size               = pb.key_sizes_[i];
+    const std::string& payload = response.parameter_value();
+    if (payload.empty()) {
+      LOG(ERROR) << "Prefetch empty payload for request " << i << " ("
+                 << key_size << " keys)";
+      return false;
     }
-    auto parameters = reinterpret_cast<const ParameterCompressReader*>(
-        response.parameter_value().data());
-
-    if (parameters == nullptr || parameters->size == 0) {
-      row_offset += static_cast<size_t>(key_size);
-      continue;
+    auto parameters =
+        reinterpret_cast<const ParameterCompressReader*>(payload.data());
+    if (!parameters->Valid(static_cast<int>(payload.size()))) {
+      LOG(ERROR) << "Prefetch invalid payload for request " << i << ": "
+                 << payload.size() << " bytes";
+      return false;
     }
     if (unlikely(parameters->size != key_size)) {
       LOG(ERROR) << "GetParameter error: " << parameters->size << " vs "
@@ -600,9 +783,11 @@ bool GRPCParameterClient::PutParameter(const std::vector<uint64_t>& keys,
   return true;
 }
 
-int GRPCParameterClient::UpdateParameter(const std::string& table_name,
-                                         const base::ConstArray<uint64_t>& keys,
-                                         const base::RecTensor& grads) {
+int GRPCParameterClient::UpdateParameter(
+    const std::string& table_name,
+    const base::ConstArray<uint64_t>& keys,
+    const base::RecTensor& grads,
+    float learning_rate) {
 #ifdef ENABLE_PERF_REPORT
   auto start_time         = std::chrono::high_resolution_clock::now();
   const uint64_t trace_id = recstore::g_trace_id;
@@ -633,6 +818,7 @@ int GRPCParameterClient::UpdateParameter(const std::string& table_name,
   UpdateParameterRequest request;
   UpdateParameterResponse response;
   request.set_table_name(table_name);
+  request.set_learning_rate(learning_rate);
   compressor.ToBlock(request.mutable_gradients());
   if (request.gradients().empty()) {
     LOG(WARNING) << "UpdateParameter no serialized gradients payload";
@@ -755,4 +941,22 @@ void GRPCParameterClient::Command(recstore::PSCommand command) {
     LOG(ERROR) << "Unknown PS command: " << static_cast<int>(command);
     break;
   }
+}
+
+int64_t GRPCParameterClient::ExchangeSparseGradientCommit(
+    const std::string& table, const std::string& payload) {
+  recstoreps::SparseGradientCommitRequest request;
+  recstoreps::SparseGradientCommitResponse response;
+  request.set_table_name(table);
+  request.set_payload(payload);
+  grpc::ClientContext context;
+  SetRpcDeadline(&context);
+  const auto status =
+      stubs_[0]->SparseGradientCommit(&context, request, &response);
+  if (!status.ok() || !response.error().empty()) {
+    throw std::runtime_error(
+        "SparseGradientCommit: " +
+        (status.ok() ? response.error() : status.error_message()));
+  }
+  return response.committed_step();
 }

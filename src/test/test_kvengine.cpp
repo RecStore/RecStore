@@ -19,11 +19,213 @@
 #include <vector>
 
 #include "base/json.h"
+#include "base/lock.h"
 #include "memory/shm_file.h"
 
 #include "storage/kv_engine/engine_factory.h"
 #include "storage/kv_engine/engine_selector.h"
+#include "storage/kv_engine/load_db.h"
+#include "storage/nvm/pet_kv/pet_hash.h"
 #include "test_io_uring_helper.h"
+
+TEST(LoadDBHelperTest, RejectsValuesLargerThanTheStagingBuffer) {
+  // Both PreLoadDB branches stage rows in a fixed 32KB buffer. The guard fires
+  // before kv_ is touched, so a null backend is safe here.
+  LoadDBHelper helper(nullptr, 0, 1, 16, 64 * 1024);
+  EXPECT_DEATH(helper.PreLoadDB(false), "staging buffer is 32KB");
+}
+
+TEST(PetHashTest, ShardedSizeTracksConcurrentMutations) {
+  using Hash                        = base::PetHash<uint64_t, uint64_t>;
+  using PersistentHash              = base::PetHash<uint64_t, uint64_t, true>;
+  constexpr uint64_t kCapacity      = 4096;
+  constexpr uint64_t kThreadCount   = 4;
+  constexpr uint64_t kKeysPerThread = 512;
+
+  EXPECT_EQ(sizeof(PersistentHash), 64);
+
+  const uint64_t memory_size = Hash::MemorySize(kCapacity);
+  void* memory               = nullptr;
+  ASSERT_EQ(posix_memalign(&memory, alignof(Hash), memory_size), 0);
+  auto* hash = new (memory) Hash();
+  hash->Initialize(kCapacity);
+
+  std::vector<std::thread> threads;
+  for (uint64_t thread_id = 0; thread_id < kThreadCount; ++thread_id) {
+    threads.emplace_back([hash, thread_id] {
+      for (uint64_t i = 0; i < kKeysPerThread; ++i) {
+        const uint64_t key = thread_id * kKeysPerThread + i + 1;
+        hash->Set(key, key);
+      }
+    });
+  }
+  for (auto& thread : threads)
+    thread.join();
+  EXPECT_EQ(hash->Size(), kThreadCount * kKeysPerThread);
+
+  threads.clear();
+  base::Barrier delete_barrier(kThreadCount);
+  for (uint64_t thread_id = 0; thread_id < kThreadCount; ++thread_id) {
+    threads.emplace_back([hash, thread_id, &delete_barrier] {
+      for (uint64_t i = 0; i < kKeysPerThread; i += 2) {
+        delete_barrier.Wait();
+        hash->Delete(thread_id * kKeysPerThread + i + 1);
+      }
+    });
+  }
+  for (auto& thread : threads)
+    thread.join();
+  EXPECT_EQ(hash->Size(), kThreadCount * kKeysPerThread / 2);
+  EXPECT_TRUE(hash->Valid(memory_size));
+
+  hash->~Hash();
+  free(memory);
+}
+
+TEST(PetHashTest, ConcurrentDeletesOfSameKeyCountOnce) {
+  using Hash                   = base::PetHash<uint64_t, uint64_t>;
+  constexpr uint64_t kCapacity = 128;
+  constexpr uint64_t kKeyCount = 64;
+  constexpr int kThreadCount   = 4;
+  const uint64_t memory_size   = Hash::MemorySize(kCapacity);
+  void* memory                 = nullptr;
+  ASSERT_EQ(posix_memalign(&memory, alignof(Hash), memory_size), 0);
+  auto* hash = new (memory) Hash();
+  hash->Initialize(kCapacity);
+  for (uint64_t key = 1; key <= kKeyCount; ++key)
+    hash->Set(key, key);
+
+  base::Barrier barrier(kThreadCount);
+  std::atomic<int> removed{0};
+  std::vector<std::thread> threads;
+  for (int tid = 0; tid < kThreadCount; ++tid) {
+    threads.emplace_back([&] {
+      for (uint64_t key = 1; key <= kKeyCount; ++key) {
+        barrier.Wait();
+        if (hash->Delete(key))
+          removed.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (auto& thread : threads)
+    thread.join();
+  // A racing Delete on an already removed key must report a miss: callers use
+  // the return value to decide whether to retire the value handle.
+  EXPECT_EQ(removed.load(), static_cast<int>(kKeyCount));
+  EXPECT_EQ(hash->Size(), 0);
+  EXPECT_TRUE(hash->Valid(memory_size));
+  for (uint64_t key = 1; key <= kKeyCount; ++key) {
+    EXPECT_FALSE(hash->Get(key).second);
+    hash->Set(key, key);
+  }
+  EXPECT_EQ(hash->Size(), kKeyCount);
+  EXPECT_TRUE(hash->Valid(memory_size));
+  hash->~Hash();
+  free(memory);
+}
+
+TEST(PetHashTest, DeleteReportsWhetherKeyWasPresent) {
+  using Hash                   = base::PetHash<uint64_t, uint64_t>;
+  constexpr uint64_t kCapacity = 64;
+  const uint64_t memory_size   = Hash::MemorySize(kCapacity);
+  void* memory                 = nullptr;
+  ASSERT_EQ(posix_memalign(&memory, alignof(Hash), memory_size), 0);
+  auto* hash = new (memory) Hash();
+  hash->Initialize(kCapacity);
+  hash->Set(7, 70);
+
+  EXPECT_FALSE(hash->Delete(8));
+  EXPECT_TRUE(hash->Delete(7));
+  EXPECT_FALSE(hash->Delete(7));
+
+  hash->~Hash();
+  free(memory);
+}
+
+TEST(PetHashTest, InsertCanExpireAndEvictWhileHoldingChunkLock) {
+  using Hash                   = base::PetHash<uint64_t, uint64_t>;
+  constexpr uint64_t kCapacity = 28;
+  const uint64_t memory_size   = Hash::MemorySize(kCapacity, true);
+  void* memory                 = nullptr;
+  ASSERT_EQ(posix_memalign(&memory, alignof(Hash), memory_size), 0);
+  auto* hash = new (memory) Hash();
+  hash->Initialize(kCapacity, true);
+  // Even keys share a home chunk; the last two overflow into the other one.
+  for (uint64_t key = 2; key <= 32; key += 2)
+    hash->Set(key, key);
+  for (uint64_t key = 1; key <= 19; key += 2)
+    hash->Set(key, key);
+  hash->Set(34, 34, [](const auto& key, const auto&, const bool&) {
+    return key != 2;
+  });
+  EXPECT_FALSE(hash->Get(2).second);
+  EXPECT_TRUE(hash->Get(30).second);
+  EXPECT_TRUE(hash->Get(34).second);
+  EXPECT_EQ(hash->Size(), 26);
+  EXPECT_TRUE(hash->Valid(memory_size));
+
+  uint64_t victim = 0;
+  hash->Set(
+      36,
+      36,
+      [&](const auto& key, const auto&, const bool& force) {
+        if (force)
+          victim = key;
+        return true;
+      },
+      true);
+  EXPECT_NE(victim, 0);
+  EXPECT_FALSE(hash->Get(victim).second);
+  EXPECT_TRUE(hash->Get(36).second);
+  EXPECT_EQ(hash->Size(), 26);
+  EXPECT_TRUE(hash->Valid(memory_size));
+  hash->~Hash();
+  free(memory);
+}
+
+TEST(PetHashTest, BatchSetPreservesInsertAndOverwriteSemantics) {
+  using Hash                   = base::PetHash<uint64_t, uint64_t>;
+  constexpr uint64_t kCapacity = 128;
+
+  const uint64_t memory_size = Hash::MemorySize(kCapacity);
+  void* memory               = nullptr;
+  ASSERT_EQ(posix_memalign(&memory, alignof(Hash), memory_size), 0);
+  auto* hash = new (memory) Hash();
+  hash->Initialize(kCapacity);
+
+  std::vector<uint64_t> keys   = {1, 2, 3};
+  std::vector<uint64_t> values = {10, 20, 30};
+  std::vector<uint64_t> old_values(keys.size(), 99);
+  hash->BatchSet(
+      base::ConstArray<uint64_t>(keys), values.data(), old_values.data());
+  EXPECT_EQ(old_values, std::vector<uint64_t>({0, 0, 0}));
+  EXPECT_EQ(hash->Size(), 3);
+
+  keys   = {2, 4, 1};
+  values = {200, 40, 100};
+  old_values.assign(keys.size(), 99);
+  hash->BatchSet(
+      base::ConstArray<uint64_t>(keys), values.data(), old_values.data());
+  EXPECT_EQ(old_values, std::vector<uint64_t>({20, 0, 10}));
+  EXPECT_EQ(hash->Size(), 4);
+
+  const auto [value1, exists1] = hash->Get(1);
+  const auto [value2, exists2] = hash->Get(2);
+  const auto [value3, exists3] = hash->Get(3);
+  const auto [value4, exists4] = hash->Get(4);
+  EXPECT_TRUE(exists1);
+  EXPECT_TRUE(exists2);
+  EXPECT_TRUE(exists3);
+  EXPECT_TRUE(exists4);
+  EXPECT_EQ(value1, 100);
+  EXPECT_EQ(value2, 200);
+  EXPECT_EQ(value3, 30);
+  EXPECT_EQ(value4, 40);
+  EXPECT_TRUE(hash->Valid(memory_size));
+
+  hash->~Hash();
+  free(memory);
+}
 
 class KVEngineCartesianTest
     : public ::testing::TestWithParam<
@@ -454,7 +656,7 @@ TEST(KVEngineFlatReadTest, DramRowsSupportNonPowerOfTwoByteWidths) {
   std::vector<float> first(kDim);
   std::vector<float> second(kDim);
   for (int64_t column = 0; column < kDim; ++column) {
-    first[static_cast<size_t>(column)] = static_cast<float>(column + 1);
+    first[static_cast<size_t>(column)]  = static_cast<float>(column + 1);
     second[static_cast<size_t>(column)] = static_cast<float>(100 + column);
   }
   std::vector<base::ConstArray<float>> rows = {
@@ -465,14 +667,18 @@ TEST(KVEngineFlatReadTest, DramRowsSupportNonPowerOfTwoByteWidths) {
   const std::vector<uint64_t> get_keys = {202, 303, 101};
   std::vector<float> output(get_keys.size() * kDim, -1.0F);
   BaseKV::BatchGetFlatStats stats;
-  ASSERT_TRUE(engine->BatchGetFlat(base::ConstArray<uint64_t>(get_keys),
-                                   output.data(), get_keys.size(), kDim, 0,
-                                   &stats));
+  ASSERT_TRUE(engine->BatchGetFlat(
+      base::ConstArray<uint64_t>(get_keys),
+      output.data(),
+      get_keys.size(),
+      kDim,
+      0,
+      &stats));
   EXPECT_EQ(stats.missing_rows, 1);
   EXPECT_EQ(std::vector<float>(output.begin(), output.begin() + kDim), second);
-  EXPECT_EQ(std::vector<float>(output.begin() + kDim,
-                               output.begin() + 2 * kDim),
-            std::vector<float>(kDim, 0.0F));
+  EXPECT_EQ(
+      std::vector<float>(output.begin() + kDim, output.begin() + 2 * kDim),
+      std::vector<float>(kDim, 0.0F));
   EXPECT_EQ(std::vector<float>(output.begin() + 2 * kDim, output.end()), first);
 
   engine.reset();
@@ -480,9 +686,9 @@ TEST(KVEngineFlatReadTest, DramRowsSupportNonPowerOfTwoByteWidths) {
 }
 
 TEST(KVEngineFlatReadTest, DramRowsSupportDirectFixedSlices) {
-  constexpr int64_t kDim = 16;
+  constexpr int64_t kDim            = 16;
   constexpr int64_t kMetadataFloats = sizeof(int64_t) / sizeof(float);
-  constexpr int64_t kStoredDim = kMetadataFloats + kDim;
+  constexpr int64_t kStoredDim      = kMetadataFloats + kDim;
   const std::string value_path =
       "/dev/shm/test_kv_engine_flat_slice_" + std::to_string(getpid());
   std::filesystem::create_directories(value_path);
@@ -511,7 +717,7 @@ TEST(KVEngineFlatReadTest, DramRowsSupportDirectFixedSlices) {
   const std::vector<uint64_t> put_keys = {101, 202};
   std::vector<float> first(kStoredDim);
   std::vector<float> second(kStoredDim);
-  const int64_t first_index = 17;
+  const int64_t first_index  = 17;
   const int64_t second_index = 29;
   std::memcpy(first.data(), &first_index, sizeof(first_index));
   std::memcpy(second.data(), &second_index, sizeof(second_index));
@@ -530,19 +736,30 @@ TEST(KVEngineFlatReadTest, DramRowsSupportDirectFixedSlices) {
   std::vector<float> output(get_keys.size() * kDim, -1.0F);
   BaseKV::BatchGetFlatStats stats;
   ASSERT_TRUE(engine->BatchGetFlatRange(
-      base::ConstArray<uint64_t>(get_keys), output.data(), get_keys.size(),
-      kStoredDim, kMetadataFloats, kDim, 0, &stats));
+      base::ConstArray<uint64_t>(get_keys),
+      output.data(),
+      get_keys.size(),
+      kStoredDim,
+      kMetadataFloats,
+      kDim,
+      0,
+      &stats));
   EXPECT_EQ(stats.missing_rows, 1);
   EXPECT_EQ(std::vector<float>(output.begin(), output.begin() + kDim),
             std::vector<float>(second.begin() + kMetadataFloats, second.end()));
-  EXPECT_EQ(std::vector<float>(output.begin() + kDim,
-                               output.begin() + 2 * kDim),
-            std::vector<float>(kDim, 0.0F));
+  EXPECT_EQ(
+      std::vector<float>(output.begin() + kDim, output.begin() + 2 * kDim),
+      std::vector<float>(kDim, 0.0F));
   EXPECT_EQ(std::vector<float>(output.begin() + 2 * kDim, output.end()),
             std::vector<float>(first.begin() + kMetadataFloats, first.end()));
   EXPECT_FALSE(engine->BatchGetFlatRange(
-      base::ConstArray<uint64_t>(get_keys), output.data(), get_keys.size(),
-      kStoredDim, kStoredDim, kDim, 0));
+      base::ConstArray<uint64_t>(get_keys),
+      output.data(),
+      get_keys.size(),
+      kStoredDim,
+      kStoredDim,
+      kDim,
+      0));
 
   engine.reset();
   std::filesystem::remove_all(value_path);
@@ -563,6 +780,7 @@ TEST_P(KVEngineCartesianTest, ApplySgdUpdateFlatUpdatesAndInitializesRows) {
       0);
 
   std::vector<float> grads(keys.size() * kDim, 2.0f);
+  BaseKV::UpdateFlatStats stats;
   ASSERT_TRUE(kv_engine_->ApplySgdUpdateFlat(
       base::ConstArray<uint64_t>(keys),
       grads.data(),
@@ -570,7 +788,10 @@ TEST_P(KVEngineCartesianTest, ApplySgdUpdateFlatUpdatesAndInitializesRows) {
       kDim,
       0.1f,
       0,
-      0));
+      0,
+      &stats));
+  EXPECT_EQ(stats.missing_rows, 1u);
+  EXPECT_GE(stats.batch_get_ns, stats.index_lookup_ns);
 
   for (size_t row = 0; row < keys.size(); ++row) {
     std::string value;
@@ -581,6 +802,40 @@ TEST_P(KVEngineCartesianTest, ApplySgdUpdateFlatUpdatesAndInitializesRows) {
     for (int64_t col = 0; col < kDim; ++col) {
       EXPECT_FLOAT_EQ(floats[col], expected);
     }
+  }
+}
+
+TEST_P(KVEngineCartesianTest,
+       ApplySgdUpdateFlatAccumulatesRepeatedMissingKeys) {
+  if (value_type_ != "DRAM_VALUE_STORE") {
+    GTEST_SKIP() << "Direct flat SGD update requires DRAM_VALUE_STORE";
+  }
+
+  constexpr int64_t kDim     = 32;
+  const uint64_t missing_key = 303;
+  // One unseen key twice in one batch: both gradients must land on the row
+  // created by the first occurrence, in input order.
+  const std::vector<uint64_t> keys = {missing_key, missing_key};
+  std::vector<float> grads(2 * kDim, 0.0f);
+  for (int64_t col = 0; col < kDim; ++col) {
+    grads[col]        = 10.0f;
+    grads[kDim + col] = 4.0f;
+  }
+  ASSERT_TRUE(kv_engine_->ApplySgdUpdateFlat(
+      base::ConstArray<uint64_t>(keys),
+      grads.data(),
+      keys.size(),
+      kDim,
+      0.5f,
+      0,
+      0));
+
+  std::string value;
+  kv_engine_->Get(missing_key, value, 0);
+  ASSERT_EQ(value.size(), sizeof(float) * kDim);
+  const auto* floats = reinterpret_cast<const float*>(value.data());
+  for (int64_t col = 0; col < kDim; ++col) {
+    EXPECT_FLOAT_EQ(floats[col], -7.0f);
   }
 }
 
@@ -1416,4 +1671,681 @@ TEST(KVEngineCompositeConfigTest, DramValueStoreAcceptsDevShmPath) {
          {{"type", "PERSIST_LOOP_SLAB"}, {"capacity_bytes", 1024 * 128}}}}}};
 
   EXPECT_NO_THROW(CreateCompositeEngine(cfg));
+}
+
+TEST(KVEngineFlatReadTest, DramRowsReportMissingPositions) {
+  constexpr int64_t kDim            = 16;
+  constexpr int64_t kMetadataFloats = sizeof(int64_t) / sizeof(float);
+  constexpr int64_t kStoredDim      = kMetadataFloats + kDim;
+
+  const std::string value_path =
+      "/dev/shm/test_kv_engine_flat_missing_" + std::to_string(getpid());
+  std::filesystem::create_directories(value_path);
+
+  struct BackendGuard {
+    base::PMMmapRegisterCenter::Backend previous =
+        base::PMMmapRegisterCenter::GetConfig().backend;
+    ~BackendGuard() {
+      base::PMMmapRegisterCenter::GetConfig().backend = previous;
+    }
+  } backend_guard;
+  base::PMMmapRegisterCenter::GetConfig().backend =
+      base::PMMmapRegisterCenter::Backend::kAnonymousDram;
+
+  BaseKVConfig config;
+  config.num_threads_ = 1;
+  config.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 128},
+      {"index", {{"type", "DRAM_PET_HASH"}}},
+      {"value",
+       {{"type", "DRAM_VALUE_STORE"},
+        {"path", value_path},
+        {"default_value_size_hint", kStoredDim * sizeof(float)},
+        {"dram_allocator",
+         {{"type", "CONCURRENT_SLAB_MEMORY_POOL"},
+          {"capacity_bytes", 64ULL << 20}}}}}};
+  auto resolved = base::ResolveEngine(config);
+  std::unique_ptr<BaseKV> engine(
+      base::Factory<BaseKV, const BaseKVConfig&>::NewInstance(
+          resolved.engine, resolved.cfg));
+  ASSERT_NE(engine, nullptr);
+
+  // Store metadata followed by the embedding slice.
+  const std::vector<uint64_t> put_keys = {101, 202};
+  std::vector<float> first(kStoredDim);
+  std::vector<float> second(kStoredDim);
+  const int64_t first_index  = 17;
+  const int64_t second_index = 29;
+  std::memcpy(first.data(), &first_index, sizeof(first_index));
+  std::memcpy(second.data(), &second_index, sizeof(second_index));
+  for (int64_t column = 0; column < kDim; ++column) {
+    first[static_cast<size_t>(kMetadataFloats + column)] =
+        static_cast<float>(column + 1);
+    second[static_cast<size_t>(kMetadataFloats + column)] =
+        static_cast<float>(100 + column);
+  }
+  std::vector<base::ConstArray<float>> rows = {
+      base::ConstArray<float>(first.data(), static_cast<int>(first.size())),
+      base::ConstArray<float>(second.data(), static_cast<int>(second.size()))};
+  engine->BatchPut(base::ConstArray<uint64_t>(put_keys), &rows, 0);
+
+  // Key 303 is absent; output rows must retain input order.
+  const std::vector<uint64_t> get_keys = {202, 303, 101};
+  std::vector<float> output(get_keys.size() * kDim, -1.0F);
+  std::vector<uint64_t> positions(get_keys.size(), 999);
+  BaseKV::MissingPositionsOutput missing{positions.data(), positions.size(), 0};
+  BaseKV::BatchGetFlatStats stats;
+
+  ASSERT_TRUE(engine->BatchGetFlatRangeWithMissing(
+      base::ConstArray<uint64_t>(get_keys),
+      output.data(),
+      get_keys.size(),
+      kStoredDim,
+      kMetadataFloats,
+      kDim,
+      0,
+      &missing,
+      &stats,
+      false));
+
+  EXPECT_EQ(missing.count, 1U);
+  EXPECT_EQ(positions[0], 1U);
+  EXPECT_EQ(stats.missing_rows, 1U);
+
+  EXPECT_EQ(stats.index_lookup_ns, 0U);
+  EXPECT_EQ(stats.row_copy_ns, 0U);
+
+  for (int64_t i = 0; i < kDim; ++i) {
+    EXPECT_FLOAT_EQ(output[i], second[kMetadataFloats + i]);
+    EXPECT_FLOAT_EQ(output[kDim + i], 0.0F);
+    EXPECT_FLOAT_EQ(output[2 * kDim + i], first[kMetadataFloats + i]);
+  }
+
+  const auto positions_before_failure = positions;
+  // A failed query must clear the count from the previous successful query.
+  EXPECT_FALSE(engine->BatchGetFlatRangeWithMissing(
+      base::ConstArray<uint64_t>(get_keys),
+      nullptr,
+      get_keys.size(),
+      kStoredDim,
+      kMetadataFloats,
+      kDim,
+      0,
+      &missing,
+      nullptr,
+      false));
+  EXPECT_EQ(missing.count, 0U);
+  EXPECT_EQ(positions, positions_before_failure);
+
+  std::vector<uint64_t> small_positions(2, 999);
+  std::vector<float> rejected_output(get_keys.size() * kDim, -1.0F);
+  BaseKV::MissingPositionsOutput too_small{
+      small_positions.data(), small_positions.size(), 123};
+  EXPECT_FALSE(engine->BatchGetFlatRangeWithMissing(
+      base::ConstArray<uint64_t>(get_keys),
+      rejected_output.data(),
+      get_keys.size(),
+      kStoredDim,
+      kMetadataFloats,
+      kDim,
+      0,
+      &too_small,
+      nullptr,
+      false));
+  EXPECT_EQ(too_small.count, 0U);
+  EXPECT_EQ(small_positions[0], 999U);
+  EXPECT_EQ(small_positions[1], 999U);
+  EXPECT_EQ(rejected_output, std::vector<float>(get_keys.size() * kDim, -1.0F));
+
+  const std::vector<uint64_t> hit_keys = {202, 101};
+  std::vector<float> hit_output(hit_keys.size() * kDim, -1.0F);
+  std::vector<uint64_t> hit_positions(hit_keys.size(), 999);
+  BaseKV::MissingPositionsOutput hit_missing{
+      hit_positions.data(), hit_positions.size(), 123};
+
+  ASSERT_TRUE(engine->BatchGetFlatRangeWithMissing(
+      base::ConstArray<uint64_t>(hit_keys),
+      hit_output.data(),
+      hit_keys.size(),
+      kStoredDim,
+      kMetadataFloats,
+      kDim,
+      0,
+      &hit_missing,
+      nullptr,
+      false));
+  ASSERT_EQ(hit_missing.count, 0U);
+  for (int64_t i = 0; i < kDim; ++i) {
+    EXPECT_EQ(hit_output[i], second[kMetadataFloats + i]);
+    EXPECT_EQ(hit_output[i + kDim], first[kMetadataFloats + i]);
+  }
+
+  // Every row in this batch is missing.
+  const std::vector<uint64_t> all_missing_keys = {303, 404, 505};
+  std::vector<float> all_missing_output(all_missing_keys.size() * kDim, -1.0F);
+  std::vector<uint64_t> all_missing_positions(all_missing_keys.size(), 999);
+  BaseKV::MissingPositionsOutput all_missing{
+      all_missing_positions.data(), all_missing_positions.size(), 123};
+  BaseKV::BatchGetFlatStats all_missing_stats;
+
+  ASSERT_TRUE(engine->BatchGetFlatRangeWithMissing(
+      base::ConstArray<uint64_t>(all_missing_keys),
+      all_missing_output.data(),
+      all_missing_keys.size(),
+      kStoredDim,
+      kMetadataFloats,
+      kDim,
+      0,
+      &all_missing,
+      &all_missing_stats,
+      false));
+  EXPECT_EQ(all_missing.count, 3U);
+  EXPECT_EQ(all_missing_stats.missing_rows, 3U);
+  EXPECT_EQ(all_missing_positions[0], 0U);
+  EXPECT_EQ(all_missing_positions[1], 1U);
+  EXPECT_EQ(all_missing_positions[2], 2U);
+  for (float value : all_missing_output) {
+    EXPECT_FLOAT_EQ(value, 0.0F);
+  }
+
+  engine.reset();
+  std::filesystem::remove_all(value_path);
+}
+
+namespace {
+
+class MissingPositionsTestEngine {
+public:
+  explicit MissingPositionsTestEngine(int64_t dim = 16) : dim_(dim) {}
+  static constexpr int64_t kMetadataFloats    = sizeof(int64_t) / sizeof(float);
+  static constexpr uint64_t kPositionSentinel = 999;
+  static constexpr float kValueSentinel       = -1234.0F;
+
+  int64_t Dim() const { return dim_; }
+  int64_t StoredDim() const { return kMetadataFloats + Dim(); }
+
+  void SetUp() {
+    previous_backend_ = base::PMMmapRegisterCenter::GetConfig().backend;
+    base::PMMmapRegisterCenter::GetConfig().backend =
+        base::PMMmapRegisterCenter::Backend::kAnonymousDram;
+    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+    value_path_ =
+        "/dev/shm/test_kv_missing_positions_" + std::to_string(getpid()) + "_" +
+        KVEngineCartesianTest::Sanitize(info->name());
+    std::filesystem::create_directories(value_path_);
+    BaseKVConfig config;
+    config.num_threads_ = 1;
+    config.json_config_ = {
+        {"engine_type", "KVEngineComposite"},
+        {"capacity", 128},
+        {"index", {{"type", "DRAM_PET_HASH"}}},
+        {"value",
+         {{"type", "DRAM_VALUE_STORE"},
+          {"path", value_path_},
+          {"default_value_size_hint", StoredDim() * sizeof(float)},
+          {"dram_allocator",
+           {{"type", "CONCURRENT_SLAB_MEMORY_POOL"},
+            {"capacity_bytes", 64ULL << 20}}}}}};
+    engine_ = CreateCompositeEngine(config);
+    ASSERT_NE(engine_, nullptr);
+    const std::vector<uint64_t> keys = {101, 202, 404};
+    for (uint64_t key : keys) {
+      std::vector<float> row(StoredDim(), 0.0F);
+      const int64_t metadata = static_cast<int64_t>(key + 9000);
+      std::memcpy(row.data(), &metadata, sizeof(metadata));
+      for (int64_t col = 0; col < Dim(); ++col) {
+        row[kMetadataFloats + col] = ExpectedValue(key, col);
+      }
+      engine_->Put(key,
+                   std::string_view(reinterpret_cast<const char*>(row.data()),
+                                    row.size() * sizeof(float)),
+                   0);
+    }
+  }
+
+  ~MissingPositionsTestEngine() {
+    engine_.reset();
+    if (!value_path_.empty())
+      std::filesystem::remove_all(value_path_);
+    base::PMMmapRegisterCenter::GetConfig().backend = previous_backend_;
+  }
+
+  // Key 404 deliberately has a zero embedding: zero values do not imply a miss.
+  static float ExpectedValue(uint64_t key, int64_t col) {
+    if (key == 101)
+      return static_cast<float>(col + 1);
+    if (key == 202)
+      return static_cast<float>(100 + col);
+    return 0.0F;
+  }
+
+  std::vector<float> ExpectedRows(
+      const std::vector<uint64_t>& keys, int64_t offset, int64_t width) const {
+    std::vector<float> expected;
+    for (uint64_t key : keys) {
+      for (int64_t col = 0; col < width; ++col) {
+        expected.push_back(ExpectedValue(key, offset + col));
+      }
+    }
+    return expected;
+  }
+
+  bool Read(const std::vector<uint64_t>& keys,
+            float* values,
+            BaseKV::MissingPositionsOutput* missing,
+            BaseKV::BatchGetFlatStats* stats = nullptr,
+            bool profile                     = false) {
+    return engine_->BatchGetFlatRangeWithMissing(
+        base::ConstArray<uint64_t>(keys),
+        values,
+        keys.size(),
+        StoredDim(),
+        kMetadataFloats,
+        Dim(),
+        0,
+        missing,
+        stats,
+        profile);
+  }
+
+  int64_t dim_;
+  std::unique_ptr<BaseKV> engine_;
+  std::string value_path_;
+  base::PMMmapRegisterCenter::Backend previous_backend_ =
+      base::PMMmapRegisterCenter::GetConfig().backend;
+
+  void DuplicateMissesRemainOrderedAndCompact() {
+    const std::vector<uint64_t> keys = {909, 202, 808, 909, 101, 404, 808};
+    for (bool profile : {false, true}) {
+      SCOPED_TRACE(profile);
+      std::vector<float> output(keys.size() * Dim() + 2, kValueSentinel);
+      std::vector<uint64_t> positions(keys.size() + 2, kPositionSentinel);
+      BaseKV::MissingPositionsOutput missing{
+          positions.data() + 1, keys.size(), 77};
+      BaseKV::BatchGetFlatStats stats{77, 77, 77, 77};
+      ASSERT_TRUE(Read(keys, output.data() + 1, &missing, &stats, profile));
+      ASSERT_EQ(missing.count, 4U);
+      EXPECT_EQ(std::vector<uint64_t>(positions.begin() + 1,
+                                      positions.begin() + 1 + missing.count),
+                (std::vector<uint64_t>{0, 2, 3, 6}));
+      // Only the valid prefix is specified; guards lie outside capacity.
+      EXPECT_EQ(positions.front(), kPositionSentinel);
+      EXPECT_EQ(positions.back(), kPositionSentinel);
+      EXPECT_EQ(stats.missing_rows, 4U);
+      EXPECT_EQ(stats.zero_fill_ns, 0U);
+      if (!profile) {
+        EXPECT_EQ(stats.index_lookup_ns, 0U);
+        EXPECT_EQ(stats.row_copy_ns, 0U);
+      }
+      EXPECT_EQ(output.front(), kValueSentinel);
+      EXPECT_EQ(output.back(), kValueSentinel);
+      EXPECT_EQ(std::vector<float>(output.begin() + 1, output.end() - 1),
+                ExpectedRows(keys, 0, Dim()));
+    }
+  }
+
+  void MissingPositionsDoNotRequireStats() {
+    const std::vector<uint64_t> keys = {808, 404, 808};
+    for (bool profile : {false, true}) {
+      SCOPED_TRACE(profile);
+      std::vector<float> output(keys.size() * Dim(), kValueSentinel);
+      std::vector<uint64_t> positions(keys.size(), kPositionSentinel);
+      BaseKV::MissingPositionsOutput missing{
+          positions.data(), positions.size(), 77};
+      ASSERT_TRUE(Read(keys, output.data(), &missing, nullptr, profile));
+      ASSERT_EQ(missing.count, 2U);
+      EXPECT_EQ(std::vector<uint64_t>(
+                    positions.begin(), positions.begin() + missing.count),
+                (std::vector<uint64_t>{0, 2}));
+      EXPECT_EQ(output, ExpectedRows(keys, 0, Dim()));
+    }
+  }
+
+  void OptionalMissingMatchesLegacyForEveryHitPattern() {
+    const std::vector<std::vector<uint64_t>> batches = {
+        {202, 101, 202, 404}, {909, 808, 909}, {909, 202, 808, 101, 404}};
+    for (const auto& keys : batches) {
+      for (bool profile : {false, true}) {
+        for (bool with_stats : {false, true}) {
+          SCOPED_TRACE(::testing::Message()
+                       << "keys=" << ::testing::PrintToString(keys)
+                       << " profile=" << profile << " stats=" << with_stats);
+          std::vector<float> output(keys.size() * Dim(), kValueSentinel);
+          std::vector<float> legacy(output);
+          BaseKV::BatchGetFlatStats stats{77, 77, 77, 77};
+          BaseKV::BatchGetFlatStats legacy_stats{77, 77, 77, 77};
+          ASSERT_TRUE(Read(
+              keys,
+              output.data(),
+              nullptr,
+              with_stats ? &stats : nullptr,
+              profile));
+          ASSERT_TRUE(engine_->BatchGetFlatRange(
+              base::ConstArray<uint64_t>(keys),
+              legacy.data(),
+              keys.size(),
+              StoredDim(),
+              kMetadataFloats,
+              Dim(),
+              0,
+              with_stats ? &legacy_stats : nullptr,
+              profile));
+          EXPECT_EQ(output, ExpectedRows(keys, 0, Dim()));
+          EXPECT_EQ(legacy, output);
+          if (with_stats) {
+            uint64_t expected_missing = 0;
+            for (uint64_t key : keys)
+              expected_missing += key == 808 || key == 909;
+            EXPECT_EQ(stats.missing_rows, expected_missing);
+            EXPECT_EQ(legacy_stats.missing_rows, expected_missing);
+            EXPECT_EQ(stats.zero_fill_ns, 0U);
+            EXPECT_EQ(legacy_stats.zero_fill_ns, 0U);
+            if (!profile) {
+              EXPECT_EQ(stats.index_lookup_ns, 0U);
+              EXPECT_EQ(stats.row_copy_ns, 0U);
+              EXPECT_EQ(legacy_stats.index_lookup_ns, 0U);
+              EXPECT_EQ(legacy_stats.row_copy_ns, 0U);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  void ReusedOutputsResetCountAcrossBatchSizes() {
+    std::vector<float> output(4 * Dim(), kValueSentinel);
+    std::vector<uint64_t> positions(8, kPositionSentinel);
+    BaseKV::MissingPositionsOutput missing{
+        positions.data() + 1, positions.size() - 2, 77};
+    BaseKV::BatchGetFlatStats stats{77, 77, 77, 77};
+    const std::vector<std::vector<uint64_t>> batches = {
+        {909, 808, 909, 808}, {101, 404}, {202, 909, 101}, {808}};
+    const std::vector<std::vector<uint64_t>> expected_positions = {
+        {0, 1, 2, 3}, {}, {1}, {0}};
+    const std::vector<size_t> counts = {4, 0, 1, 1};
+    for (size_t i = 0; i < batches.size(); ++i) {
+      SCOPED_TRACE(i);
+      const auto before = output;
+      ASSERT_TRUE(Read(batches[i], output.data(), &missing, &stats));
+      ASSERT_EQ(missing.count, counts[i]);
+      EXPECT_EQ(stats.missing_rows, counts[i]);
+      EXPECT_EQ(std::vector<uint64_t>(positions.begin() + 1,
+                                      positions.begin() + 1 + missing.count),
+                expected_positions[i]);
+      EXPECT_EQ(positions.front(), kPositionSentinel);
+      EXPECT_EQ(positions.back(), kPositionSentinel);
+      const size_t written = batches[i].size() * Dim();
+      EXPECT_EQ(std::vector<float>(output.begin(), output.begin() + written),
+                ExpectedRows(batches[i], 0, Dim()));
+      EXPECT_EQ(std::vector<float>(output.begin() + written, output.end()),
+                std::vector<float>(before.begin() + written, before.end()));
+    }
+  }
+
+  void InvalidMissingBuffersRejectBeforeWritingValues() {
+    const std::vector<std::vector<uint64_t>> batches = {{101, 202}, {909, 808}};
+    for (const auto& keys : batches) {
+      for (bool null_positions : {false, true}) {
+        SCOPED_TRACE(null_positions);
+        std::vector<float> output(keys.size() * Dim(), kValueSentinel);
+        std::vector<uint64_t> positions(keys.size(), kPositionSentinel);
+        BaseKV::MissingPositionsOutput missing{
+            null_positions ? nullptr : positions.data(),
+            null_positions ? keys.size() : keys.size() - 1,
+            77};
+        EXPECT_FALSE(Read(keys, output.data(), &missing));
+        EXPECT_EQ(missing.count, 0U);
+        EXPECT_EQ(output, std::vector<float>(output.size(), kValueSentinel));
+        EXPECT_EQ(positions,
+                  std::vector<uint64_t>(positions.size(), kPositionSentinel));
+      }
+    }
+  }
+
+  void InvalidRangeArgumentsMatchLegacyRejection() {
+    struct InvalidArgs {
+      const char* name;
+      int64_t rows, row_dim, offset, width;
+      bool null_values = false;
+    };
+    const std::vector<InvalidArgs> cases = {
+        {"null values", 2, StoredDim(), kMetadataFloats, Dim(), true},
+        {"negative rows", -1, StoredDim(), kMetadataFloats, Dim()},
+        {"key count mismatch", 1, StoredDim(), kMetadataFloats, Dim()},
+        {"zero row dimension", 2, 0, 0, 1},
+        {"negative row dimension", 2, -1, 0, 1},
+        {"negative offset", 2, StoredDim(), -1, Dim()},
+        {"zero slice dimension", 2, StoredDim(), kMetadataFloats, 0},
+        {"negative slice dimension", 2, StoredDim(), kMetadataFloats, -1},
+        {"offset past row", 2, StoredDim(), StoredDim() + 1, 1},
+        {"offset at row end", 2, StoredDim(), StoredDim(), 1},
+        {"slice past row", 2, StoredDim(), kMetadataFloats, Dim() + 1},
+        {"stored size mismatch", 2, StoredDim() + 1, kMetadataFloats, Dim()}};
+    const std::vector<uint64_t> keys = {101, 909};
+    for (const auto& args : cases) {
+      SCOPED_TRACE(args.name);
+      std::vector<float> output(keys.size() * StoredDim(), kValueSentinel);
+      std::vector<uint64_t> positions(keys.size(), kPositionSentinel);
+      BaseKV::MissingPositionsOutput missing{
+          positions.data(), positions.size(), 77};
+      float* values = args.null_values ? nullptr : output.data();
+      EXPECT_FALSE(engine_->BatchGetFlatRangeWithMissing(
+          base::ConstArray<uint64_t>(keys),
+          values,
+          args.rows,
+          args.row_dim,
+          args.offset,
+          args.width,
+          0,
+          &missing));
+      EXPECT_EQ(missing.count, 0U);
+      EXPECT_FALSE(engine_->BatchGetFlatRange(
+          base::ConstArray<uint64_t>(keys),
+          values,
+          args.rows,
+          args.row_dim,
+          args.offset,
+          args.width,
+          0));
+      EXPECT_EQ(output, std::vector<float>(output.size(), kValueSentinel));
+      EXPECT_EQ(positions,
+                std::vector<uint64_t>(positions.size(), kPositionSentinel));
+    }
+  }
+
+  void InteriorAndLastColumnSlicesUseCompactStride() {
+    const std::vector<uint64_t> keys = {202, 909, 101};
+    for (int64_t start : {int64_t{1}, Dim() - 1}) {
+      const int64_t width = Dim() - start;
+      SCOPED_TRACE(start);
+      std::vector<float> output(keys.size() * width + 2, kValueSentinel);
+      std::vector<uint64_t> positions(keys.size(), kPositionSentinel);
+      BaseKV::MissingPositionsOutput missing{
+          positions.data(), positions.size(), 77};
+      ASSERT_TRUE(engine_->BatchGetFlatRangeWithMissing(
+          base::ConstArray<uint64_t>(keys),
+          output.data() + 1,
+          keys.size(),
+          StoredDim(),
+          kMetadataFloats + start,
+          width,
+          0,
+          &missing));
+      ASSERT_EQ(missing.count, 1U);
+      EXPECT_EQ(positions[0], 1U);
+      EXPECT_EQ(output.front(), kValueSentinel);
+      EXPECT_EQ(output.back(), kValueSentinel);
+      EXPECT_EQ(std::vector<float>(output.begin() + 1, output.end() - 1),
+                ExpectedRows(keys, start, width));
+    }
+  }
+
+  void EmptyBatchSucceedsBeforeAndAfterLookup() {
+    // A fresh thread isolates the implementation's thread_local handle buffer.
+    bool cold_result     = false;
+    bool warm_result     = false;
+    bool nonempty_result = false;
+    float output         = kValueSentinel;
+    BaseKV::MissingPositionsOutput missing{nullptr, 0, 77};
+    BaseKV::BatchGetFlatStats stats{77, 77, 77, 77};
+    size_t cold_count = 77;
+    BaseKV::BatchGetFlatStats cold_stats;
+    std::thread worker([&] {
+      cold_result = Read({}, &output, &missing, &stats);
+      cold_count  = missing.count;
+      cold_stats  = stats;
+      std::vector<float> nonempty(Dim());
+      nonempty_result = Read({101}, nonempty.data(), nullptr);
+      missing.count   = 77;
+      stats           = {77, 77, 77, 77};
+      warm_result     = Read({}, &output, &missing, &stats);
+    });
+    worker.join();
+    ASSERT_TRUE(nonempty_result);
+    ::testing::Test::RecordProperty(
+        "empty_cold_result", cold_result ? "true" : "false");
+    ::testing::Test::RecordProperty(
+        "empty_warm_result", warm_result ? "true" : "false");
+    // Empty batches must succeed regardless of prior queries on this thread.
+    EXPECT_EQ(output, kValueSentinel);
+    EXPECT_EQ(cold_count, 0U);
+    EXPECT_EQ(cold_stats.missing_rows, 0U);
+    EXPECT_EQ(cold_stats.index_lookup_ns, 0U);
+    EXPECT_EQ(cold_stats.zero_fill_ns, 0U);
+    EXPECT_EQ(cold_stats.row_copy_ns, 0U);
+    EXPECT_EQ(missing.count, 0U);
+    EXPECT_EQ(stats.missing_rows, 0U);
+    EXPECT_EQ(stats.index_lookup_ns, 0U);
+    EXPECT_EQ(stats.zero_fill_ns, 0U);
+    EXPECT_EQ(stats.row_copy_ns, 0U);
+    EXPECT_TRUE(cold_result);
+    EXPECT_TRUE(warm_result);
+  }
+};
+
+} // namespace
+
+TEST(KVEngineFlatReadTest, DramRowsMissingPositionsAllHit) {
+  MissingPositionsTestEngine test;
+  test.SetUp();
+  ASSERT_NE(test.engine_, nullptr);
+  const std::vector<uint64_t> keys = {202, 404, 101};
+  std::vector<float> output(keys.size() * test.Dim(), test.kValueSentinel);
+  std::vector<uint64_t> positions(keys.size(), test.kPositionSentinel);
+  BaseKV::MissingPositionsOutput missing{
+      positions.data(), positions.size(), 77};
+  BaseKV::BatchGetFlatStats stats{77, 77, 77, 77};
+  ASSERT_TRUE(test.Read(keys, output.data(), &missing, &stats));
+  EXPECT_EQ(missing.count, 0U);
+  EXPECT_EQ(stats.missing_rows, 0U);
+  EXPECT_EQ(output, test.ExpectedRows(keys, 0, test.Dim()));
+}
+
+TEST(KVEngineFlatReadTest, DramRowsMissingPositionsAllMiss) {
+  MissingPositionsTestEngine test;
+  test.SetUp();
+  ASSERT_NE(test.engine_, nullptr);
+  const std::vector<uint64_t> keys = {303, 505, 606};
+  std::vector<float> output(keys.size() * test.Dim(), test.kValueSentinel);
+  std::vector<uint64_t> positions(keys.size(), test.kPositionSentinel);
+  BaseKV::MissingPositionsOutput missing{
+      positions.data(), positions.size(), 77};
+  BaseKV::BatchGetFlatStats stats{77, 77, 77, 77};
+  ASSERT_TRUE(test.Read(keys, output.data(), &missing, &stats));
+  EXPECT_EQ(missing.count, 3U);
+  EXPECT_EQ(stats.missing_rows, 3U);
+  EXPECT_EQ(positions, (std::vector<uint64_t>{0, 1, 2}));
+  EXPECT_EQ(output, std::vector<float>(output.size(), 0.0F));
+}
+
+TEST(KVEngineFlatReadTest, DramRowsMissingPositionsDuplicateKeys) {
+  MissingPositionsTestEngine test;
+  test.SetUp();
+  ASSERT_NE(test.engine_, nullptr);
+  const std::vector<uint64_t> keys = {101, 303, 303, 202};
+  std::vector<float> output(keys.size() * test.Dim(), test.kValueSentinel);
+  std::vector<uint64_t> positions(keys.size(), test.kPositionSentinel);
+  BaseKV::MissingPositionsOutput missing{
+      positions.data(), positions.size(), 77};
+  BaseKV::BatchGetFlatStats stats{77, 77, 77, 77};
+  ASSERT_TRUE(test.Read(keys, output.data(), &missing, &stats));
+  ASSERT_EQ(missing.count, 2U);
+  EXPECT_EQ(stats.missing_rows, 2U);
+  EXPECT_EQ(std::vector<uint64_t>(
+                positions.begin(), positions.begin() + missing.count),
+            (std::vector<uint64_t>{1, 2}));
+  EXPECT_EQ(output, test.ExpectedRows(keys, 0, test.Dim()));
+  test.DuplicateMissesRemainOrderedAndCompact();
+}
+
+TEST(KVEngineFlatReadTest, DramRowsMissingPositionsInsufficientCapacity) {
+  MissingPositionsTestEngine test;
+  test.SetUp();
+  ASSERT_NE(test.engine_, nullptr);
+  const std::vector<uint64_t> keys = {202, 303, 101};
+  std::vector<float> output(keys.size() * test.Dim(), test.kValueSentinel);
+  std::vector<uint64_t> positions(2, test.kPositionSentinel);
+  BaseKV::MissingPositionsOutput missing{
+      positions.data(), positions.size(), 77};
+  EXPECT_FALSE(test.Read(keys, output.data(), &missing));
+  EXPECT_EQ(missing.count, 0U);
+  EXPECT_EQ(positions, std::vector<uint64_t>(2, test.kPositionSentinel));
+  EXPECT_EQ(output, std::vector<float>(output.size(), test.kValueSentinel));
+  missing = {nullptr, keys.size(), 77};
+  EXPECT_FALSE(test.Read(keys, output.data(), &missing));
+  EXPECT_EQ(missing.count, 0U);
+  EXPECT_EQ(output, std::vector<float>(output.size(), test.kValueSentinel));
+  test.InvalidMissingBuffersRejectBeforeWritingValues();
+}
+
+TEST(KVEngineFlatReadTest, DramRowsMissingPositionsOptionalOutput) {
+  MissingPositionsTestEngine test;
+  test.SetUp();
+  ASSERT_NE(test.engine_, nullptr);
+  test.OptionalMissingMatchesLegacyForEveryHitPattern();
+}
+
+TEST(KVEngineFlatReadTest, DramRowsMissingPositionsWithoutProfiling) {
+  MissingPositionsTestEngine test;
+  test.SetUp();
+  ASSERT_NE(test.engine_, nullptr);
+  test.DuplicateMissesRemainOrderedAndCompact();
+  test.MissingPositionsDoNotRequireStats();
+}
+
+TEST(KVEngineFlatReadTest, DramRowsMissingPositionsNonPowerOfTwoWidth) {
+  MissingPositionsTestEngine test(15);
+  test.SetUp();
+  ASSERT_NE(test.engine_, nullptr);
+  test.DuplicateMissesRemainOrderedAndCompact();
+  test.InteriorAndLastColumnSlicesUseCompactStride();
+}
+
+TEST(KVEngineFlatReadTest, DramRowsOriginalFlatRangeRemainsCompatible) {
+  MissingPositionsTestEngine test;
+  test.SetUp();
+  ASSERT_NE(test.engine_, nullptr);
+  test.OptionalMissingMatchesLegacyForEveryHitPattern();
+}
+
+TEST(KVEngineFlatReadTest, DramRowsMissingPositionsResetAcrossQueries) {
+  MissingPositionsTestEngine test;
+  test.SetUp();
+  ASSERT_NE(test.engine_, nullptr);
+  test.ReusedOutputsResetCountAcrossBatchSizes();
+}
+
+TEST(KVEngineFlatReadTest, DramRowsMissingPositionsInvalidRanges) {
+  MissingPositionsTestEngine test;
+  test.SetUp();
+  ASSERT_NE(test.engine_, nullptr);
+  test.InvalidRangeArgumentsMatchLegacyRejection();
+}
+
+TEST(KVEngineFlatReadTest, DramRowsMissingPositionsEmptyBatchColdAndWarm) {
+  MissingPositionsTestEngine test;
+  test.SetUp();
+  ASSERT_NE(test.engine_, nullptr);
+  test.EmptyBatchSucceedsBeforeAndAfterLookup();
 }

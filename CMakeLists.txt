@@ -1,30 +1,18 @@
 cmake_minimum_required(VERSION 3.10)
 
-set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING
+    "Minimum policy version accepted from third-party CMake projects")
 
 option(ENABLE_CUDA "Build with CUDA support" ON)
 option(USE_BRPC_CPU_PROFILER "Enable bRPC builtin CPU profiler" OFF)
-
-if(ENABLE_CUDA AND NOT DEFINED CMAKE_CUDA_COMPILER)
-  set(_recstore_nvcc_candidates
-    /usr/local/cuda/bin/nvcc
-    /usr/bin/nvcc
-  )
-  file(GLOB _recstore_nvcc_glob_candidates "/usr/local/cuda-*/bin/nvcc")
-  list(APPEND _recstore_nvcc_candidates ${_recstore_nvcc_glob_candidates})
-
-  foreach(_recstore_nvcc IN LISTS _recstore_nvcc_candidates)
-    if(EXISTS "${_recstore_nvcc}")
-      set(CMAKE_CUDA_COMPILER "${_recstore_nvcc}" CACHE FILEPATH "CUDA compiler" FORCE)
-      get_filename_component(_recstore_cuda_bin "${_recstore_nvcc}" DIRECTORY)
-      get_filename_component(_recstore_cuda_root "${_recstore_cuda_bin}" DIRECTORY)
-      set(CUDAToolkit_ROOT "${_recstore_cuda_root}" CACHE PATH "CUDA toolkit root" FORCE)
-      set(CUDA_TOOLKIT_ROOT_DIR "${_recstore_cuda_root}" CACHE PATH "CUDA toolkit root (FindCUDA compatibility)" FORCE)
-      message(STATUS "Auto-detected nvcc: ${CMAKE_CUDA_COMPILER}")
-      break()
-    endif()
-  endforeach()
-endif()
+option(USE_PERF_REPORT
+  "Enable performance reporting (sinks selected at runtime in recstore_config.json)" OFF)
+option(USE_GPERF_PROFILING
+  "Enable gperf profiling hooks (referenced by docs/performance/profiling.md)" OFF)
+option(RECSTORE_ENABLE_THIRD_PARTY_ENGINES
+  "Build the optional FASTERKV and HPS storage engines" OFF)
+option(RECSTORE_BUILD_LOCAL_SHM_BENCH
+  "Build local_shm microbenchmark binaries" OFF)
 
 # Single source of truth for the version: the repository-root VERSION file is
 # read here for the CMake build and by pyproject.toml for the package metadata.
@@ -48,18 +36,17 @@ else()
   project(RecStore VERSION ${RECSTORE_VERSION_NUMERIC} LANGUAGES CXX C)
 endif()
 
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL "Export compile commands")
 if(CMAKE_EXPORT_COMPILE_COMMANDS)
-    set(CMAKE_CXX_STANDARD_INCLUDE_DIRECTORIES ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
+  set(CMAKE_CXX_STANDARD_INCLUDE_DIRECTORIES ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
 endif()
 
 set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_VERBOSE_MAKEFILE ON)
 if(ENABLE_CUDA)
   set(CUDA_SEPARABLE_COMPILATION ON)
 endif()
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE INTERNAL "") # works
 
+set(RECSTORE_HUGECTR_CUDA_HEADERS_AVAILABLE OFF)
 if(ENABLE_CUDA)
   find_package(CUDA REQUIRED)
   set(RECSTORE_CUDA_INCLUDE_DIRS ${CUDA_INCLUDE_DIRS} ${CUDA_TOOLKIT_INCLUDE})
@@ -85,26 +72,42 @@ if(ENABLE_CUDA)
       ${RECSTORE_NVML_INCLUDE_DIR}
     )
     list(REMOVE_DUPLICATES RECSTORE_CUDA_INCLUDE_DIRS)
-    set(RECSTORE_HUGECTR_CUDA_HEADERS_AVAILABLE ON)
+    if(RECSTORE_ENABLE_THIRD_PARTY_ENGINES)
+      set(RECSTORE_HUGECTR_CUDA_HEADERS_AVAILABLE ON)
+    endif()
   else()
-    set(RECSTORE_HUGECTR_CUDA_HEADERS_AVAILABLE OFF)
-    message(STATUS
-      "HugeCTR CUDA headers are incomplete; targets including HugeCTR common.hpp will be skipped."
+    if(RECSTORE_ENABLE_THIRD_PARTY_ENGINES)
+      message(FATAL_ERROR
+        "RECSTORE_ENABLE_THIRD_PARTY_ENGINES requires CUDA cublas, curand, and NVML headers."
+      )
+    endif()
+  endif()
+endif()
+
+if(RECSTORE_ENABLE_THIRD_PARTY_ENGINES)
+  if(NOT ENABLE_CUDA)
+    message(FATAL_ERROR
+      "RECSTORE_ENABLE_THIRD_PARTY_ENGINES requires ENABLE_CUDA=ON for HPS."
+    )
+  endif()
+  if(NOT EXISTS "${PROJECT_SOURCE_DIR}/third_party/faster/cc/src/CMakeLists.txt")
+    message(FATAL_ERROR
+      "FASTER is missing; initialize third_party/faster before enabling third-party engines."
+    )
+  endif()
+  if(NOT EXISTS "${PROJECT_SOURCE_DIR}/third_party/HugeCTR/third_party/rocksdb/CMakeLists.txt")
+    message(FATAL_ERROR
+      "HugeCTR is incomplete; initialize third_party/HugeCTR recursively before enabling third-party engines."
     )
   endif()
 endif()
 find_package(OpenMP REQUIRED)
-find_package(Threads)
-
 include(ExternalProject)
-
-
-
 
 set(JEMALLOC_INSTALL_DIR ${CMAKE_BINARY_DIR}/jemalloc-install)
 
 ExternalProject_Add(jemalloc_ext
-  SOURCE_DIR        ${CMAKE_SOURCE_DIR}/third_party/jemalloc   # 你的 jemalloc 源码目录
+  SOURCE_DIR        ${CMAKE_SOURCE_DIR}/third_party/jemalloc
   CONFIGURE_COMMAND autoconf
   BUILD_IN_SOURCE   1
   BUILD_COMMAND     ./configure
@@ -119,71 +122,42 @@ ExternalProject_Add(jemalloc_ext
   INSTALL_COMMAND   $(MAKE) install
 )
 
-
 set(JEMALLOC_LIB_PATH ${JEMALLOC_INSTALL_DIR}/lib/libjemalloc.a)
-
 
 file(MAKE_DIRECTORY ${JEMALLOC_INSTALL_DIR}/include)
 file(MAKE_DIRECTORY ${JEMALLOC_INSTALL_DIR}/lib)
 
-add_library(jemalloc STATIC IMPORTED GLOBAL)   
+add_library(jemalloc STATIC IMPORTED GLOBAL)
 set_target_properties(jemalloc PROPERTIES
   IMPORTED_LOCATION             ${JEMALLOC_LIB_PATH}
   INTERFACE_INCLUDE_DIRECTORIES ${JEMALLOC_INSTALL_DIR}/include
 )
+# Keep the stable je_* aliases when another dependency includes jemalloc first.
+target_compile_definitions(jemalloc INTERFACE JEMALLOC_NO_DEMANGLE)
 add_dependencies(jemalloc jemalloc_ext)
 
-
-list(APPEND CMAKE_BUILD_RPATH   "${JEMALLOC_INSTALL_DIR}/lib")
+list(APPEND CMAKE_BUILD_RPATH "${JEMALLOC_INSTALL_DIR}/lib")
 list(APPEND CMAKE_INSTALL_RPATH "${JEMALLOC_INSTALL_DIR}/lib")
 
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OpenMP_C_FLAGS}")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS} -faligned-new -Wno-unused-function")
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${OpenMP_EXE_LINKER_FLAGS}")
 
-if (OPENMP_FOUND)
-    message(STATUS "OPENMP FOUND")
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OpenMP_C_FLAGS}")
-    # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS} -fuse-ld=mold -faligned-new -Wno-unused-function")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS} -faligned-new -Wno-unused-function")
-    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${OpenMP_EXE_LINKER_FLAGS}")
-endif()
-
-set(CMAKE_CXX_FLAGS  "${CMAKE_CXX_FLAGS} -D_GLIBCXX_USE_CXX11_ABI=1")
-
-
-# setting compiler flags
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -D_GLIBCXX_USE_CXX11_ABI=1")
 
 if(ENABLE_CUDA)
-  set(SM "80;86")
-  foreach(arch_name ${SM})
-    if (arch_name STREQUAL 86 OR 
-      arch_name STREQUAL 80 OR 
-      arch_name STREQUAL 75 OR 
-      arch_name STREQUAL 70 OR 
-      arch_name STREQUAL 61 OR 
-      arch_name STREQUAL 60)
-      list(APPEND cuda_arch_list ${arch_name})
-      message(STATUS "-- Assign GPU architecture (sm=${arch_name})")
-    else()
-      message(FATAL_ERROR "-- Unknown or unsupported GPU architecture (set sm=70)")
-    endif()
-  endforeach()
-
-  list(LENGTH cuda_arch_list cuda_arch_list_length)
-  if(${cuda_arch_list_length} EQUAL 0)
-    list(APPEND cuda_arch_list "80")
-  endif()
-  list(REMOVE_DUPLICATES cuda_arch_list)
-
-  foreach(arch_name ${cuda_arch_list})
+  set(RECSTORE_CUDA_ARCHITECTURES "80;86" CACHE STRING
+      "CUDA compute capabilities to build, without decimal points")
+  foreach(arch_name IN LISTS RECSTORE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -gencode arch=compute_${arch_name},code=sm_${arch_name}")
-  endforeach()
-
-  set(torch_cuda_arch_list)
-  foreach(arch_name ${cuda_arch_list})
     string(SUBSTRING "${arch_name}" 0 1 arch_major)
     string(SUBSTRING "${arch_name}" 1 1 arch_minor)
     list(APPEND torch_cuda_arch_list "${arch_major}.${arch_minor}")
   endforeach()
-  set(TORCH_CUDA_ARCH_LIST "${torch_cuda_arch_list}" CACHE STRING "CUDA architectures used by Torch CMake targets" FORCE)
+  if(NOT DEFINED TORCH_CUDA_ARCH_LIST)
+    set(TORCH_CUDA_ARCH_LIST "${torch_cuda_arch_list}" CACHE STRING
+        "CUDA architectures used by Torch CMake targets")
+  endif()
 endif()
 
 set(CC_WARNING_FLAG "-Wall -Wno-unknown-pragmas -Wno-sign-compare -Wno-unused-parameter -Wno-unused-value -Wno-unused-variable -Wno-attributes -Wno-parentheses -Wno-unused-but-set-variable")
@@ -192,7 +166,7 @@ string(REPLACE " " "," NVCC_WARNING_FLAG ${CC_WARNING_FLAG})
 set(CMAKE_C_FLAGS    "${CMAKE_C_FLAGS} -fPIC -g -ggdb3 -Wall")
 set(CMAKE_CXX_FLAGS  "${CMAKE_CXX_FLAGS} -fPIC -g -ggdb3 ${CC_WARNING_FLAG} --std=c++17")
 if(ENABLE_CUDA)
-  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -ccbin /usr/bin/g++ -rdc=true --std=c++17 -Xcompiler ${NVCC_WARNING_FLAG},-g,-ggdb3,-fPIC -lineinfo --expt-extended-lambda --expt-relaxed-constexpr")
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -rdc=true --std=c++17 -Xcompiler ${NVCC_WARNING_FLAG},-g,-ggdb3,-fPIC -lineinfo --expt-extended-lambda --expt-relaxed-constexpr")
 endif()
 
 set(CMAKE_C_FLAGS_DEBUG    "${CMAKE_C_FLAGS_DEBUG} -fPIC -g -ggdb3 -O0 -Wall")
@@ -202,20 +176,13 @@ if(ENABLE_CUDA)
 endif()
 
 set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -fPIC -g -ggdb3 -O3 -Wall")
-set(CMAKE_CXX_FLAGS_RELEASE   "${CMAKE_C_FLAGS_RELEASE} -fPIC -g -ggdb3 -O3 ${CC_WARNING_FLAG}")
+set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -fPIC -g -ggdb3 -O3 ${CC_WARNING_FLAG}")
 if(ENABLE_CUDA)
   set(CMAKE_CUDA_FLAGS_RELEASE "${CMAKE_CUDA_FLAGS_RELEASE}  -g -Xptxas -O3 -lineinfo -O3 -Xcompiler -O3,${NVCC_WARNING_FLAG},-g,-ggdb3,-fPIC")
 endif()
-
-
-# setting output folder
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-
-# configure_file(${PROJECT_SOURCE_DIR}/HugeCTR/include/config.hpp.in ${PROJECT_SOURCE_DIR}/HugeCTR/include/config.hpp)
-
-# building
 
 # The container installs fmt/gflags/boost/TBB into a dependency prefix
 # (dockerfiles/setup_centos7.sh: DEPS_PREFIX=${RECSTORE_DEPS_PREFIX:-$HOME/recstore_deps})
@@ -247,24 +214,17 @@ list(APPEND CMAKE_PREFIX_PATH "${CMAKE_CURRENT_LIST_DIR}/third_party/grpc-instal
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/FindGRPC.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/common.cmake")
 
-
-
 list(APPEND CMAKE_PREFIX_PATH "${PROJECT_SOURCE_DIR}/third_party/libtorch/libtorch/share/cmake/Torch")
 set(Torch_DIR "${PROJECT_SOURCE_DIR}/third_party/libtorch/libtorch/share/cmake/Torch")
 
-
-
-
-
-
 set(RECSTORE_FOLLY_INSTALL_DIR
     "${PROJECT_SOURCE_DIR}/third_party/folly/folly-install-fPIC/usr/local/lib/cmake/folly")
-set(RECSTORE_FOLLY_BUILD_DIR "${PROJECT_SOURCE_DIR}/third_party/folly/_build")
-set(RECSTORE_FOLLY_BUILD_LIBRARY "${RECSTORE_FOLLY_BUILD_DIR}/libfolly.a")
 set(RECSTORE_GLOG_INSTALL_DIR
     "${PROJECT_SOURCE_DIR}/third_party/glog/glog-install-fPIC/usr/local/lib/cmake/glog")
-set(folly_DIR "${RECSTORE_FOLLY_INSTALL_DIR}")
-set(FOLLY_ROOT_DIR "${folly_DIR}")
+if(NOT folly_DIR)
+  set(folly_DIR "${RECSTORE_FOLLY_INSTALL_DIR}" CACHE PATH
+      "Directory containing folly-config.cmake")
+endif()
 
 set(FMT_DEBUG_POSTFIX "" CACHE STRING "Debug library postfix." FORCE)
 add_subdirectory(third_party/fmt)
@@ -274,56 +234,27 @@ add_library(jemalloc_compat STATIC
 )
 target_link_libraries(jemalloc_compat PUBLIC jemalloc ${CMAKE_DL_LIBS})
 
-if(EXISTS "${RECSTORE_FOLLY_INSTALL_DIR}/folly-config.cmake")
-  find_package(folly REQUIRED)
-  if(TARGET Folly::folly)
-    set_target_properties(Folly::folly PROPERTIES MAP_IMPORTED_CONFIG_DEBUG Release)
-  endif()
-elseif(EXISTS "${RECSTORE_FOLLY_BUILD_LIBRARY}")
-  find_package(Threads REQUIRED)
-  find_package(Boost 1.51.0 REQUIRED COMPONENTS
-    context
-    filesystem
-    program_options
-    regex
-    system
-    thread
-  )
-  add_library(Folly::folly STATIC IMPORTED)
-  set_target_properties(Folly::folly PROPERTIES
-    IMPORTED_LOCATION "${RECSTORE_FOLLY_BUILD_LIBRARY}"
-    INTERFACE_INCLUDE_DIRECTORIES
-      "${PROJECT_SOURCE_DIR}/third_party/folly;${RECSTORE_FOLLY_BUILD_DIR};${PROJECT_SOURCE_DIR}/third_party/liburing/src/include"
-    INTERFACE_LINK_LIBRARIES
-      "fmt::fmt;Threads::Threads;Boost::context;Boost::filesystem;Boost::program_options;Boost::regex;Boost::system;Boost::thread;/usr/lib/x86_64-linux-gnu/libdouble-conversion.so;/usr/lib/x86_64-linux-gnu/libgflags.so.2.2.2;glog::glog;jemalloc_compat;/usr/lib/x86_64-linux-gnu/libevent.so;/usr/lib/x86_64-linux-gnu/libz.so;/usr/lib/x86_64-linux-gnu/libssl.so;/usr/lib/x86_64-linux-gnu/libcrypto.so;/usr/lib/x86_64-linux-gnu/libbz2.so;/usr/lib/x86_64-linux-gnu/liblzma.so;/usr/lib/x86_64-linux-gnu/liblz4.so;/usr/lib/x86_64-linux-gnu/libzstd.so;/usr/lib/x86_64-linux-gnu/libsnappy.so;/usr/local/lib/libdwarf.a;/usr/lib/x86_64-linux-gnu/libiberty.a;/usr/lib/x86_64-linux-gnu/libaio.so;${PROJECT_SOURCE_DIR}/third_party/liburing/src/liburing.a;dl;/usr/lib/x86_64-linux-gnu/libunwind.so"
-  )
-else()
-  add_library(Folly::folly INTERFACE IMPORTED)
-  target_include_directories(Folly::folly INTERFACE
-    ${PROJECT_SOURCE_DIR}/third_party/folly
-    ${PROJECT_SOURCE_DIR}/third_party/folly/_build
-  )
+find_package(folly CONFIG REQUIRED)
+if(TARGET Folly::folly)
+  set_target_properties(Folly::folly PROPERTIES MAP_IMPORTED_CONFIG_DEBUG Release)
 endif()
 find_package(gflags REQUIRED)
-
-if(EXISTS "${PROJECT_SOURCE_DIR}/third_party/folly/folly-install-fPIC/usr/local/include")
-  include_directories(${PROJECT_SOURCE_DIR}/third_party/folly/folly-install-fPIC/usr/local/include)
-  link_directories(${PROJECT_SOURCE_DIR}/third_party/folly/folly-install-fPIC/usr/local/lib)
-endif()
-include_directories(
-  ${PROJECT_SOURCE_DIR}/third_party/folly
-  ${PROJECT_SOURCE_DIR}/third_party/folly/_build
-)
 
 if(Boost_INCLUDE_DIR)
   include_directories(${Boost_INCLUDE_DIR})
 endif()
 
-set(glog_DIR "${RECSTORE_GLOG_INSTALL_DIR}")
+if(NOT glog_DIR)
+  set(glog_DIR "${RECSTORE_GLOG_INSTALL_DIR}" CACHE PATH
+      "Directory containing glog-config.cmake")
+endif()
 if(EXISTS "${RECSTORE_GLOG_INSTALL_DIR}/glog-config.cmake")
   find_package(glog CONFIG REQUIRED)
 elseif(EXISTS "${PROJECT_SOURCE_DIR}/third_party/glog/CMakeLists.txt")
-  add_subdirectory(third_party/glog EXCLUDE_FROM_ALL)
+  # glog registers its unit tests with CTest. Keep them in the default build:
+  # otherwise `ctest` reports six "Not Run" entries for binaries that are
+  # excluded from `all`.
+  add_subdirectory(third_party/glog)
 else()
   find_package(glog CONFIG REQUIRED)
 endif()
@@ -338,19 +269,12 @@ elseif(TARGET gflags::gflags AND NOT TARGET gflags)
 endif()
 
 
-if(OPENMP_FOUND)
-  if(ENABLE_CUDA)
-    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcompiler -fopenmp")
-  endif()
-  message(STATUS "add -fopenmp to compiler")
-else()
-  message(FATAL_ERROR "without openmp the multi-node all2all will fail")
+if(ENABLE_CUDA)
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcompiler -fopenmp")
 endif()
 
 add_subdirectory(third_party/googletest)
 add_subdirectory(third_party/json)
-# add_subdirectory(third_party/pybind11)
-# add_subdirectory(third_party/mimalloc)
 
 # pybind11 is not vendored, so locate its CMake package here instead of relying
 # on a pre-populated cache: a fresh configure (for example after
@@ -388,37 +312,20 @@ if(EXISTS "${PYBIND11_CMAKE_DIR}/pybind11Config.cmake")
 endif()
 find_package(pybind11 REQUIRED)
 
-set(CTEST_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/Testing")
 enable_testing()
 
 include_directories(
   ${PROJECT_SOURCE_DIR}/src
-)
-include_directories(
   ${PROJECT_SOURCE_DIR}
-)
-if(EXISTS "${PROJECT_SOURCE_DIR}/third_party/folly/folly-install-fPIC/usr/local/include")
-  include_directories(
-    ${PROJECT_SOURCE_DIR}/third_party/folly/folly-install-fPIC/usr/local/include
-  )
-endif()
-include_directories(
   ${PROJECT_SOURCE_DIR}/third_party/folly
   ${PROJECT_SOURCE_DIR}/third_party/folly/_build
 )
 
-
-set(ONEAPI_ROOT /opt/intel/oneapi)
-set(TBB_ROOT ${ONEAPI_ROOT}/tbb/latest/lib)
-list(APPEND CMAKE_PREFIX_PATH ${TBB_ROOT}/cmake)
 find_package(TBB REQUIRED)
 
-
-message(STATUS "CMAKE_CUDA_FLAGS: ${CMAKE_CUDA_FLAGS}")
 add_subdirectory(${PROJECT_SOURCE_DIR}/src)
 
 set(YCSB_SRC_DIR ${CMAKE_SOURCE_DIR}/third_party/ycsb)
-set(YCSB_BIN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ycsb-build)
 option(RECSTORE_ENABLE_HDRHISTOGRAM_PROGRAMS "Build HdrHistogram programs/tests under third_party/ycsb" OFF)
 set(YCSB_REQUIRED_FILES
   "${YCSB_SRC_DIR}/CMakeLists.txt"

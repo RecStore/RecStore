@@ -23,9 +23,10 @@
 #include "base/timer.h"
 #include "ps/base/base_ps_server.h"
 #include "ps/base/cache_ps_impl.h"
+#include "ps/base/checkpoint_restore_startup.h"
 #include "ps/base/parameters.h"
+#include "ps/base/shard_endpoint.h"
 #include "ps_brpc.pb.h"
-#include "recstore_config.h"
 #include "src/base/config.h"
 
 #ifdef ENABLE_PERF_REPORT
@@ -171,8 +172,9 @@ SelectBRPCShardConfigs(const nlohmann::json& cache_ps_config,
   return SelectShardConfigsInternal(cache_ps_config, local_shard_id);
 }
 
-BRPCParameterServiceImpl::BRPCParameterServiceImpl(CachePS* cache_ps)
-    : cache_ps_(cache_ps) {
+BRPCParameterServiceImpl::BRPCParameterServiceImpl(CachePS* cache_ps,
+                                                   int shard_id)
+    : cache_ps_(cache_ps), shard_id_(shard_id) {
   start_time_ = std::chrono::steady_clock::now();
 }
 
@@ -231,162 +233,172 @@ void BRPCParameterServiceImpl::GetParameter(
   }
   bool isPerf = request->has_perf() && request->perf();
 
-  if (isPerf) {
-    xmh::PerfCounter::Record("PS Get Keys", keys_array.Size());
-  }
-
-  xmh::Timer timer_ps_get_req("PS GetParameter Req");
-  ParameterCompressor compressor;
-
-  RECSTORE_LOG_EVERY_MS(INFO, 1000)
-      << "[bRPC PS] Getting " << keys_array.Size() << " keys";
-
-  int total_dim = 0;
-
-#ifdef ENABLE_PERF_REPORT
-  auto cache_loop_start = std::chrono::high_resolution_clock::now();
-#endif
-  std::vector<ParameterPack> packs;
-  packs.reserve(keys_array.Size());
-  cache_ps_->GetParameterRun2Completion(keys_array, packs, 0);
-
-  {
-    int est_bytes = 0;
-    for (const auto& pack : packs) {
-      est_bytes += ParameterCompressItem::GetSize(pack.dim);
+  // Keep an engine exception inside this RPC: an uncaught throw would take
+  // down the whole server process, unlike the RDMA/local_shm transports.
+  try {
+    if (isPerf) {
+      xmh::PerfCounter::Record("PS Get Keys", keys_array.Size());
     }
-    compressor.Reserve(static_cast<int>(packs.size()), est_bytes);
-  }
 
-  for (auto& pack : packs) {
-    compressor.AddItem(pack, nullptr);
-    total_dim += pack.dim;
-  }
+    xmh::Timer timer_ps_get_req("PS GetParameter Req");
+    ParameterCompressor compressor;
+
+    RECSTORE_LOG_EVERY_MS(INFO, 1000)
+        << "[bRPC PS] Getting " << keys_array.Size() << " keys";
+
+    int total_dim = 0;
+
 #ifdef ENABLE_PERF_REPORT
-  auto cache_loop_end = std::chrono::high_resolution_clock::now();
-  auto cache_loop_duration =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          cache_loop_end - cache_loop_start)
-          .count();
-  double cache_loop_start_us =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          cache_loop_start.time_since_epoch())
-          .count();
+    auto cache_loop_start = std::chrono::high_resolution_clock::now();
+#endif
+    std::vector<ParameterPack> packs;
+    packs.reserve(keys_array.Size());
+    cache_ps_->GetParameterRun2Completion(keys_array, packs, 0);
 
-  std::string report_id_cache =
-      "brpc_server::GetParameter|" +
-      std::to_string(static_cast<uint64_t>(cache_loop_start_us));
-  report("embread_stages",
-         report_id_cache.c_str(),
-         "cache_lookup_us",
-         static_cast<double>(cache_loop_duration));
+    {
+      int est_bytes = 0;
+      for (const auto& pack : packs) {
+        est_bytes += ParameterCompressItem::GetSize(pack.dim);
+      }
+      compressor.Reserve(static_cast<int>(packs.size()), est_bytes);
+    }
 
-  FlameGraphData cache_loop_fg = {
-      "brpc_server::CacheGet_Loop",
-      cache_loop_start_us,
-      4, // level
-      static_cast<double>(cache_loop_duration),
-      static_cast<double>(cache_loop_duration)};
-  if (trace_id != 0) {
-    std::string cache_unique_id =
-        "embread_debug|" +
+    for (auto& pack : packs) {
+      compressor.AddItem(pack, nullptr);
+      total_dim += pack.dim;
+    }
+#ifdef ENABLE_PERF_REPORT
+    auto cache_loop_end = std::chrono::high_resolution_clock::now();
+    auto cache_loop_duration =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            cache_loop_end - cache_loop_start)
+            .count();
+    double cache_loop_start_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            cache_loop_start.time_since_epoch())
+            .count();
+
+    std::string report_id_cache =
+        "brpc_server::GetParameter|" +
         std::to_string(static_cast<uint64_t>(cache_loop_start_us));
-    report_flame_graph(
-        "emb_read_flame_map", cache_unique_id.c_str(), cache_loop_fg);
-  }
+    report("embread_stages",
+           report_id_cache.c_str(),
+           "cache_lookup_us",
+           static_cast<double>(cache_loop_duration));
 
-  auto toblock_start = std::chrono::high_resolution_clock::now();
+    FlameGraphData cache_loop_fg = {
+        "brpc_server::CacheGet_Loop",
+        cache_loop_start_us,
+        4, // level
+        static_cast<double>(cache_loop_duration),
+        static_cast<double>(cache_loop_duration)};
+    if (trace_id != 0) {
+      std::string cache_unique_id =
+          "embread_debug|" +
+          std::to_string(static_cast<uint64_t>(cache_loop_start_us));
+      report_flame_graph(
+          "emb_read_flame_map", cache_unique_id.c_str(), cache_loop_fg);
+    }
+
+    auto toblock_start = std::chrono::high_resolution_clock::now();
 #endif
 
-  compressor.AppendToIOBuf(&cntl->response_attachment());
+    compressor.AppendToIOBuf(&cntl->response_attachment());
 
 #ifdef ENABLE_PERF_REPORT
-  auto toblock_end = std::chrono::high_resolution_clock::now();
-  auto toblock_duration =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          toblock_end - toblock_start)
-          .count();
-  double toblock_start_us =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          toblock_start.time_since_epoch())
-          .count();
-  FlameGraphData toblock_fg = {
-      "brpc_server::Compressor_ToBlock",
-      toblock_start_us,
-      4, // level
-      static_cast<double>(toblock_duration),
-      static_cast<double>(toblock_duration)};
-  if (trace_id != 0) {
-    std::string toblock_unique_id =
-        "embread_debug|" +
-        std::to_string(static_cast<uint64_t>(toblock_start_us));
-    report_flame_graph(
-        "emb_read_flame_map", toblock_unique_id.c_str(), toblock_fg);
-  }
+    auto toblock_end = std::chrono::high_resolution_clock::now();
+    auto toblock_duration =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            toblock_end - toblock_start)
+            .count();
+    double toblock_start_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            toblock_start.time_since_epoch())
+            .count();
+    FlameGraphData toblock_fg = {
+        "brpc_server::Compressor_ToBlock",
+        toblock_start_us,
+        4, // level
+        static_cast<double>(toblock_duration),
+        static_cast<double>(toblock_duration)};
+    if (trace_id != 0) {
+      std::string toblock_unique_id =
+          "embread_debug|" +
+          std::to_string(static_cast<uint64_t>(toblock_start_us));
+      report_flame_graph(
+          "emb_read_flame_map", toblock_unique_id.c_str(), toblock_fg);
+    }
 #endif
 
-  total_get_requests_++;
-  total_get_keys_ += keys_array.Size();
-  total_get_bytes_ += total_dim * sizeof(float);
+    total_get_requests_++;
+    total_get_keys_ += keys_array.Size();
+    total_get_bytes_ += total_dim * sizeof(float);
 
-  if (isPerf) {
-    timer_ps_get_req.end();
-  } else {
-    timer_ps_get_req.destroy();
-  }
+    if (isPerf) {
+      timer_ps_get_req.end();
+    } else {
+      timer_ps_get_req.destroy();
+    }
 
 #ifdef ENABLE_PERF_REPORT
-  auto end_time = std::chrono::high_resolution_clock::now();
-  auto duration =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          end_time - start_time)
-          .count();
-  report("ps_server_latency",
-         "GetParameter",
-         "latency_us",
-         static_cast<double>(duration));
+    auto end_time = std::chrono::high_resolution_clock::now();
+    auto duration =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            end_time - start_time)
+            .count();
+    report("ps_server_latency",
+           "GetParameter",
+           "latency_us",
+           static_cast<double>(duration));
 
-  double start_us_for_key =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          start_time.time_since_epoch())
-          .count();
-  std::string op_latency_key =
-      "EmbRead|" + std::to_string(static_cast<uint64_t>(start_us_for_key));
-  report("op_latency",
-         op_latency_key.c_str(),
-         "recserver_us",
-         static_cast<double>(duration));
+    double start_us_for_key =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            start_time.time_since_epoch())
+            .count();
+    std::string op_latency_key =
+        "EmbRead|" + std::to_string(static_cast<uint64_t>(start_us_for_key));
+    report("op_latency",
+           op_latency_key.c_str(),
+           "recserver_us",
+           static_cast<double>(duration));
 
-  double start_us =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          start_time.time_since_epoch())
-          .count();
+    double start_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            start_time.time_since_epoch())
+            .count();
 
-  std::string report_id = "brpc_server::GetParameter|" +
-                          std::to_string(static_cast<uint64_t>(start_us));
+    std::string report_id = "brpc_server::GetParameter|" +
+                            std::to_string(static_cast<uint64_t>(start_us));
 
-  report("embread_stages",
-         report_id.c_str(),
-         "duration_us",
-         static_cast<double>(duration));
+    report("embread_stages",
+           report_id.c_str(),
+           "duration_us",
+           static_cast<double>(duration));
 
-  report("embread_stages",
-         report_id.c_str(),
-         "request_size",
-         static_cast<double>(keys_array.Size()));
+    report("embread_stages",
+           report_id.c_str(),
+           "request_size",
+           static_cast<double>(keys_array.Size()));
 
-  FlameGraphData fg_data = {
-      "brpc_server::GetParameter",
-      start_us,
-      3, // level
-      static_cast<double>(duration),
-      static_cast<double>(duration)};
-  if (trace_id != 0) {
-    std::string req_unique_id =
-        "embread_debug|" + std::to_string(static_cast<uint64_t>(start_us));
-    report_flame_graph("emb_read_flame_map", req_unique_id.c_str(), fg_data);
-  }
+    FlameGraphData fg_data = {
+        "brpc_server::GetParameter",
+        start_us,
+        3, // level
+        static_cast<double>(duration),
+        static_cast<double>(duration)};
+    if (trace_id != 0) {
+      std::string req_unique_id =
+          "embread_debug|" + std::to_string(static_cast<uint64_t>(start_us));
+      report_flame_graph("emb_read_flame_map", req_unique_id.c_str(), fg_data);
+    }
 #endif
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "[bRPC PS] GetParameter failed: " << e.what();
+    cntl->SetFailed(EINVAL, "GetParameter failed: %s", e.what());
+  } catch (...) {
+    LOG(ERROR) << "[bRPC PS] GetParameter failed: unknown exception";
+    cntl->SetFailed(EINVAL, "GetParameter failed: unknown exception");
+  }
 }
 
 void BRPCParameterServiceImpl::Command(
@@ -418,6 +430,40 @@ void BRPCParameterServiceImpl::Command(
       arg2.push_back(each);
     }
     cache_ps_->Initialize(arg1, arg2);
+  } else if (request->command() ==
+                 recstoreps_brpc::PSCommand::SAVE_CHECKPOINT ||
+             request->command() ==
+                 recstoreps_brpc::PSCommand::LOAD_CHECKPOINT) {
+    if (request->arg1_size() != 1 || request->arg2_size() != 1 ||
+        request->arg1(0).empty() || request->arg2(0).empty()) {
+      cntl->SetFailed(EINVAL, "checkpoint command requires path and metadata");
+      return;
+    }
+    std::string shard_metadata;
+    std::string metadata_error;
+    if (!CachePS::PrepareCheckpointMetadata(
+            request->arg2(0), shard_id_, &shard_metadata, &metadata_error)) {
+      cntl->SetFailed(EINVAL, "%s", metadata_error.c_str());
+      return;
+    }
+    const bool save =
+        request->command() == recstoreps_brpc::PSCommand::SAVE_CHECKPOINT;
+    try {
+      const bool ok =
+          save ? cache_ps_->SaveCheckpoint(request->arg1(0), shard_metadata)
+               : cache_ps_->LoadCheckpoint(request->arg1(0), shard_metadata);
+      if (!ok) {
+        cntl->SetFailed(
+            EIO,
+            "%s",
+            save ? "checkpoint save failed" : "checkpoint load failed");
+        return;
+      }
+      response->set_reply("ok");
+    } catch (const std::exception& e) {
+      cntl->SetFailed(EIO, "%s", e.what());
+      return;
+    }
   } else if (request->command() == recstoreps_brpc::PSCommand::LOAD_FAKE_DATA) {
     if (request->arg1_size() != 1 ||
         static_cast<size_t>(request->arg1(0).size()) != sizeof(int64_t)) {
@@ -507,14 +553,22 @@ void BRPCParameterServiceImpl::PutParameter(
       reinterpret_cast<const ParameterCompressReader*>(payload_data);
   if (!reader->Valid(payload_size)) {
     LOG(ERROR) << "PutParameter invalid payload, size=" << payload_size;
+    cntl->SetFailed(EINVAL, "PutParameter invalid payload");
     return;
   }
   int size             = reader->item_size();
   uint64_t total_bytes = 0;
 
-  for (int i = 0; i < size; i++) {
-    cache_ps_->PutSingleParameter(reader->item(i), 0);
-    total_bytes += reader->item(i)->dim * sizeof(float);
+  try {
+    for (int i = 0; i < size; i++) {
+      cache_ps_->PutSingleParameter(reader->item(i), 0);
+      total_bytes += reader->item(i)->dim * sizeof(float);
+    }
+  } catch (const std::exception& error) {
+    // An engine exception must not unwind through brpc's dispatch frame.
+    LOG(ERROR) << "PutParameter failed: " << error.what();
+    cntl->SetFailed(brpc::EINTERNAL, "PutParameter failed: %s", error.what());
+    return;
   }
 
   total_put_requests_++;
@@ -595,7 +649,8 @@ void BRPCParameterServiceImpl::UpdateParameter(
 #ifdef ENABLE_PERF_REPORT
     before_cache_update_time = std::chrono::high_resolution_clock::now();
 #endif
-    success = cache_ps_->UpdateParameter(table_name, reader, 0);
+    success = cache_ps_->UpdateParameter(
+        table_name, reader, 0, request->learning_rate());
 
     RECSTORE_LOG_EVERY_MS(INFO, 2000)
         << "UpdateParameter: table=" << table_name << ", keys=" << size;
@@ -790,8 +845,10 @@ public:
           }
 
           auto cache_ps = std::make_unique<CachePS>(shard_config);
+          recstore::RestoreCheckpointFromServerConfig(
+              cache_ps.get(), shard, config_["cache_ps"]);
           auto service =
-              std::make_unique<BRPCParameterServiceImpl>(cache_ps.get());
+              std::make_unique<BRPCParameterServiceImpl>(cache_ps.get(), shard);
 
           brpc::Server server;
           brpc::ServerOptions options;
@@ -830,8 +887,28 @@ public:
       std::cout << "Starting single parameter server (bRPC)" << std::endl;
       std::string server_address =
           "0.0.0.0:" + std::to_string(FLAGS_brpc_server_port);
+      int service_shard_id = 0;
+      try {
+        const auto endpoint = recstore::SelectSingleShardEndpoint(
+            config_["cache_ps"], local_shard_id);
+        if (endpoint.has_value()) {
+          server_address   = recstore::FormatShardEndpoint(*endpoint);
+          service_shard_id = endpoint->shard;
+          std::cout << "Using configured single-shard listen address "
+                    << server_address << std::endl;
+        } else {
+          LOG(WARNING) << "cache_ps.servers is missing; falling back to "
+                       << server_address;
+        }
+      } catch (const std::exception& e) {
+        LOG(FATAL) << "Invalid single-shard listen configuration: " << e.what();
+        return;
+      }
       auto cache_ps = std::make_unique<CachePS>(config_["cache_ps"]);
-      auto service = std::make_unique<BRPCParameterServiceImpl>(cache_ps.get());
+      recstore::RestoreCheckpointFromServerConfig(
+          cache_ps.get(), service_shard_id, config_["cache_ps"]);
+      auto service = std::make_unique<BRPCParameterServiceImpl>(
+          cache_ps.get(), service_shard_id);
 
       std::atomic<bool> metrics_running{true};
       std::thread metrics_thread([&service, &metrics_running]() {
@@ -910,3 +987,17 @@ int main(int argc, char** argv) {
   return 0;
 }
 #endif
+
+void recstore::BRPCParameterServiceImpl::SparseGradientCommit(
+    google::protobuf::RpcController*,
+    const recstoreps_brpc::SparseGradientCommitRequest* request,
+    recstoreps_brpc::SparseGradientCommitResponse* reply,
+    google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  try {
+    reply->set_committed_step(cache_ps_->SparseGradientCommit(
+        request->table_name(), request->payload(), 0));
+  } catch (const std::exception& error) {
+    reply->set_error(error.what());
+  }
+}

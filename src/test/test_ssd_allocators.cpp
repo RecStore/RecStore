@@ -1,9 +1,13 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -24,6 +28,15 @@ public:
   InMemoryIOBackend() : IOBackend(MakeConfig()) {}
 
   void init() override {}
+
+  std::chrono::microseconds read_delay{0};
+  bool fail_writes = false;
+
+  void BatchWritePages(const std::vector<IOEntry>& entries) override {
+    if (fail_writes)
+      throw std::runtime_error("injected SSD write failure");
+    IOBackend::BatchWritePages(entries);
+  }
 
   void*
   GetPage(coroutine<void>::push_type&, uint64_t, PageID_t page_id) override {
@@ -73,6 +86,10 @@ protected:
   }
 
   void ReadPageSync(PageID_t page_id, char* buffer) override {
+    if (read_delay.count() > 0) {
+      std::this_thread::sleep_for(read_delay);
+    }
+    std::lock_guard<std::mutex> lock(page_mu_);
     auto it = pages_.find(page_id);
     if (it == pages_.end()) {
       std::memset(buffer, 0, PAGE_SIZE);
@@ -89,6 +106,7 @@ protected:
   }
 
   void WritePageSync(PageID_t page_id, char* buffer) override {
+    std::lock_guard<std::mutex> lock(page_mu_);
     auto& page = pages_[page_id];
     if (page.empty()) {
       page.resize(PAGE_SIZE, 0);
@@ -104,6 +122,7 @@ private:
   }
 
   std::unordered_map<PageID_t, std::vector<char>> pages_;
+  std::mutex page_mu_;
 };
 
 int BuddyLevelForRequest(size_t data_size, int min_block_size, int num_levels) {
@@ -228,6 +247,94 @@ TEST(SsdBuddyAllocatorTest, AllocWriteReadAndReuse) {
   const uint64_t h2 = alloc.Alloc(data.size());
   ASSERT_NE(h2, SsdBlockAllocator::kInvalidHandle);
   EXPECT_EQ(h2, h1);
+}
+
+TEST(SsdBuddyAllocatorTest, CapacityAndFreeDoNotDependOnPayloadHeader) {
+  InMemoryIOBackend backend;
+  SsdBuddyAllocator alloc(&backend, 128, 4, 2048, 0);
+  const std::string payload(64, 'a');
+
+  // This allocator has room for one 1024-byte block.
+  for (bool write_payload : {false, true}) {
+    const auto handle = alloc.Alloc(512);
+    ASSERT_NE(handle, SsdBlockAllocator::kInvalidHandle);
+    EXPECT_EQ(alloc.SlotCapacity(handle), 1016);
+    if (write_payload) {
+      alloc.Write(handle, payload.data(), payload.size());
+      EXPECT_EQ(alloc.SlotCapacity(handle), 1016);
+      std::string actual(payload.size(), '\0');
+      EXPECT_EQ(alloc.Read(handle, actual.data(), actual.size()),
+                payload.size());
+      EXPECT_EQ(actual, payload);
+    }
+    alloc.Free(handle);
+  }
+  EXPECT_NE(alloc.Alloc(512), SsdBlockAllocator::kInvalidHandle);
+}
+
+// Buddy blocks are 256 B here, so 16 of them share one 4 KiB page. Unlike the
+// slab allocator, buddy serializes every device read and write behind io_mu_,
+// so its page read-modify-write cycle is already atomic; this test pins that
+// invariant so a future per-page stripe refactor cannot silently drop updates.
+TEST(SsdBuddyAllocatorTest, ConcurrentWritesToSlotsSharingPagesKeepUpdates) {
+  InMemoryIOBackend backend;
+  // Widen the read->write window so unserialized writers would race.
+  backend.read_delay = std::chrono::microseconds(200);
+  SsdBuddyAllocator alloc(
+      &backend,
+      /*min_block_size=*/128,
+      /*num_levels=*/6,
+      /*capacity_bytes=*/32768,
+      /*base_byte_offset=*/0);
+
+  constexpr size_t kThreads   = 8;
+  constexpr size_t kPerThread = 8;
+  constexpr size_t kValueSize = 128;
+  constexpr size_t kRounds    = 3;
+  constexpr int kBaseByte     = 1;
+
+  std::vector<uint64_t> handles(kThreads * kPerThread);
+  for (auto& handle : handles) {
+    handle = alloc.Alloc(kValueSize);
+    ASSERT_NE(handle, SsdBlockAllocator::kInvalidHandle);
+  }
+
+  for (size_t round = 0; round < kRounds; ++round) {
+    std::atomic<size_t> ready{0};
+    std::vector<std::thread> writers;
+    writers.reserve(kThreads);
+    for (size_t t = 0; t < kThreads; ++t) {
+      writers.emplace_back([&, t] {
+        const std::string payload(
+            kValueSize, static_cast<char>(kBaseByte + round * kThreads + t));
+        ++ready;
+        while (ready.load() < kThreads) {
+        }
+        for (size_t i = 0; i < kPerThread; ++i) {
+          alloc.Write(
+              handles[t * kPerThread + i], payload.data(), payload.size());
+        }
+      });
+    }
+    for (auto& writer : writers) {
+      writer.join();
+    }
+
+    backend.read_delay = std::chrono::microseconds(0);
+    for (size_t t = 0; t < kThreads; ++t) {
+      const std::string expected(
+          kValueSize, static_cast<char>(kBaseByte + round * kThreads + t));
+      for (size_t i = 0; i < kPerThread; ++i) {
+        std::vector<char> out(kValueSize, 0);
+        const size_t slot = t * kPerThread + i;
+        ASSERT_EQ(alloc.Read(handles[slot], out.data(), out.size()), kValueSize)
+            << "round=" << round << " slot=" << slot;
+        EXPECT_EQ(std::string(out.begin(), out.end()), expected)
+            << "round=" << round << " slot=" << slot;
+      }
+    }
+    backend.read_delay = std::chrono::microseconds(200);
+  }
 }
 
 TEST(SsdBuddyAllocatorTest, OversizedValueThrows) {
@@ -539,4 +646,233 @@ TEST(SsdSlabAllocatorTest, AllocSpansMultipleBlocks) {
   EXPECT_EQ(std::string(buf.data(), buf.data() + b.size()), b);
 }
 
+// Regression for #273: slots are packed, so a slot can start near the end of a
+// page and continue into the next one. Patching per _slot_ made the following
+// slot's page write revert the straddling slot's tail.
+TEST(SsdSlabAllocatorTest, BatchAllocAndWriteKeepsSlotsCrossingPageBoundaries) {
+  InMemoryIOBackend backend;
+  SsdSlabAllocator alloc(
+      &backend,
+      /*size_classes=*/{128},
+      /*total_capacity_bytes=*/SsdSlabAllocator::kBlockSize,
+      /*base_byte_offset=*/0);
+
+  // 128 B value + 4 B header = 132 B slots, 31 per 4 KiB page.
+  constexpr size_t kValueSize = 128;
+  constexpr size_t kSlots     = 96;
+
+  std::vector<std::string> values;
+  std::vector<SsdBlockAllocator::WriteEntry> entries;
+  values.reserve(kSlots);
+  entries.reserve(kSlots);
+  for (size_t i = 0; i < kSlots; ++i) {
+    values.emplace_back(kValueSize, static_cast<char>(i + 1));
+    entries.push_back({values.back().data(), kValueSize});
+  }
+
+  const std::vector<uint64_t> handles = alloc.BatchAllocAndWrite(entries);
+  ASSERT_EQ(handles.size(), kSlots);
+  for (size_t i = 0; i < kSlots; ++i) {
+    ASSERT_NE(handles[i], SsdBlockAllocator::kInvalidHandle);
+    std::vector<char> out(kValueSize, 0);
+    ASSERT_EQ(alloc.Read(handles[i], out.data(), out.size()), kValueSize)
+        << "slot=" << i;
+    EXPECT_EQ(std::string(out.begin(), out.end()), values[i]) << "slot=" << i;
+  }
+
+  // A batch shares page images across rows, including duplicate handles and
+  // the values that straddle page boundaries.
+  std::vector<std::array<char, kValueSize>> buffers(kSlots + 1);
+  std::vector<SsdBlockAllocator::ReadEntry> reads;
+  for (size_t i = 0; i < kSlots; ++i) {
+    reads.push_back({handles[i], buffers[i].data()});
+  }
+  reads.push_back({handles[30], buffers.back().data()});
+  backend.ResetReadStats();
+  std::vector<size_t> sizes;
+  alloc.BatchRead(reads, sizes);
+  EXPECT_EQ(backend.GetReadStats().page_reads, 4U);
+  ASSERT_EQ(sizes.size(), kSlots + 1);
+  for (size_t i = 0; i < kSlots; ++i) {
+    EXPECT_EQ(sizes[i], kValueSize);
+    EXPECT_EQ(std::string(buffers[i].data(), kValueSize), values[i]);
+  }
+  EXPECT_EQ(std::string(buffers.back().data(), kValueSize), values[30]);
+  alloc.BatchRead({}, sizes);
+  EXPECT_TRUE(sizes.empty());
+
+  std::vector<SsdBlockAllocator::WriteEntry> updates;
+  for (size_t i = 0; i < kSlots; ++i) {
+    values[i].assign(kValueSize, static_cast<char>(i + 7));
+    updates.push_back({values[i].data(), kValueSize});
+  }
+  backend.ResetReadStats();
+  backend.ResetWriteStats();
+  alloc.BatchWrite(handles, updates);
+  EXPECT_EQ(backend.GetReadStats().page_reads, 4U);
+  EXPECT_EQ(backend.GetWriteStats().page_writes, 4U);
+  EXPECT_EQ(backend.GetWriteStats().bytes_written, 4U * PAGE_SIZE);
+  alloc.BatchRead(reads, sizes);
+  for (size_t i = 0; i < kSlots; ++i) {
+    EXPECT_EQ(std::string(buffers[i].data(), sizes[i]), values[i]);
+  }
+}
+
+// Regression for #273: single-key writes used to be a page-level
+// read-modify-write with no serialization, so writers whose slots shared a page
+// lost each other's updates.
+TEST(SsdSlabAllocatorTest, ConcurrentWritesToSlotsSharingPagesKeepUpdates) {
+  InMemoryIOBackend backend;
+  // Widen the read->write window so racing writers reliably read the same page
+  // image unless the page is serialized.
+  backend.read_delay = std::chrono::microseconds(200);
+  SsdSlabAllocator alloc(
+      &backend,
+      /*size_classes=*/{128},
+      /*total_capacity_bytes=*/SsdSlabAllocator::kBlockSize,
+      /*base_byte_offset=*/0);
+
+  constexpr size_t kThreads   = 8;
+  constexpr size_t kPerThread = 8;
+  constexpr size_t kValueSize = 128;
+  constexpr size_t kRounds    = 3;
+  constexpr int kBaseByte     = 1;
+
+  std::vector<uint64_t> handles(kThreads * kPerThread);
+  for (auto& handle : handles) {
+    handle = alloc.Alloc(kValueSize);
+    ASSERT_NE(handle, SsdBlockAllocator::kInvalidHandle);
+  }
+  // 64 slots * 132 B span less than three pages, so the threads necessarily
+  // share pages.
+
+  for (size_t round = 0; round < kRounds; ++round) {
+    std::atomic<size_t> ready{0};
+    std::vector<std::thread> writers;
+    writers.reserve(kThreads);
+    for (size_t t = 0; t < kThreads; ++t) {
+      writers.emplace_back([&, t] {
+        const std::string payload(
+            kValueSize, static_cast<char>(kBaseByte + round * kThreads + t));
+        ++ready;
+        while (ready.load() < kThreads) {
+        }
+        for (size_t i = 0; i < kPerThread; ++i) {
+          alloc.Write(
+              handles[t * kPerThread + i], payload.data(), payload.size());
+        }
+      });
+    }
+    for (auto& writer : writers) {
+      writer.join();
+    }
+
+    backend.read_delay = std::chrono::microseconds(0);
+    for (size_t t = 0; t < kThreads; ++t) {
+      const std::string expected(
+          kValueSize, static_cast<char>(kBaseByte + round * kThreads + t));
+      for (size_t i = 0; i < kPerThread; ++i) {
+        std::vector<char> out(kValueSize, 0);
+        const size_t slot = t * kPerThread + i;
+        ASSERT_EQ(alloc.Read(handles[slot], out.data(), out.size()), kValueSize)
+            << "round=" << round << " slot=" << slot;
+        EXPECT_EQ(std::string(out.begin(), out.end()), expected)
+            << "round=" << round << " slot=" << slot;
+      }
+    }
+    backend.read_delay = std::chrono::microseconds(200);
+  }
+}
+
+// Same race on the bulk insert path: several loaders allocate and write packed
+// slots concurrently, so their page read-modify-write cycles overlap.
+TEST(SsdSlabAllocatorTest, ConcurrentBatchAllocAndWriteKeepsEverySlot) {
+  InMemoryIOBackend backend;
+  SsdSlabAllocator alloc(
+      &backend,
+      /*size_classes=*/{64},
+      /*total_capacity_bytes=*/2 * SsdSlabAllocator::kBlockSize,
+      /*base_byte_offset=*/0);
+
+  // 64 B value + 4 B header = 68 B slots, 60 per page.
+  constexpr size_t kValueSize = 64;
+  constexpr size_t kThreads   = 8;
+  constexpr size_t kPerThread = 128;
+
+  std::atomic<size_t> ready{0};
+  std::vector<std::thread> loaders;
+  std::vector<std::vector<uint64_t>> thread_handles(kThreads);
+  std::vector<std::string> thread_payloads(kThreads);
+  for (size_t t = 0; t < kThreads; ++t) {
+    thread_payloads[t] = std::string(kValueSize, static_cast<char>(t + 1));
+  }
+  backend.read_delay = std::chrono::microseconds(200);
+  for (size_t t = 0; t < kThreads; ++t) {
+    loaders.emplace_back([&, t] {
+      std::vector<SsdBlockAllocator::WriteEntry> entries(
+          kPerThread,
+          SsdBlockAllocator::WriteEntry{
+              thread_payloads[t].data(), thread_payloads[t].size()});
+      ++ready;
+      while (ready.load() < kThreads) {
+      }
+      thread_handles[t] = alloc.BatchAllocAndWrite(entries);
+    });
+  }
+  for (auto& loader : loaders) {
+    loader.join();
+  }
+  backend.read_delay = std::chrono::microseconds(0);
+
+  for (size_t t = 0; t < kThreads; ++t) {
+    ASSERT_EQ(thread_handles[t].size(), kPerThread) << "thread=" << t;
+    for (size_t i = 0; i < kPerThread; ++i) {
+      const uint64_t handle = thread_handles[t][i];
+      ASSERT_NE(handle, SsdBlockAllocator::kInvalidHandle)
+          << "thread=" << t << " slot=" << i;
+      std::vector<char> out(kValueSize, 0);
+      ASSERT_EQ(alloc.Read(handle, out.data(), out.size()), kValueSize)
+          << "thread=" << t << " slot=" << i;
+      EXPECT_EQ(std::string(out.begin(), out.end()), thread_payloads[t])
+          << "thread=" << t << " slot=" << i;
+    }
+  }
+}
+
 } // namespace
+
+TEST(SsdSlabAllocatorTest, FailedSingleWriteReleasesItsSlot) {
+  InMemoryIOBackend backend;
+  SsdSlabAllocator alloc(&backend, {128}, 64ULL << 20, 0);
+  std::array<char, 128> payload{};
+  const uint64_t expected = alloc.Alloc(payload.size());
+  ASSERT_NE(expected, SsdBlockAllocator::kInvalidHandle);
+  alloc.Free(expected);
+  backend.fail_writes = true;
+  EXPECT_THROW(alloc.AllocAndWrite(payload.data(), payload.size()),
+               std::runtime_error);
+  backend.fail_writes   = false;
+  const uint64_t reused = alloc.AllocAndWrite(payload.data(), payload.size());
+  EXPECT_EQ(reused, expected);
+  alloc.Free(reused);
+}
+
+TEST(SsdSlabAllocatorTest, CorruptLengthCannotReadTheNextSlot) {
+  InMemoryIOBackend backend;
+  SsdSlabAllocator alloc(&backend, {128}, 64ULL << 20, 0);
+  std::array<char, 128> payload;
+  payload.fill('v');
+  const uint64_t handle = alloc.AllocAndWrite(payload.data(), payload.size());
+  ASSERT_NE(handle, SsdBlockAllocator::kInvalidHandle);
+  char* page                    = static_cast<char*>(backend.GetPage(0));
+  const uint32_t corrupt_length = 129;
+  std::memcpy(page, &corrupt_length, sizeof(corrupt_length));
+  backend.Unpin(0, page, true);
+  std::array<char, 256> output;
+  output.fill('x');
+  EXPECT_EQ(alloc.Read(handle, output.data(), output.size()), payload.size());
+  EXPECT_EQ(std::memcmp(output.data(), payload.data(), payload.size()), 0);
+  EXPECT_EQ(output[payload.size()], 'x');
+  EXPECT_EQ(alloc.Read(handle, nullptr, output.size()), 0U);
+  alloc.Free(handle);
+}

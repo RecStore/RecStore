@@ -65,8 +65,18 @@ public:
 
   ~BRPCParameterClient() {}
 
+  int64_t ExchangeSparseGradientCommit(const std::string& table,
+                                       const std::string& payload) override;
+
   int GetParameter(const base::ConstArray<uint64_t>& keys,
                    base::RecTensor& values) override;
+
+  bool GetParameterFlatWithFound(
+      const base::ConstArray<uint64_t>& keys,
+      float* values,
+      uint8_t* found,
+      int64_t num_rows,
+      int64_t embedding_dim) override;
 
   int PutParameter(const base::ConstArray<uint64_t>& keys,
                    const base::RecTensor& values) override;
@@ -84,12 +94,19 @@ public:
   bool LoadCkpt(const std::vector<std::string>& model_config_path,
                 const std::vector<std::string>& emb_file_path);
 
+  // Save/load all rows of this shard under the caller's metadata identity.
+  bool
+  SaveCheckpoint(const std::string& path, const std::string& metadata) override;
+  bool
+  LoadCheckpoint(const std::string& path, const std::string& metadata) override;
+
   bool PutParameter(const std::vector<uint64_t>& keys,
                     const base::RecTensor& values);
 
   int UpdateParameter(const std::string& table_name,
                       const base::ConstArray<uint64_t>& keys,
-                      const base::RecTensor& grads) override;
+                      const base::RecTensor& grads,
+                      float learning_rate = 0.0f) override;
 
   int InitEmbeddingTable(const std::string& table_name,
                          const recstore::EmbeddingTableConfig& config) override;
@@ -117,6 +134,17 @@ protected:
   std::vector<int32_t> offset_;
 
 private:
+  bool
+  Checkpoint(const std::string& path, const std::string& metadata, bool save);
+
+  // Shared request/response loop for GetParameter and
+  // GetParameterFlatWithFound. When found != nullptr each row is marked
+  // present iff the server returned a non-empty compressed item for it.
+  int GetParameterImpl(const base::ConstArray<uint64_t>& keys,
+                       float* dst,
+                       int64_t embedding_dim,
+                       uint8_t* found);
+
   std::unordered_map<uint64_t, struct BrpcPrefetchBatch> prefetch_batches_;
   uint64_t next_prefetch_id_ = 1;
 };

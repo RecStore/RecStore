@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <boost/coroutine2/all.hpp>
+#include <cmath>
 #include <cstring>
 #include <cstdint>
 #include <exception>
@@ -23,6 +24,8 @@
 #include "storage/kv_engine/engine_selector.h"
 #include "optimizer/optimizer.h"
 #include "ps/local_shm/local_shm_stage_report.h"
+#include "ps/base/checkpoint_restore.h"
+#include "ps/base/sparse_gradient_commit.h"
 
 #ifdef ENABLE_PERF_REPORT
 #  include <chrono>
@@ -66,6 +69,20 @@ public:
 
   CachePS(json config) {
     LOG(INFO) << "cache ps config: " << config.dump(2);
+    if (config.contains("max_batch_keys_size")) {
+      LOG(WARNING)
+          << "cache_ps.max_batch_keys_size is deprecated and ignored; use "
+             "distributed_client.max_keys_per_request for client batching";
+    }
+    const auto value_config =
+        config.at("base_kv_config").value("value", json::object());
+    const auto tiering = value_config.value("tiering", json::object());
+    if (tiering.value("online_admission", false) &&
+        config.value("optimizer", json::object()).value("type", "SGD") !=
+            "SGD") {
+      throw std::invalid_argument(
+          "online tiered admission currently requires SGD");
+    }
     BaseKVConfig kv_config;
     kv_config.num_threads_ = config["num_threads"].get<int>();
     kv_config.json_config_ = config["base_kv_config"];
@@ -76,6 +93,11 @@ public:
   }
 
   ~CachePS() {}
+
+  std::string ExtraResultFields() const {
+    base_kv_->DrainBackgroundWork();
+    return base_kv_->ExtraResultFields();
+  }
 
   bool Initialize(const std::vector<std::string>& model_config_path,
                   const std::vector<std::string>& emb_file_path) {
@@ -116,6 +138,23 @@ public:
     active_checkpoint_identity_ = identity;
     checkpoint_dirty_.store(false, std::memory_order_relaxed);
     return true;
+  }
+
+  // Validate client-supplied checkpoint metadata and bind it to this shard.
+  // Transports share this so the accepted payload, the key-layout marker, and
+  // the injected shard_id cannot drift apart.
+  static bool PrepareCheckpointMetadata(
+      const std::string& metadata,
+      int shard_id,
+      std::string* bound_metadata,
+      std::string* error) {
+    try {
+      *bound_metadata = recstore::BindCheckpointMetadata(metadata, shard_id);
+      return true;
+    } catch (const std::exception& e) {
+      *error = e.what();
+      return false;
+    }
   }
 
   bool LoadCheckpoint(const std::string& path,
@@ -303,7 +342,8 @@ public:
       int64_t num_rows,
       int64_t embedding_dim,
       int tid,
-      FlatGetProfile* profile = nullptr) {
+      FlatGetProfile* profile = nullptr,
+      uint8_t* found          = nullptr) {
     if (values == nullptr) {
       LOG(ERROR) << "GetParameterFlat values pointer is null";
       return false;
@@ -324,7 +364,7 @@ public:
     BaseKV::BatchGetFlatStats* flat_stats_ptr =
         profile != nullptr ? &flat_stats : nullptr;
     const bool flat_ok = base_kv_->BatchGetFlat(
-        keys, values, num_rows, embedding_dim, tid, flat_stats_ptr);
+        keys, values, num_rows, embedding_dim, tid, flat_stats_ptr, found);
     if (flat_ok) {
       if (profile != nullptr) {
         profile->batch_get_ns = static_cast<std::uint64_t>(
@@ -384,6 +424,9 @@ public:
     std::uint64_t missing_zero_fill_ns = 0;
     for (int64_t row = 0; row < num_rows; ++row) {
       const auto& slice = value_slices[static_cast<size_t>(row)];
+      if (found != nullptr) {
+        found[row] = slice.Size() > 0 ? 1 : 0;
+      }
       if (slice.Size() > 0) {
         std::memcpy(values + row * embedding_dim,
                     slice.Data(),
@@ -485,6 +528,101 @@ public:
 
   /// optimizer interface
 
+  void FailSparseGradientSession(const std::string& table,
+                                 const std::string& payload) {
+    sparse_gradient_commits_.FailSession(table, payload);
+  }
+
+  int64_t SparseGradientCommit(const std::string& table,
+                               std::string payload,
+                               unsigned tid,
+                               int exact_owner_rank = -1) {
+    recstore::SparseGradientCommitHeader h;
+    try {
+      // InitTable()/Clear() mutate table_configs_ under checkpoint_mu_; take
+      // the same lock for the pre-check instead of reading it unlocked.
+      std::lock_guard<std::mutex> checkpoint_lock(checkpoint_mu_);
+      h = recstore::DecodeSparseGradientCommit(payload);
+      if (h.version == 4 &&
+          (exact_owner_rank < 0 || exact_owner_rank >= 2 ||
+           (h.rows && h.rank != static_cast<uint32_t>(exact_owner_rank))))
+        throw std::invalid_argument(
+            "Exact replacement requires the server-bound owner rank");
+      const auto* sgd = dynamic_cast<SGD*>(optimizer_.get());
+      if (!sgd || sgd->LearningRate() != h.learning_rate) {
+        throw std::runtime_error("Sparse gradient commit requires matching "
+                                 "client/PS SGD learning rates");
+      }
+      const auto config = table_configs_.find(table);
+      if (config == table_configs_.end() ||
+          config->second.embedding_dim != h.dim) {
+        throw std::runtime_error(
+            "Sparse gradient commit table or dimension mismatch");
+      }
+    } catch (...) {
+      sparse_gradient_commits_.FailSession(table, payload);
+      throw;
+    }
+    return sparse_gradient_commits_.Exchange(
+        table,
+        std::move(payload),
+        [&](const std::vector<uint64_t>& keys,
+            const std::vector<float>& grads) {
+          if (h.version == 4) {
+            // Experimental initialized DRAM namespace, with no external
+            // writers. This lock excludes CachePS checkpoint/load/clear while
+            // direct rows are validated and copied. The client must read old
+            // weights only after the previous global commit; V4 does not prove
+            // their freshness.
+            std::lock_guard<std::mutex> checkpoint_lock(checkpoint_mu_);
+            const auto tag =
+                MakeTensorTag(table_configs_.at(table).table_id, 0, 1);
+            for (uint64_t key : keys)
+              if (ExtractKeyTag(key) != tag)
+                throw std::runtime_error(
+                    "Exact replacement key/table tag mismatch");
+            if (!recstore::CanonicalAllFinite(grads.data(), grads.size()))
+              throw std::invalid_argument(
+                  "Non-finite exact replacement candidate");
+            const auto backing     = base_kv_->GetRDMABackingRegion();
+            const size_t row_bytes = size_t(h.dim) * sizeof(float);
+            if (!backing.data || backing.size < row_bytes)
+              throw std::runtime_error(
+                  "Exact replacement requires direct DRAM backing");
+            std::vector<base::ConstArray<float>> current;
+            base_kv_->BatchGet(base::ConstArray<uint64_t>(keys), &current, tid);
+            if (current.size() != keys.size())
+              throw std::runtime_error("Exact replacement row count mismatch");
+            const auto begin = reinterpret_cast<uintptr_t>(backing.data);
+            for (const auto& row : current) {
+              const auto address = reinterpret_cast<uintptr_t>(row.Data());
+              if (row.Size() != h.dim || address < begin ||
+                  address - begin > backing.size - row_bytes)
+                throw std::runtime_error(
+                    "Exact replacement requires existing direct D128 rows");
+            }
+            // The whole owner step passes every check before any value is
+            // written.
+            for (size_t row = 0; row < keys.size(); ++row)
+              std::memcpy(const_cast<float*>(current[row].Data()),
+                          grads.data() + row * h.dim,
+                          row_bytes);
+            MarkCheckpointDirty();
+            return;
+          }
+          if (!UpdateParameterFlat(
+                  table,
+                  base::ConstArray<uint64_t>(keys.data(), keys.size()),
+                  grads.data(),
+                  keys.size(),
+                  h.dim,
+                  tid)) {
+            throw std::runtime_error("Sparse gradient commit optimizer failed");
+          }
+        },
+        exact_owner_rank);
+  }
+
   int InitTable(const std::string& table_name,
                 uint64_t num_embeddings,
                 uint64_t embedding_dim,
@@ -511,9 +649,13 @@ public:
 
   bool UpdateParameter(const std::string& table_name,
                        const ParameterCompressReader* reader,
-                       unsigned tid) {
+                       unsigned tid,
+                       float learning_rate = 0.0f) {
     if (!optimizer_) {
       LOG(ERROR) << "Optimizer not initialized. Please call InitTable first.";
+      return false;
+    }
+    if (!CheckLearningRate(table_name, learning_rate)) {
       return false;
     }
 
@@ -528,7 +670,8 @@ public:
       const float* grads,
       int64_t num_rows,
       int64_t embedding_dim,
-      unsigned tid) {
+      unsigned tid,
+      float learning_rate = 0.0f) {
     if (grads == nullptr) {
       LOG(ERROR) << "UpdateParameterFlat grads pointer is null";
       return false;
@@ -547,6 +690,9 @@ public:
       LOG(ERROR) << "Optimizer not initialized. Please call InitTable first.";
       return false;
     }
+    if (!CheckLearningRate(table_name, learning_rate)) {
+      return false;
+    }
     optimizer_->UpdateFlat(
         table_name, keys, grads, num_rows, embedding_dim, tid);
     MarkCheckpointDirty();
@@ -554,6 +700,27 @@ public:
   }
 
 private:
+  // The server optimizer owns the learning rate. A client that advertises a
+  // different rate must fail instead of being silently ignored.
+  bool CheckLearningRate(const std::string& table_name, float client_lr) const {
+    if (client_lr <= 0.0f) {
+      return true;
+    }
+    const float server_lr = optimizer_->LearningRate();
+    if (server_lr <= 0.0f) {
+      return true;
+    }
+    const float scale = std::max(1.0f, std::abs(server_lr));
+    if (std::abs(client_lr - server_lr) <= 1e-6f * scale) {
+      return true;
+    }
+    LOG(ERROR) << "UpdateParameter learning rate mismatch for table "
+               << table_name << ": client=" << client_lr
+               << " server=" << server_lr;
+    return false;
+  }
+
+  recstore::SparseGradientCommitCoordinator sparse_gradient_commits_;
   void MarkCheckpointDirty() {
     if (!checkpoint_dirty_.load(std::memory_order_relaxed)) {
       checkpoint_dirty_.store(true, std::memory_order_relaxed);

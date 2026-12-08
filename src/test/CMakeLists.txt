@@ -16,6 +16,22 @@ function(add_python_unittest _name)
     )
 endfunction()
 
+# Python unittests under recstore/unittest import the package as recstore.*,
+# so they need src/python/pytorch on PYTHONPATH; the working directory stays at
+# the repo root so model_zoo.* and tools.* imports keep working.
+function(add_recstore_unittest _name)
+    add_test(
+        NAME ${_name}
+        COMMAND ${Python3_EXECUTABLE} -m unittest ${ARGN}
+    )
+    set_tests_properties(
+        ${_name}
+        PROPERTIES
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/src/python/pytorch;PYTHONDONTWRITEBYTECODE=1"
+    )
+endfunction()
+
 add_subdirectory(small_tests)
 add_subdirectory(server_mgr)
 
@@ -47,6 +63,7 @@ target_link_libraries(coroutine PUBLIC
     ${BOOST_LIBRARIES}
     boost_context
     boost_coroutine
+    glog
 )
 
 add_executable(test_extendible_hash test_extendible_hash.cpp)
@@ -81,6 +98,54 @@ target_link_libraries(test_ssd_allocators PUBLIC
 )
 add_test(NAME test_ssd_allocators COMMAND test_ssd_allocators)
 
+add_executable(test_ssd_layout test_ssd_layout.cpp)
+target_link_libraries(test_ssd_layout PUBLIC
+    ssd_layout
+    gtest
+    gtest_main
+    pthread
+)
+add_test(NAME test_ssd_layout COMMAND test_ssd_layout)
+
+# CCEH has no build target of its own; compile it into this test so the
+# index implementation is exercised without changing the production build.
+add_executable(test_cceh
+    test_cceh.cpp
+    ${PROJECT_SOURCE_DIR}/src/storage/index/ssd/CCEH.cpp
+)
+target_link_libraries(test_cceh PUBLIC
+    base
+    io_backend
+    boost_context
+    boost_coroutine
+    gtest
+    gtest_main
+    pthread
+)
+add_test(NAME test_cceh COMMAND test_cceh)
+set_tests_properties(test_cceh PROPERTIES
+    LABELS "storage;slow"
+    TIMEOUT 600
+    RUN_SERIAL TRUE
+)
+
+add_executable(test_ssd_static_layout_value_store
+    test_ssd_static_layout_value_store.cpp)
+target_link_libraries(test_ssd_static_layout_value_store PUBLIC
+    base
+    base_memory
+    ps_common
+    kv_engine
+    gtest
+    gtest_main
+    boost_context
+    boost_coroutine
+    pthread
+    TBB::tbb
+)
+add_test(NAME test_ssd_static_layout_value_store
+         COMMAND test_ssd_static_layout_value_store)
+
 add_executable(test_r2_allocator test_r2_allocator.cpp)
 target_link_libraries(test_r2_allocator PUBLIC
     base_memory
@@ -94,7 +159,7 @@ add_executable(test_io_uring_test_utils test_io_uring_test_utils.cpp)
 target_link_libraries(test_io_uring_test_utils PUBLIC
     gtest
     gtest_main
-    uring
+    iouring_backend
     pthread
 )
 add_test(NAME test_io_uring_test_utils COMMAND test_io_uring_test_utils)
@@ -116,6 +181,34 @@ target_link_libraries(test_rectensor PUBLIC
     pthread
 )
 add_test(NAME test_rectensor COMMAND test_rectensor)
+
+add_executable(test_parameter_compress test_parameter_compress.cpp)
+target_link_libraries(test_parameter_compress PUBLIC
+    base
+    ps_base
+    gtest
+    gtest_main
+    pthread
+)
+add_test(NAME test_parameter_compress COMMAND test_parameter_compress)
+
+add_executable(test_sparse_gradient_commit test_sparse_gradient_commit.cpp)
+target_link_libraries(test_sparse_gradient_commit PUBLIC base gtest gtest_main pthread)
+add_test(NAME test_sparse_gradient_commit COMMAND test_sparse_gradient_commit)
+
+add_executable(test_framework_op_runtime test_framework_op_runtime.cpp)
+target_link_libraries(test_framework_op_runtime PRIVATE base glog gtest gtest_main pthread)
+add_test(NAME test_framework_op_runtime COMMAND test_framework_op_runtime)
+
+# The BagPipe policy test uses only the standard library and GoogleTest.
+add_executable(test_bagpipe_metadata test_bagpipe_metadata.cpp)
+target_link_libraries(test_bagpipe_metadata PRIVATE gtest gtest_main)
+add_test(NAME test_bagpipe_metadata COMMAND test_bagpipe_metadata)
+
+# Single-shard listen-address selection shared by the gRPC and bRPC servers.
+add_executable(test_shard_endpoint test_shard_endpoint.cpp)
+target_link_libraries(test_shard_endpoint PRIVATE base gtest gtest_main pthread)
+add_test(NAME test_shard_endpoint COMMAND test_shard_endpoint)
 
 add_executable(test_optimizer test_optimizer.cpp)
 target_link_libraries(test_optimizer PUBLIC
@@ -146,6 +239,16 @@ target_link_libraries(test_concurrent_slab_memory_pool PUBLIC
     pthread
 )
 add_test(NAME test_concurrent_slab_memory_pool COMMAND test_concurrent_slab_memory_pool)
+
+add_executable(test_persist_loop_slab_allocator test_persist_loop_slab_allocator.cpp)
+target_link_libraries(test_persist_loop_slab_allocator PUBLIC
+    base
+    base_memory
+    gtest
+    gtest_main
+    pthread
+)
+add_test(NAME test_persist_loop_slab_allocator COMMAND test_persist_loop_slab_allocator)
 
 set(RECSTORE_KVENGINE_TEST_DEFS)
 if(TARGET fasterkv_backend)
@@ -196,7 +299,87 @@ target_link_libraries(test_kvengine_checkpoint PUBLIC
 )
 add_test(NAME test_kvengine_checkpoint COMMAND test_kvengine_checkpoint)
 
-if(RECSTORE_HUGECTR_CUDA_HEADERS_AVAILABLE)
+add_executable(test_checkpoint_migrate
+    test_checkpoint_migrate.cpp
+    ${PROJECT_SOURCE_DIR}/src/ps/checkpoint/checkpoint_migrate.cc
+)
+target_link_libraries(test_checkpoint_migrate PUBLIC
+    base
+    base_memory
+    ps_common
+    kv_engine
+    gtest
+    gtest_main
+    pthread
+    TBB::tbb
+)
+add_test(NAME test_checkpoint_migrate COMMAND test_checkpoint_migrate)
+set_tests_properties(test_checkpoint_migrate PROPERTIES LABELS "ps_unit" TIMEOUT 120)
+
+add_executable(test_checkpoint_restore test_checkpoint_restore.cpp)
+target_link_libraries(test_checkpoint_restore PUBLIC
+    base
+    gtest
+    gtest_main
+)
+add_test(NAME test_checkpoint_restore COMMAND test_checkpoint_restore)
+set_tests_properties(test_checkpoint_restore PROPERTIES LABELS "ps_unit")
+
+# End-to-end crash recovery: save a checkpoint, SIGKILL the PS, start it again
+# from the same config, and verify the rows plus one more SGD step. The driver
+# starts the built gRPC server itself and rewrites the value path so it does not
+# share /dev/shm state with other runs.
+add_test(
+    NAME recstore_checkpoint_restart_smoke
+    COMMAND ${Python3_EXECUTABLE}
+        ${PROJECT_SOURCE_DIR}/src/test/scripts/recstore_checkpoint_restart_smoke.py
+        --base-config ${PROJECT_SOURCE_DIR}/recstore_config.json
+        --run-dir ${CMAKE_CURRENT_BINARY_DIR}/checkpoint_restart_smoke
+        --ps-binary $<TARGET_FILE:grpc_ps_server>
+)
+set_tests_properties(
+    recstore_checkpoint_restart_smoke
+    PROPERTIES
+    LABELS "ps_integration;checkpoint"
+    TIMEOUT 180
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/src/python/pytorch;PYTHONDONTWRITEBYTECODE=1"
+)
+
+# #400 regression: two AdamW tables with distinct table_id must keep separate
+# parameter/moment/step rows, and a checkpoint restart must bring back each
+# table's state and step counter (bias correction at step 4, not step 1).
+add_test(
+    NAME recstore_adamw_multi_table_restart_smoke
+    COMMAND ${Python3_EXECUTABLE}
+        ${PROJECT_SOURCE_DIR}/src/test/scripts/adamw_multi_table_restart_smoke.py
+        --base-config ${PROJECT_SOURCE_DIR}/recstore_config.json
+        --run-dir ${CMAKE_CURRENT_BINARY_DIR}/adamw_multi_table_restart_smoke
+        --ps-binary $<TARGET_FILE:grpc_ps_server>
+)
+set_tests_properties(
+    recstore_adamw_multi_table_restart_smoke
+    PROPERTIES
+    LABELS "ps_integration;checkpoint;adamw"
+    TIMEOUT 180
+    RUN_SERIAL TRUE
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/src/python/pytorch;PYTHONDONTWRITEBYTECODE=1"
+)
+
+add_executable(test_petkv_unsupported test_petkv_unsupported.cpp)
+target_link_libraries(test_petkv_unsupported PUBLIC
+    kv_engine
+    base
+    base_memory
+    gtest
+    gtest_main
+    pthread
+)
+add_test(NAME test_petkv_unsupported COMMAND test_petkv_unsupported)
+set_tests_properties(test_petkv_unsupported PROPERTIES TIMEOUT 60)
+
+if(TARGET hps_backend_support)
     add_executable(test_hps_recstore_backend
         test_hps_recstore_backend.cpp
     )
@@ -210,7 +393,7 @@ if(RECSTORE_HUGECTR_CUDA_HEADERS_AVAILABLE)
     add_test(NAME test_hps_recstore_backend COMMAND test_hps_recstore_backend)
 else()
     message(STATUS
-        "Skipping test_hps_recstore_backend: HugeCTR CUDA headers are unavailable."
+        "Skipping test_hps_recstore_backend: HPS is disabled or unavailable."
     )
 endif()
 
@@ -416,6 +599,7 @@ target_link_libraries(test_local_shm_ps_client PUBLIC
     gtest
     gtest_main
     pthread
+    rt
 )
 add_test(NAME test_local_shm_ps_client COMMAND test_local_shm_ps_client)
 set_tests_properties(test_local_shm_ps_client PROPERTIES
@@ -423,6 +607,16 @@ set_tests_properties(test_local_shm_ps_client PROPERTIES
     RUN_SERIAL TRUE
     RESOURCE_LOCK local_shm_tests
 )
+
+if(RECSTORE_BUILD_LOCAL_SHM_BENCH)
+    add_executable(bench_local_shm_read_fanout bench_local_shm_read_fanout.cpp)
+    target_link_libraries(bench_local_shm_read_fanout PUBLIC
+        base
+        local_shm_ps_client
+        pthread
+        rt
+    )
+endif()
 
 add_executable(test_op_runtime_support test_op_runtime_support.cpp)
 target_sources(test_op_runtime_support PRIVATE
@@ -496,6 +690,42 @@ set_tests_properties(test_local_shm_op_component PROPERTIES
 )
 
 add_python_unittest(
+    test_build_tiered_dram_profile_py
+    src.test.scripts.test_build_tiered_dram_profile
+)
+
+add_python_unittest(
+    test_telemetry
+    src/test/model_zoo/rs_demo/test_telemetry.py
+)
+set_tests_properties(
+    test_telemetry
+    PROPERTIES
+    ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/src;PYTHONDONTWRITEBYTECODE=1"
+    LABELS "python;telemetry"
+)
+
+add_recstore_unittest(
+    test_e2e_metrics
+    src/test/model_zoo/rs_demo/test_e2e_metrics.py
+)
+set_tests_properties(
+    test_e2e_metrics
+    PROPERTIES
+    LABELS "python;telemetry"
+)
+
+add_python_unittest(
+    test_check_test_registration
+    src/test/scripts/test_check_test_registration.py
+)
+set_tests_properties(
+    test_check_test_registration
+    PROPERTIES
+    LABELS "meta;python"
+)
+
+add_python_unittest(
     test_run_local_shm_mixed_benchmark_py
     src/test/scripts/test_run_local_shm_mixed_benchmark.py
 )
@@ -535,6 +765,30 @@ set_tests_properties(
     LABELS "config;python"
 )
 
+# Guard against test files that never make it into ctest. Deliberately manual
+# or pytest-only files live in the script's exemption list with a reason.
+add_test(
+    NAME test_registration_consistency
+    COMMAND ${Python3_EXECUTABLE}
+            ${PROJECT_SOURCE_DIR}/src/test/scripts/check_test_registration.py
+)
+set_tests_properties(
+    test_registration_consistency
+    PROPERTIES
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    LABELS "meta;python"
+)
+
+add_python_unittest(
+    test_run_ssd_layout_microbench_py
+    src/test/scripts/test_run_ssd_layout_microbench.py
+)
+set_tests_properties(
+    test_run_ssd_layout_microbench_py
+    PROPERTIES
+    LABELS "storage;python"
+)
+
 add_python_unittest(
     test_hierkv_python_ops_py
     src.python.pytorch.recstore.unittest.test_kvclient_local_fast_path
@@ -547,12 +801,61 @@ set_tests_properties(
     LABELS "hierkv;python;integration"
 )
 
+# PS lifecycle tests use fake transport; native planning and CUDA math have
+# a separate lane so a missing extension cannot silently skip all coverage.
+add_python_unittest(
+    test_ps_pipeline_py
+    recstore.unittest.test_ps_pipeline
+    recstore.unittest.test_ps_pipeline_dependency_split
+    recstore.unittest.test_ps_owner_merged_pipeline.TestOwnerConstruction
+    recstore.unittest.test_ps_owner_merged_pipeline.TestBasePipelineTicketModeGuards
+)
+set_tests_properties(test_ps_pipeline_py PROPERTIES
+    LABELS "python;ps"
+    ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/src/python/pytorch;RECSTORE_DEFER_OPS_LOAD=1;PYTHONDONTWRITEBYTECODE=1"
+    TIMEOUT 120
+)
+if(TARGET recstore_torch_ops)
+    add_python_unittest(
+        test_ps_owner_native_py
+        recstore.unittest.test_owner_merged_plan
+        recstore.unittest.test_owner_merged_math
+        recstore.unittest.test_ps_owner_merged_pipeline
+    )
+    set_tests_properties(test_ps_owner_native_py PROPERTIES
+        LABELS "python;ps;torch_ops"
+        ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/src/python/pytorch;RECSTORE_DEFER_OPS_LOAD=0;PYTHONDONTWRITEBYTECODE=1"
+        RESOURCE_LOCK gpu_tests
+        TIMEOUT 300
+    )
+endif()
+
+add_python_unittest(
+    test_kvclient_masked_init_py
+    src.python.pytorch.recstore.unittest.test_kvclient_masked_init
+)
+set_tests_properties(
+    test_kvclient_masked_init_py
+    PROPERTIES
+    LABELS "python;local_shm"
+)
+
 add_python_unittest(
     test_sparse_optimizer_config_py
     src.python.pytorch.recstore.unittest.test_sparse_optimizer_config
 )
 set_tests_properties(
     test_sparse_optimizer_config_py
+    PROPERTIES
+    LABELS "optimizer;python"
+)
+
+add_python_unittest(
+    test_sparse_update_mode_guard_py
+    src.python.pytorch.recstore.unittest.test_sparse_update_mode_guard
+)
+set_tests_properties(
+    test_sparse_update_mode_guard_py
     PROPERTIES
     LABELS "optimizer;python"
 )
@@ -576,11 +879,106 @@ add_python_unittest(
     test_hierkv_rs_demo_py
     src.test.model_zoo.rs_demo.test_hybrid_dlrm
     src.test.model_zoo.rs_demo.test_recstore_runner
+    src.test.model_zoo.rs_demo.test_runner_launcher
 )
 set_tests_properties(
     test_hierkv_rs_demo_py
     PROPERTIES
     LABELS "hierkv;python;rs_demo"
+)
+
+add_python_unittest(
+    test_torchrec_kv_fused_preload_py
+    src.test.model_zoo.rs_demo.test_fused_preload
+)
+set_tests_properties(
+    test_torchrec_kv_fused_preload_py
+    PROPERTIES
+    LABELS "python;torchrec_kv"
+)
+
+add_python_unittest(
+    test_torchrec_dlrm_imports_py
+    src/test/scripts/test_torchrec_dlrm_imports.py
+)
+set_tests_properties(
+    test_torchrec_dlrm_imports_py
+    PROPERTIES
+    LABELS "python;torchrec_kv"
+)
+
+# Sparse client, BagPipe, prefetch and optimizer coverage that previously had no
+# ctest entry. These are CPU-only fake-transport tests.
+add_recstore_unittest(
+    test_recstore_client_py
+    recstore.unittest.test_bagpipe_cache
+    recstore.unittest.test_checkpoint_manifest
+    recstore.unittest.test_dist_emb
+    recstore.unittest.test_embedding_collection
+    recstore.unittest.test_embedding_read_path
+    recstore.unittest.test_embeddingbag_prefetch_state
+    recstore.unittest.test_kvclient_encode_ids
+    recstore.unittest.test_kvclient_native_distributed
+    recstore.unittest.test_logical_shard_router
+    recstore.unittest.test_prefetch_strict_mode
+    recstore.unittest.test_sharded_client_hash
+    recstore.unittest.test_sharded_update_async_lr
+    recstore.unittest.test_single_node_exchange
+)
+set_tests_properties(test_recstore_client_py PROPERTIES
+    LABELS "python;sparse;bagpipe"
+    TIMEOUT 300
+)
+
+# These modules import torchrec or its KJT types at module/test scope. The CI
+# image does not install torchrec, so register them only where it is available.
+execute_process(
+    COMMAND ${Python3_EXECUTABLE} -c "import torchrec"
+    RESULT_VARIABLE RECSTORE_TORCHREC_IMPORT_RESULT
+    OUTPUT_QUIET
+    ERROR_QUIET
+)
+if(RECSTORE_TORCHREC_IMPORT_RESULT EQUAL 0)
+    add_recstore_unittest(
+        test_recstore_torchrec_py
+        recstore.unittest.test_bagpipe_planned
+        recstore.unittest.test_fused_prefetch
+        recstore.unittest.test_shared_fused_namespace
+        recstore.unittest.test_sparse_optimizer_staging
+        recstore.unittest.test_step_consistency
+    )
+    set_tests_properties(test_recstore_torchrec_py PROPERTIES
+        LABELS "python;sparse;torchrec"
+        TIMEOUT 300
+    )
+else()
+    message(STATUS
+        "Skipping test_recstore_torchrec_py: torchrec is unavailable."
+    )
+endif()
+
+# Multi-round EBC precision harness; pure Python with fake ops.
+add_recstore_unittest(
+    test_ebc_precision_py
+    recstore.unittest.test_ebc_baseline_harness
+    recstore.unittest.test_ebc_precision_wrapper
+    recstore.unittest.test_ebc_precision_wrapper_config
+)
+set_tests_properties(test_ebc_precision_py PROPERTIES
+    LABELS "python;ebc"
+    TIMEOUT 300
+)
+
+# GPU-cache client helpers. They skip when CUDA or lib_recstore_ops is missing.
+add_recstore_unittest(
+    test_gpu_cache_py
+    recstore.unittest.test_gpu_cache_hit_only
+    recstore.unittest.test_gpu_cache_invalidation
+)
+set_tests_properties(test_gpu_cache_py PROPERTIES
+    LABELS "python;gpu"
+    RESOURCE_LOCK gpu_tests
+    TIMEOUT 300
 )
 
 set(HUGECTR_TENSOR2_HEADER
@@ -728,8 +1126,47 @@ target_link_libraries(test_ps_transport_benchmark PUBLIC
 )
 add_test(NAME test_ps_transport_benchmark COMMAND test_ps_transport_benchmark)
 
+# Performance smoke cases (label perf_smoke).
+#
+# Canaries, not gates: they run the real benchmark binaries at tiny scale and
+# assert that the expected metric lines parse. They never compare numbers, so
+# they are safe on shared CI runners without RDMA. Cases labelled `perf` need
+# owned hardware and are excluded from CI (`-LE "^perf$"`).
+foreach(_perf_smoke_case
+        kvengine_c_read
+        kvengine_a_mixed
+        ps_local_shm_fetch)
+    add_test(
+        NAME perf_smoke_${_perf_smoke_case}
+        COMMAND ${Python3_EXECUTABLE}
+                ${PROJECT_SOURCE_DIR}/tools/benchmarks/perf_suite.py
+                run
+                --case ${_perf_smoke_case}
+                --repeats 1
+                --build-dir ${CMAKE_BINARY_DIR}
+                --output-dir ${CMAKE_CURRENT_BINARY_DIR}/perf/${_perf_smoke_case}
+    )
+    set_tests_properties(
+        perf_smoke_${_perf_smoke_case}
+        PROPERTIES
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        LABELS "perf_smoke"
+        RESOURCE_LOCK perf_smoke
+        TIMEOUT 120
+        ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1"
+    )
+endforeach()
+
+# Logic-level unit tests for the perf driver (no benchmark binaries required).
+add_python_unittest(
+    perf_suite_unit_py
+    tools.benchmarks.perf.test_perf_suite
+)
+set_tests_properties(perf_suite_unit_py PROPERTIES LABELS "python")
+
 add_executable(test_raw_verbs_allocator test_raw_verbs_allocator.cpp)
 target_link_libraries(test_raw_verbs_allocator PUBLIC
+    base
     gtest
     gtest_main
     pthread
@@ -745,7 +1182,7 @@ target_link_libraries(test_storage_cache_lru PUBLIC
 add_test(NAME test_storage_cache_lru COMMAND test_storage_cache_lru)
 
 # report 单元测试
-if(CMAKE_BUILD_TYPE MATCHES "Debug" AND USE_PERF_REPORT)
+if(USE_PERF_REPORT)
     add_executable(test_report test_report.cpp)
     target_link_libraries(test_report PUBLIC
         report_client

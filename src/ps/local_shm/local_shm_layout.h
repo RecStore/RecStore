@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "local_shm_protocol.h"
 
@@ -123,6 +124,48 @@ inline std::size_t TotalRegionBytes(uint32_t slot_count,
                                     uint32_t ready_queue_count = 1) {
   return SlotPayloadsOffset(slot_count, ready_queue_count) +
          static_cast<std::size_t>(slot_count) * AlignUp(slot_buffer_bytes);
+}
+
+// Overflow-checked variant of TotalRegionBytes. Large geometries (for example
+// many slots with multi-gigabyte payloads) can wrap size_t, which would make
+// the caller create and mmap a region far smaller than requested. Returns
+// false when the geometry cannot be represented as a size_t.
+inline bool TryTotalRegionBytes(
+    uint32_t slot_count,
+    uint32_t slot_buffer_bytes,
+    uint32_t ready_queue_count,
+    std::size_t* total_bytes) {
+  if (total_bytes == nullptr || slot_count == 0 || slot_buffer_bytes == 0 ||
+      ready_queue_count == 0) {
+    return false;
+  }
+  const auto align_up = [](unsigned __int128 value) {
+    const unsigned __int128 alignment = kLocalShmAlignment;
+    return (value + alignment - 1) / alignment * alignment;
+  };
+  const unsigned __int128 control_bytes =
+      align_up(sizeof(LocalShmControlBlock));
+  const unsigned __int128 total_queue_count =
+      static_cast<unsigned __int128>(ready_queue_count) * 2;
+  const unsigned __int128 queue_headers_bytes =
+      align_up(sizeof(LocalShmQueueHeader) * total_queue_count);
+  const unsigned __int128 queue_cells_bytes =
+      align_up(sizeof(LocalShmQueueCell) *
+               static_cast<unsigned __int128>(slot_count)) *
+      total_queue_count;
+  const unsigned __int128 slot_headers_bytes = align_up(
+      sizeof(LocalShmSlotHeader) * static_cast<unsigned __int128>(slot_count));
+  const unsigned __int128 payload_bytes =
+      static_cast<unsigned __int128>(slot_count) *
+      align_up(static_cast<unsigned __int128>(slot_buffer_bytes));
+  const unsigned __int128 total =
+      control_bytes + queue_headers_bytes + queue_cells_bytes +
+      slot_headers_bytes + payload_bytes;
+  if (total > std::numeric_limits<std::size_t>::max()) {
+    return false;
+  }
+  *total_bytes = static_cast<std::size_t>(total);
+  return true;
 }
 
 } // namespace recstore

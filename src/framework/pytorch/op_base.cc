@@ -9,93 +9,42 @@ namespace framework {
 namespace {
 
 torch::Tensor emb_read_torch(const torch::Tensor& keys, int64_t embedding_dim) {
-  bool is_cuda     = keys.is_cuda();
-  auto orig_device = keys.device();
+  return std::get<0>(CachedReadTorch(keys, embedding_dim));
+}
 
-  TORCH_CHECK(keys.dim() == 1, "Keys tensor must be 1-dimensional");
-  TORCH_CHECK(keys.scalar_type() == torch::kInt64,
-              "Keys tensor must have dtype int64");
-  TORCH_CHECK(keys.is_contiguous(), "Keys tensor must be contiguous");
-  TORCH_CHECK(embedding_dim > 0, "Embedding dimension must be positive");
+std::tuple<torch::Tensor, torch::Tensor>
+emb_read_with_found_torch(const torch::Tensor& keys, int64_t embedding_dim) {
+  TORCH_CHECK(keys.device().is_cpu(), "emb_read_with_found requires CPU keys");
+  TORCH_CHECK(embedding_dim > 0,
+              "emb_read_with_found requires a positive embedding dimension");
+  const int64_t rows = keys.numel();
+  auto values        = torch::empty(
+      {rows, embedding_dim}, keys.options().dtype(torch::kFloat32));
+  auto found = torch::empty({rows}, keys.options().dtype(torch::kBool));
+  if (rows == 0)
+    return {values, found};
+  auto k        = ToRecTensor(keys, base::DataType::UINT64);
+  auto v        = ToRecTensor(values, base::DataType::FLOAT32);
+  const bool ok = GetConcreteKVClientOp()->EmbReadWithFound(
+      k, v, reinterpret_cast<uint8_t*>(found.data_ptr<bool>()));
+  TORCH_CHECK(ok,
+              "emb_read_with_found is not supported by the active PS backend");
+  return {values, found};
+}
 
-  const int64_t num_keys = keys.size(0);
-  if (num_keys == 0) {
-    return torch::empty(
-        {0, embedding_dim}, torch::TensorOptions().dtype(torch::kFloat32));
-  }
-
-  auto op = GetKVClientOp();
-
-#ifdef RECSTORE_ENABLE_GPU_CACHE
-  gpu::ResetLastGpuCacheProfile();
-  const bool can_use_gpu_cache = gpu::CanUseGpuCache(keys, embedding_dim);
-  const bool bypass_gpu_cache_lookup =
-      can_use_gpu_cache && ShouldBypassGpuCacheLookup(num_keys);
-  if (bypass_gpu_cache_lookup) {
-    MarkGpuCacheLookupBypassed();
-  }
-  if (can_use_gpu_cache && !bypass_gpu_cache_lookup) {
-    EnsureGpuCacheSafeForLookup();
-    try {
-      auto cache_result = gpu::QueryGpuCache(keys, embedding_dim);
-      RecordGpuCacheLookupOutcome(
-          num_keys,
-          static_cast<double>(num_keys - cache_result.missing_count),
-          static_cast<double>(num_keys));
-      if (cache_result.missing_count == 0) {
-        return cache_result.values;
-      }
-
-      auto missing_cpu_values = torch::empty(
-          {cache_result.missing_count, embedding_dim},
-          torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32));
-      base::RecTensor rec_missing_keys = ToRecTensor(
-          cache_result.missing_keys_cpu.contiguous(), base::DataType::UINT64);
-      base::RecTensor rec_missing_values =
-          ToRecTensor(missing_cpu_values, base::DataType::FLOAT32);
-      const auto backend_start = SteadyNow();
-      op->EmbRead(rec_missing_keys, rec_missing_values);
-      gpu::AddGpuCacheBackendLookupMs(ElapsedMs(backend_start));
-
-      auto miss_keys_cuda =
-          cache_result.missing_keys_cpu.to(orig_device, /*non_blocking=*/false);
-      auto miss_values_cuda =
-          missing_cpu_values.to(orig_device, /*non_blocking=*/false);
-      gpu::FillGpuCache(miss_keys_cuda, miss_values_cuda);
-      gpu::ScatterMissValues(&cache_result.values,
-                             cache_result.missing_positions_cpu,
-                             miss_values_cuda);
-      return cache_result.values;
-    } catch (const std::exception& e) {
-      LOG(WARNING)
-          << "GPU cache emb_read failed; clearing cache and falling back: "
-          << e.what();
-      SafeClearGpuCacheNoThrow();
-      gpu::ResetLastGpuCacheProfile();
-    } catch (...) {
-      LOG(WARNING)
-          << "GPU cache emb_read failed; clearing cache and falling back: "
-          << "unknown exception";
-      SafeClearGpuCacheNoThrow();
-      gpu::ResetLastGpuCacheProfile();
-    }
-  }
-#endif
-
-  torch::Tensor cpu_keys = is_cuda ? keys.cpu() : keys;
-
-  auto cpu_values = torch::empty(
-      {num_keys, embedding_dim}, torch::TensorOptions().dtype(torch::kFloat32));
-
-  base::RecTensor rec_keys   = ToRecTensor(cpu_keys, base::DataType::UINT64);
-  base::RecTensor rec_values = ToRecTensor(cpu_values, base::DataType::FLOAT32);
-
-  op->EmbRead(rec_keys, rec_values);
-
-  if (is_cuda) {
-    return cpu_values.to(orig_device);
-  }
-  return cpu_values;
+void emb_read_into_torch(const torch::Tensor& keys,
+                         const torch::Tensor& values) {
+  CheckRows(keys, values);
+  TORCH_CHECK(keys.device().is_cpu() && values.device().is_cpu(),
+              "emb_read_into requires CPU keys and destination");
+  TORCH_CHECK(values.size(1) > 0 && !values.requires_grad(),
+              "emb_read_into requires positive dimension and no autograd");
+  if (!keys.numel())
+    return;
+  auto k = ToRecTensor(keys, base::DataType::UINT64);
+  auto v = ToRecTensor(values, base::DataType::FLOAT32);
+  // Synchronous transport completion lets the caller own pinned staging.
+  GetConcreteKVClientOp()->EmbRead(k, v);
 }
 
 void emb_update_torch(const torch::Tensor& keys, const torch::Tensor& grads) {
@@ -106,108 +55,57 @@ void emb_update_torch(const torch::Tensor& keys, const torch::Tensor& grads) {
 
 void emb_update_table_torch(const std::string& table_name,
                             const torch::Tensor& keys,
-                            const torch::Tensor& grads) {
+                            const torch::Tensor& grads,
+                            double learning_rate = 0.0) {
   TORCH_CHECK(!table_name.empty(), "table_name must be non-empty");
-  TORCH_CHECK(keys.dim() == 1, "Keys tensor must be 1-dimensional");
-  TORCH_CHECK(keys.scalar_type() == torch::kInt64,
-              "Keys tensor must have dtype int64");
-  TORCH_CHECK(keys.is_contiguous(), "Keys tensor must be contiguous");
-
-  TORCH_CHECK(grads.dim() == 2, "Grads tensor must be 2-dimensional");
-  TORCH_CHECK(grads.scalar_type() == torch::kFloat32,
-              "Grads tensor must have dtype float32");
-  TORCH_CHECK(grads.is_contiguous(), "Grads tensor must be contiguous");
-  TORCH_CHECK(keys.size(0) == grads.size(0),
-              "Keys and grads tensors must have the same number of entries");
+  TORCH_CHECK(learning_rate >= 0.0, "learning_rate must be non-negative");
+  CheckRows(keys, grads);
 
   if (keys.size(0) == 0) {
     return;
   }
 
-  auto op = GetKVClientOp();
-
-  torch::Tensor cpu_keys  = keys;
-  torch::Tensor cpu_grads = grads;
-  if (keys.is_cuda()) {
-    cpu_keys = keys.cpu();
-  }
-  if (grads.is_cuda()) {
-    cpu_grads = grads.cpu();
-  }
+  torch::Tensor cpu_keys  = StageCpuTransportTensor(keys);
+  torch::Tensor cpu_grads = StageCpuTransportTensor(grads);
 
   base::RecTensor rec_keys  = ToRecTensor(cpu_keys, base::DataType::UINT64);
   base::RecTensor rec_grads = ToRecTensor(cpu_grads, base::DataType::FLOAT32);
 
-  op->EmbUpdate(table_name, rec_keys, rec_grads);
-#ifdef RECSTORE_ENABLE_GPU_CACHE
-  MaintainGpuCacheAfterUpdateNoThrow(keys, grads, grads.size(1));
-#endif
+  GetConcreteKVClientOp()->EmbUpdateCached(
+      table_name,
+      rec_keys,
+      rec_grads,
+      CacheActions(keys, grads.size(1)),
+      false,
+      static_cast<float>(learning_rate));
 }
 
 int64_t emb_update_async_torch(const std::string& table_name,
                                const torch::Tensor& keys,
-                               const torch::Tensor& grads) {
+                               const torch::Tensor& grads,
+                               double learning_rate = 0.0) {
   TORCH_CHECK(!table_name.empty(), "table_name must be non-empty");
-  TORCH_CHECK(keys.dim() == 1, "Keys tensor must be 1-dimensional");
-  TORCH_CHECK(keys.scalar_type() == torch::kInt64,
-              "Keys tensor must have dtype int64");
-  TORCH_CHECK(keys.is_contiguous(), "Keys tensor must be contiguous");
-  TORCH_CHECK(grads.dim() == 2, "Grads tensor must be 2-dimensional");
-  TORCH_CHECK(grads.scalar_type() == torch::kFloat32,
-              "Grads tensor must have dtype float32");
-  TORCH_CHECK(grads.is_contiguous(), "Grads tensor must be contiguous");
-  TORCH_CHECK(keys.size(0) == grads.size(0),
-              "Keys and grads tensors must have the same number of entries");
+  TORCH_CHECK(learning_rate >= 0.0, "learning_rate must be non-negative");
+  CheckRows(keys, grads);
 
-  torch::Tensor cpu_keys  = keys.is_cuda() ? keys.cpu() : keys;
-  torch::Tensor cpu_grads = grads.is_cuda() ? grads.cpu() : grads;
+  torch::Tensor cpu_keys  = StageCpuTransportTensor(keys);
+  torch::Tensor cpu_grads = StageCpuTransportTensor(grads);
   auto kv_op              = GetConcreteKVClientOp();
-  TORCH_CHECK(kv_op->CurrentPSBackend() == "rdma",
-              "emb_update_async requires the RDMA backend");
+  // CacheActions keeps a shallow torch::Tensor copy of `keys`, which the
+  // async update may read after this call returns. Callers of update_async
+  // must not mutate `keys` in place before the matching wait_update.
   const uint64_t update_id = kv_op->EmbUpdateAsync(
       table_name,
       ToRecTensor(cpu_keys, base::DataType::UINT64),
-      ToRecTensor(cpu_grads, base::DataType::FLOAT32));
-
-#ifdef RECSTORE_ENABLE_GPU_CACHE
-  std::lock_guard<std::mutex> guard(g_pending_gpu_cache_updates_mu);
-  const auto [it, inserted] = g_pending_gpu_cache_updates.emplace(
-      update_id, PendingGpuCacheUpdate{keys, grads});
-  TORCH_CHECK(inserted, "Duplicate asynchronous RDMA update handle");
-#endif
+      ToRecTensor(cpu_grads, base::DataType::FLOAT32),
+      CacheActions(keys, grads.size(1)),
+      static_cast<float>(learning_rate));
   return static_cast<int64_t>(update_id);
 }
 
 void emb_update_wait_torch(int64_t update_id) {
   TORCH_CHECK(update_id > 0, "update_id must be positive");
-  auto kv_op = GetConcreteKVClientOp();
-  try {
-    kv_op->WaitForEmbUpdate(static_cast<uint64_t>(update_id));
-  } catch (...) {
-#ifdef RECSTORE_ENABLE_GPU_CACHE
-    {
-      std::lock_guard<std::mutex> guard(g_pending_gpu_cache_updates_mu);
-      g_pending_gpu_cache_updates.erase(static_cast<uint64_t>(update_id));
-    }
-    SafeClearGpuCacheNoThrow();
-#endif
-    throw;
-  }
-
-#ifdef RECSTORE_ENABLE_GPU_CACHE
-  PendingGpuCacheUpdate pending;
-  {
-    std::lock_guard<std::mutex> guard(g_pending_gpu_cache_updates_mu);
-    const auto it =
-        g_pending_gpu_cache_updates.find(static_cast<uint64_t>(update_id));
-    TORCH_CHECK(it != g_pending_gpu_cache_updates.end(),
-                "Missing GPU cache state for asynchronous RDMA update");
-    pending = std::move(it->second);
-    g_pending_gpu_cache_updates.erase(it);
-  }
-  MaintainGpuCacheAfterUpdateNoThrow(
-      pending.keys, pending.grads, pending.grads.size(1));
-#endif
+  GetConcreteKVClientOp()->WaitForEmbUpdate(static_cast<uint64_t>(update_id));
 }
 
 int64_t init_embedding_table_torch(
@@ -225,15 +123,8 @@ int64_t init_embedding_table_torch(
   cfg.embedding_dim  = static_cast<uint64_t>(embedding_dim);
   cfg.table_id       = static_cast<uint64_t>(table_id);
 
-  auto kv_op        = GetConcreteKVClientOp();
-  const int64_t tag = kv_op->InitEmbeddingTable(table_name, cfg);
-#ifdef RECSTORE_ENABLE_GPU_CACHE
-  if (tag >= 0 && gpu::IsGpuCacheEnabled()) {
-    SafeClearGpuCacheNoThrow();
-    gpu::ResetLastGpuCacheProfile();
-  }
-#endif
-  return tag;
+  return GetConcreteKVClientOp()->InitEmbeddingTableCached(
+      table_name, cfg, CacheActions());
 }
 
 bool save_checkpoint_torch(const std::string& path,
@@ -247,53 +138,25 @@ bool load_checkpoint_torch(const std::string& path,
                            const std::string& metadata) {
   TORCH_CHECK(!path.empty(), "checkpoint path must be non-empty");
   TORCH_CHECK(!metadata.empty(), "checkpoint metadata must be non-empty");
-  const bool ok = GetKVClientOp()->LoadCheckpoint(path, metadata);
-#ifdef RECSTORE_ENABLE_GPU_CACHE
-  if (ok && gpu::IsGpuCacheEnabled()) {
-    SafeClearGpuCacheNoThrow();
-    gpu::ResetLastGpuCacheProfile();
-  }
-#endif
-  return ok;
+  return GetConcreteKVClientOp()->LoadCheckpointCached(
+      path, metadata, CacheActions());
 }
 
 void emb_write_torch(const torch::Tensor& keys, const torch::Tensor& values) {
-  TORCH_CHECK(keys.dim() == 1, "Keys tensor must be 1-dimensional");
-  TORCH_CHECK(keys.scalar_type() == torch::kInt64,
-              "Keys tensor must have dtype int64");
-  TORCH_CHECK(keys.is_contiguous(), "Keys tensor must be contiguous");
-  TORCH_CHECK(values.dim() == 2, "Values tensor must be 2-dimensional");
-  TORCH_CHECK(values.scalar_type() == torch::kFloat32,
-              "Values tensor must have dtype float32");
-  TORCH_CHECK(values.is_contiguous(), "Values tensor must be contiguous");
-  TORCH_CHECK(keys.size(0) == values.size(0),
-              "Keys and Values tensors must have the same number of entries");
+  CheckRows(keys, values);
 
   if (keys.size(0) == 0) {
     return;
   }
 
-  auto op = GetKVClientOp();
-
-  torch::Tensor cpu_keys   = keys;
-  torch::Tensor cpu_values = values;
-  if (keys.is_cuda()) {
-    cpu_keys = keys.cpu();
-  }
-  if (values.is_cuda()) {
-    cpu_values = values.cpu();
-  }
+  torch::Tensor cpu_keys   = ToCpuTensor(keys);
+  torch::Tensor cpu_values = ToCpuTensor(values);
 
   base::RecTensor rec_keys   = ToRecTensor(cpu_keys, base::DataType::UINT64);
   base::RecTensor rec_values = ToRecTensor(cpu_values, base::DataType::FLOAT32);
 
-  op->EmbWrite(rec_keys, rec_values);
-#ifdef RECSTORE_ENABLE_GPU_CACHE
-  if (gpu::IsGpuCacheEnabled()) {
-    SafeClearGpuCacheNoThrow();
-    gpu::ResetLastGpuCacheProfile();
-  }
-#endif
+  GetConcreteKVClientOp()->EmbWriteCached(
+      rec_keys, rec_values, CacheActions(keys, values.size(1)));
 }
 
 void set_ps_config_torch(const std::string& host, int64_t port) {
@@ -315,9 +178,16 @@ std::string current_ps_backend_torch() {
 
 void RegisterBaseOps(torch::Library& m) {
   m.def("emb_read", emb_read_torch);
+  m.def("emb_read_with_found", emb_read_with_found_torch);
+  m.def("emb_read_into(Tensor keys, Tensor(a!) values) -> ()",
+        emb_read_into_torch);
   m.def("emb_update", emb_update_torch);
-  m.def("emb_update_table", emb_update_table_torch);
-  m.def("emb_update_async", emb_update_async_torch);
+  m.def("emb_update_table(str table_name, Tensor keys, Tensor grads, "
+        "float learning_rate=0.0) -> ()",
+        emb_update_table_torch);
+  m.def("emb_update_async(str table_name, Tensor keys, Tensor grads, "
+        "float learning_rate=0.0) -> int",
+        emb_update_async_torch);
   m.def("emb_update_wait", emb_update_wait_torch);
   m.def("init_embedding_table", init_embedding_table_torch);
   m.def("save_checkpoint", save_checkpoint_torch);

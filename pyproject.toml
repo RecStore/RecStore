@@ -12,6 +12,7 @@ dependencies = [
     # the installed torch ABI-identical to the one the extension was built
     # against.
     "torch==2.7.1",
+    # recstore.sharded_client uses numpy for key grouping and buffer handling.
     "numpy",
 ]
 classifiers = [

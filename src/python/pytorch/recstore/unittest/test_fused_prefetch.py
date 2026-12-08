@@ -1,4 +1,7 @@
+import os
+import queue
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -11,6 +14,8 @@ if str(_PYTHON_ROOT) not in sys.path:
 
 from pytorch.torchrec_kv.EmbeddingBag import RecStoreEmbeddingBagCollection
 from model_zoo.rs_demo.data.dlrm_source import build_sparse_features
+
+import torch.nn.functional as F
 
 
 class _FakeOps:
@@ -813,6 +818,477 @@ class TestFusedPrefetch(unittest.TestCase):
         features = self._build_features()
         ebc.issue_fused_prefetch(features)
         ebc(features)
+
+    def test_direct_pull_dedupes_ids_and_preserves_trace(self):
+        class _RecordingKVClient(_FakeKVClient):
+            def __init__(self, ops):
+                super().__init__(ops)
+                self.pull_calls = []
+
+            def pull(self, name, ids):
+                self.pull_calls.append((name, ids.detach().clone()))
+                return super().pull(name, ids)
+
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+        ]
+        fake = _FakeOps()
+        client = _RecordingKVClient(fake)
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=client,
+        )
+        rows = torch.tensor(
+            [
+                [1.0, 1.1, 1.2, 1.3],
+                [2.0, 2.1, 2.2, 2.3],
+                [3.0, 3.1, 3.2, 3.3],
+            ],
+            dtype=torch.float32,
+        )
+        fake.emb_write(torch.tensor([1, 2, 3], dtype=torch.int64), rows)
+
+        values = torch.tensor([2, 1, 2, 1, 3], dtype=torch.int64)
+        lengths = torch.tensor([3, 2], dtype=torch.int32)
+        features = build_sparse_features(
+            keys=["f1"], values=values, lengths=lengths
+        )
+
+        out = ebc(features)
+
+        self.assertEqual(len(client.pull_calls), 1)
+        self.assertTrue(
+            torch.equal(
+                client.pull_calls[0][1],
+                torch.tensor([1, 2, 3], dtype=torch.int64),
+            )
+        )
+        raw_rows = fake.emb_read(values, 4)
+        expected = F.embedding_bag(
+            input=torch.arange(values.numel(), dtype=torch.long),
+            weight=raw_rows,
+            offsets=torch.tensor([0, 3], dtype=torch.long),
+            mode="sum",
+        )
+        self.assertTrue(torch.allclose(out.values(), expected))
+
+        out.values().backward(torch.ones_like(out.values()))
+
+        trace = ebc._trace[0]
+        self.assertTrue(torch.equal(trace["ids"], values))
+        self.assertTrue(torch.equal(trace["grads"], torch.ones((5, 4))))
+
+    def test_local_shm_fast_path_dedupes_lookup_and_keeps_trace_ids(self):
+        class _RecordingLocalLookupClient(_FakeKVClient):
+            def __init__(self, ops):
+                super().__init__(ops)
+                self.local_lookup_calls = []
+
+            def local_lookup_flat(self, name, ids):
+                self.local_lookup_calls.append((name, ids.detach().clone()))
+                embedding_dim = int(self._tensor_meta[name]["shape"][1])
+                return self.ops.emb_read(ids, embedding_dim).to(ids.device)
+
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+        ]
+        fake = _FakeOps()
+        client = _RecordingLocalLookupClient(fake)
+        client.is_shared_local_shm_table = lambda: True
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=client,
+        )
+        rows = torch.tensor(
+            [
+                [1.0, 1.1, 1.2, 1.3],
+                [2.0, 2.1, 2.2, 2.3],
+                [3.0, 3.1, 3.2, 3.3],
+            ],
+            dtype=torch.float32,
+        )
+        fake.emb_write(torch.tensor([1, 2, 3], dtype=torch.int64), rows)
+
+        values = torch.tensor([2, 1, 2, 3], dtype=torch.int64)
+        features = build_sparse_features(
+            keys=["f1"],
+            values=values,
+            lengths=torch.tensor([4], dtype=torch.int32),
+        )
+
+        out = ebc(features)
+
+        self.assertEqual(len(client.local_lookup_calls), 1)
+        self.assertTrue(
+            torch.equal(
+                client.local_lookup_calls[0][1],
+                torch.tensor([1, 2, 3], dtype=torch.int64),
+            )
+        )
+        expected = F.embedding_bag(
+            input=torch.arange(values.numel(), dtype=torch.long),
+            weight=fake.emb_read(values, 4),
+            offsets=torch.tensor([0], dtype=torch.long),
+            mode="sum",
+        )
+        self.assertTrue(torch.allclose(out.values(), expected))
+
+        out.values().backward(torch.ones_like(out.values()))
+        self.assertTrue(torch.equal(ebc._trace[0]["ids"], values))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_local_shm_fast_path_skips_cpu_id_copy(self):
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+        ]
+        fake = _FakeOps()
+        client = _FakeKVClient(fake)
+        client.is_shared_local_shm_table = lambda: True
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=client,
+        )
+        fake.emb_write(
+            torch.arange(16, dtype=torch.int64),
+            torch.zeros((16, 4), dtype=torch.float32),
+        )
+        device = torch.device("cuda", 0)
+        features = build_sparse_features(
+            keys=["f1"],
+            values=torch.tensor([1, 2, 1], dtype=torch.int64, device=device),
+            lengths=torch.tensor([3], dtype=torch.int32, device=device),
+        )
+
+        real_to = torch.Tensor.to
+        cpu_copies = []
+
+        def spy_to(self, *args, **kwargs):
+            target = kwargs.get("device", args[0] if args else None)
+            if str(target) == "cpu":
+                cpu_copies.append(tuple(self.shape))
+            return real_to(self, *args, **kwargs)
+
+        with mock.patch.object(torch.Tensor, "to", spy_to):
+            ebc(features)
+
+        self.assertEqual(cpu_copies, [])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_prefetch_slot_validation_is_enabled_by_default_on_cuda(self):
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+        ]
+        fake = _FakeOps()
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=_FakeKVClient(fake),
+        )
+        prefetched_unique = torch.tensor([1, 3], dtype=torch.int64)
+        inverse = torch.tensor([0, 1, 0], dtype=torch.int64)
+        mismatched = torch.tensor([1, 3, 3], dtype=torch.int64, device="cuda")
+        device = torch.device("cuda", 0)
+
+        handle = fake.emb_prefetch(prefetched_unique)
+        ebc.set_fused_prefetch_handle(
+            handle,
+            fused_ids_cpu=prefetched_unique,
+            fused_inverse=inverse,
+            full_batch=True,
+        )
+        # Default: a stale same-shape slot raises instead of returning stale
+        # rows. The check costs one scalar readback.
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            ebc._consume_fused_prefetch_embeddings(
+                mismatched, None, compute_device=device
+            )
+        ebc._pop_current_fused_prefetch_slot()
+
+        # Explicit opt-out restores the zero-readback behaviour.
+        handle = fake.emb_prefetch(prefetched_unique)
+        ebc.set_fused_prefetch_handle(
+            handle,
+            fused_ids_cpu=prefetched_unique,
+            fused_inverse=inverse,
+            full_batch=True,
+        )
+        with mock.patch.dict(
+            os.environ, {"RECSTORE_VALIDATE_PREFETCH_SLOTS": "0"}
+        ):
+            embeddings, used = ebc._consume_fused_prefetch_embeddings(
+                mismatched, None, compute_device=device
+            )
+        self.assertTrue(used)
+        self.assertEqual(tuple(embeddings.shape), (3, 4))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_prepared_prefetch_forward_needs_no_scalar_sync(self):
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+        ]
+        fake = _FakeOps()
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=_FakeKVClient(fake),
+        )
+        fake.emb_write(
+            torch.arange(16, dtype=torch.int64),
+            torch.arange(16 * 4, dtype=torch.float32).view(16, 4),
+        )
+        device = torch.device("cuda", 0)
+        features = build_sparse_features(
+            keys=["f1"],
+            values=torch.tensor([1, 2, 1, 3], dtype=torch.int64, device=device),
+            lengths=torch.tensor([2, 2], dtype=torch.int32, device=device),
+        )
+        unique_ids, inverse, num_ids = ebc.prepare_fused_prefetch(features)
+        handle = fake.emb_prefetch(unique_ids)
+        ebc.set_fused_prefetch_handle(
+            handle,
+            num_ids=num_ids,
+            fused_ids_cpu=unique_ids,
+            fused_inverse=inverse,
+            full_batch=True,
+        )
+        self.assertEqual(len(ebc._prefetch_wait_latencies), 0)
+
+        # The weakref + values()._version token must prove slot ownership on
+        # the CPU side, so the whole forward performs no CUDA scalar readback.
+        real_item = torch.Tensor.item
+
+        def guarded_item(tensor):
+            if tensor.is_cuda:
+                raise AssertionError("forward must not sync a CUDA scalar to host")
+            return real_item(tensor)
+
+        with mock.patch.object(
+            torch.Tensor, "item", guarded_item
+        ), mock.patch.object(
+            torch,
+            "equal",
+            side_effect=AssertionError("forward must not run torch.equal"),
+        ):
+            out = ebc(features)
+
+        self.assertEqual(tuple(out.values().shape), (2, 4))
+        self.assertEqual(len(ebc._prefetch_wait_latencies), 1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_stale_prepared_slot_raises_for_same_shape_cuda_batch(self):
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+        ]
+        fake = _FakeOps()
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=_FakeKVClient(fake),
+        )
+        fake.emb_write(
+            torch.arange(16, dtype=torch.int64),
+            torch.arange(16 * 4, dtype=torch.float32).view(16, 4),
+        )
+        device = torch.device("cuda", 0)
+        batch_a = build_sparse_features(
+            keys=["f1"],
+            values=torch.tensor([1, 2, 1, 3], dtype=torch.int64, device=device),
+            lengths=torch.tensor([2, 2], dtype=torch.int32, device=device),
+        )
+        batch_b = build_sparse_features(
+            keys=["f1"],
+            values=torch.tensor([2, 3, 2, 1], dtype=torch.int64, device=device),
+            lengths=torch.tensor([2, 2], dtype=torch.int32, device=device),
+        )
+        unique_ids, inverse, num_ids = ebc.prepare_fused_prefetch(batch_a)
+        handle = fake.emb_prefetch(unique_ids)
+        ebc.set_fused_prefetch_handle(
+            handle,
+            num_ids=num_ids,
+            fused_ids_cpu=unique_ids,
+            fused_inverse=inverse,
+            full_batch=True,
+        )
+
+        # Same raw shape and same unique/fused sizes: only the identity check
+        # can tell the batches apart, and it raises by default (empty env value
+        # means the default-on path, not an explicit opt-out).
+        with mock.patch.dict(os.environ, {"RECSTORE_VALIDATE_PREFETCH_SLOTS": ""}):
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                ebc(batch_b)
+
+    def test_concurrent_prepare_and_consume_stays_consistent(self):
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+            dict(name="t1", embedding_dim=4, num_embeddings=16, feature_names=["f2"]),
+        ]
+        fake = _FakeOps()
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=_FakeKVClient(fake),
+        )
+        features = self._build_features()
+        prepared_queue = queue.Queue()
+        errors = []
+        iterations = 200
+
+        def producer():
+            try:
+                for _ in range(iterations):
+                    prepared_queue.put(ebc.prepare_fused_prefetch(features))
+            except BaseException as error:  # noqa: BLE001 - surfaced by the test
+                errors.append(error)
+
+        def consumer():
+            try:
+                for _ in range(iterations):
+                    unique_ids, inverse, num_ids = prepared_queue.get(timeout=30)
+                    ebc.set_fused_prefetch_handle(
+                        int(fake.emb_prefetch(unique_ids)),
+                        num_ids=num_ids,
+                        fused_ids_cpu=unique_ids,
+                        fused_inverse=inverse,
+                        full_batch=True,
+                    )
+                    ebc._pop_current_fused_prefetch_slot()
+            except BaseException as error:  # noqa: BLE001 - surfaced by the test
+                errors.append(error)
+
+        producer_thread = threading.Thread(target=producer)
+        consumer_thread = threading.Thread(target=consumer)
+        producer_thread.start()
+        consumer_thread.start()
+        producer_thread.join(timeout=60)
+        consumer_thread.join(timeout=60)
+
+        self.assertFalse(producer_thread.is_alive())
+        self.assertFalse(consumer_thread.is_alive())
+        self.assertEqual(errors, [])
+        # Every prepared token is consumed and the map never grows unbounded.
+        self.assertEqual(len(ebc._prepared_batch_tokens), 0)
+        self.assertEqual(ebc._fused_prefetch_slots, [])
+
+        # An explicit reset also drains unconsumed tokens.
+        ebc.prepare_fused_prefetch(features)
+        self.assertGreater(len(ebc._prepared_batch_tokens), 0)
+        ebc.set_prefetch_handles({})
+        self.assertEqual(len(ebc._prepared_batch_tokens), 0)
+
+    def test_stale_prepared_slot_raises_for_same_shape_cpu_batch(self):
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+        ]
+        fake = _FakeOps()
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=_FakeKVClient(fake),
+        )
+        fake.emb_write(
+            torch.arange(16, dtype=torch.int64),
+            torch.arange(16 * 4, dtype=torch.float32).view(16, 4),
+        )
+        batch_a = build_sparse_features(
+            keys=["f1"],
+            values=torch.tensor([1, 2, 1, 3], dtype=torch.int64),
+            lengths=torch.tensor([2, 2], dtype=torch.int32),
+        )
+        batch_b = build_sparse_features(
+            keys=["f1"],
+            values=torch.tensor([2, 3, 2, 1], dtype=torch.int64),
+            lengths=torch.tensor([2, 2], dtype=torch.int32),
+        )
+        unique_ids, inverse, num_ids = ebc.prepare_fused_prefetch(batch_a)
+        handle = fake.emb_prefetch(unique_ids)
+        ebc.set_fused_prefetch_handle(
+            handle,
+            num_ids=num_ids,
+            fused_ids_cpu=unique_ids,
+            fused_inverse=inverse,
+            full_batch=True,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            ebc(batch_b)
+
+    def test_stale_manual_slot_raises_on_cpu_with_validation_env_off(self):
+        # Without a KJT token and without CPU IDs, the CPU fallback still
+        # validates exactly; RECSTORE_VALIDATE_PREFETCH_SLOTS only relaxes the
+        # CUDA readback path.
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+        ]
+        fake = _FakeOps()
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=_FakeKVClient(fake),
+        )
+        prefetched_unique = torch.tensor([1, 3], dtype=torch.int64)
+        inverse = torch.tensor([0, 1, 0], dtype=torch.int64)
+        mismatched = torch.tensor([1, 3, 3], dtype=torch.int64)
+        handle = fake.emb_prefetch(prefetched_unique)
+        ebc.set_fused_prefetch_handle(
+            handle,
+            fused_ids_cpu=prefetched_unique,
+            fused_inverse=inverse,
+            full_batch=True,
+        )
+        with mock.patch.dict(os.environ, {"RECSTORE_VALIDATE_PREFETCH_SLOTS": "0"}):
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                ebc._consume_fused_prefetch_embeddings(
+                    mismatched, None, compute_device=torch.device("cpu")
+                )
+
+    def test_prepared_token_rejects_mutated_values_same_object(self):
+        configs = [
+            dict(name="t0", embedding_dim=4, num_embeddings=16, feature_names=["f1"]),
+        ]
+        fake = _FakeOps()
+        ebc = RecStoreEmbeddingBagCollection(
+            configs,
+            enable_fusion=True,
+            fusion_k=30,
+            kv_client=_FakeKVClient(fake),
+        )
+        fake.emb_write(
+            torch.arange(16, dtype=torch.int64),
+            torch.arange(16 * 4, dtype=torch.float32).view(16, 4),
+        )
+        values = torch.tensor([1, 2, 1, 3], dtype=torch.int64)
+        features = build_sparse_features(
+            keys=["f1"],
+            values=values,
+            lengths=torch.tensor([2, 2], dtype=torch.int32),
+        )
+        unique_ids, inverse, num_ids = ebc.prepare_fused_prefetch(features)
+        handle = fake.emb_prefetch(unique_ids)
+        ebc.set_fused_prefetch_handle(
+            handle,
+            num_ids=num_ids,
+            fused_ids_cpu=unique_ids,
+            fused_inverse=inverse,
+            full_batch=True,
+        )
+        # Same KJT object, same shape, but the underlying values changed in
+        # place: the token must not match.
+        values.add_(1)
+
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            ebc(features)
 
 
 

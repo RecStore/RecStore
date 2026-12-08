@@ -13,7 +13,7 @@ public:
   explicit DramPetHashIndex(const BaseKVConfig& config) : Index(config) {
     if (config.json_config_.contains("index")) {
       prefetch_distance_ =
-          config.json_config_.at("index").value("prefetch_distance", 1);
+          config.json_config_.at("index").value("prefetch_distance", 16);
     }
     if (prefetch_distance_ < 0 || prefetch_distance_ > 64) {
       throw std::invalid_argument("prefetch_distance must be in [0, 64]");
@@ -56,8 +56,11 @@ public:
                 unsigned tid) override {
     (void)tid;
     const int distance = prefetch_distance_;
+    for (int i = 0; i < keys.Size() && i < distance; ++i) {
+      impl_->HintPrefetch(keys[i]);
+    }
     for (int i = 0; i < keys.Size(); ++i) {
-      if (distance != 0 && i < keys.Size() - distance) {
+      if (distance != 0 && keys.Size() - i > distance) {
         impl_->HintPrefetch(keys[i + distance]);
       }
       auto [value, exists] = impl_->Get(keys[i]);
@@ -68,16 +71,23 @@ public:
   void BatchPut(base::ConstArray<Key_t> keys,
                 Value_t* pointers,
                 unsigned tid) override {
-    for (int i = 0; i < keys.Size(); ++i) {
-      Put(keys[i], pointers[i], tid);
-    }
+    (void)tid;
+    impl_->BatchSet(keys, pointers);
+  }
+
+  void BatchPutWithOld(base::ConstArray<Key_t> keys,
+                       Value_t* pointers,
+                       Value_t* old_pointers,
+                       unsigned tid) override {
+    (void)tid;
+    impl_->BatchSet(keys, pointers, old_pointers);
   }
 
   bool Delete(Key_t& key) override { return impl_->Delete(key); }
   size_t Capacity() override { return impl_->Capacity(); }
 
 private:
-  int prefetch_distance_                      = 1;
+  int prefetch_distance_                      = 16;
   base::PetHash<Key_t, Value_t, false>* impl_ = nullptr;
 };
 

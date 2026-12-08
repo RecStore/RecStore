@@ -4,9 +4,11 @@
 
 #include <cerrno>
 #include <cstring>
+#include <limits>
 
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -39,24 +41,102 @@ bool LocalShmRegion::Create(const std::string& region_name,
   slot_count_        = slot_count;
   slot_buffer_bytes_ = slot_buffer_bytes;
   ready_queue_count_ = ready_queue_count;
-  mapped_size_ =
-      TotalRegionBytes(slot_count_, slot_buffer_bytes_, ready_queue_count_);
 
-  fd_ = shm_open(region_name_.c_str(), O_CREAT | O_RDWR, 0666);
-  if (fd_ < 0) {
+  std::size_t total_bytes = 0;
+  if (!TryTotalRegionBytes(
+          slot_count_, slot_buffer_bytes_, ready_queue_count_, &total_bytes) ||
+      total_bytes >
+          static_cast<std::size_t>(std::numeric_limits<off_t>::max())) {
+    LOG(ERROR) << "LocalShmRegion::Create invalid geometry for " << region_name_
+               << ": slot_count=" << slot_count_
+               << " slot_buffer_bytes=" << slot_buffer_bytes_
+               << " ready_queue_count=" << ready_queue_count_
+               << " overflows the addressable region size";
+    return false;
+  }
+  mapped_size_ = total_bytes;
+
+  // Track whether this call created the region so cleanup never unlinks a
+  // region owned by another process.
+  bool created_region = false;
+  fd_ = shm_open(region_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0666);
+  if (fd_ >= 0) {
+    created_region = true;
+  } else if (errno == EEXIST) {
+    fd_ = shm_open(region_name_.c_str(), O_RDWR, 0666);
+    if (fd_ < 0) {
+      LOG(ERROR) << "shm_open open failed for " << region_name_ << ": "
+                 << std::strerror(errno);
+      return false;
+    }
+  } else {
     LOG(ERROR) << "shm_open create failed for " << region_name_ << ": "
                << std::strerror(errno);
     return false;
   }
+
+  auto fail_create = [&]() {
+    if (created_region) {
+      shm_unlink(region_name_.c_str());
+    }
+    Close();
+    return false;
+  };
+
+  // ftruncate on tmpfs succeeds lazily, so an oversized /dev/shm region would
+  // only fail later with SIGBUS when pages are first faulted. Check free space
+  // before growing the backing file.
+  struct stat st {};
+  if (fstat(fd_, &st) != 0) {
+    LOG(ERROR) << "fstat failed for " << region_name_ << ": "
+               << std::strerror(errno);
+    return fail_create();
+  }
+  // Use resident tmpfs allocation rather than st_size: a lazy ftruncate can
+  // leave a large sparse st_size that has not consumed /dev/shm blocks yet.
+  const uint64_t existing_bytes =
+      st.st_blocks > 0 ? static_cast<uint64_t>(st.st_blocks) * 512ULL : 0ULL;
+  struct statvfs vfs {};
+  if (fstatvfs(fd_, &vfs) != 0) {
+    LOG(WARNING) << "fstatvfs failed for " << region_name_ << ": "
+                 << std::strerror(errno)
+                 << "; skipping /dev/shm free-space preflight";
+  } else {
+    const uint64_t block_size =
+        vfs.f_frsize > 0 ? static_cast<uint64_t>(vfs.f_frsize)
+                         : static_cast<uint64_t>(vfs.f_bsize);
+    if (block_size == 0) {
+      LOG(WARNING) << "fstatvfs reported zero block size for " << region_name_
+                   << "; skipping /dev/shm free-space preflight";
+    } else {
+      const uint64_t avail_blocks = static_cast<uint64_t>(vfs.f_bavail);
+      const uint64_t avail_bytes =
+          avail_blocks > std::numeric_limits<uint64_t>::max() / block_size
+              ? std::numeric_limits<uint64_t>::max()
+              : avail_blocks * block_size;
+      const uint64_t mapped_bytes = static_cast<uint64_t>(mapped_size_);
+      const uint64_t needed_growth =
+          mapped_bytes > existing_bytes ? mapped_bytes - existing_bytes : 0;
+      if (needed_growth > avail_bytes) {
+        LOG(ERROR) << "LocalShmRegion create for " << region_name_ << " needs "
+                   << (mapped_bytes >> 20) << " MiB but only "
+                   << (avail_bytes >> 20) << " MiB is available in /dev/shm ("
+                   << (needed_growth >> 20) << " MiB growth; slot_count="
+                   << slot_count_ << " slot_buffer_bytes=" << slot_buffer_bytes_
+                   << "); reduce local_shm.slot_count / "
+                      "local_shm.slot_buffer_bytes or increase /dev/shm size";
+        return fail_create();
+      }
+    }
+  }
+
   if (ftruncate(fd_, static_cast<off_t>(mapped_size_)) != 0) {
     LOG(ERROR) << "ftruncate failed for " << region_name_ << ": "
                << std::strerror(errno);
-    Close();
-    return false;
+    return fail_create();
   }
   if (!MapRegion(fd_, mapped_size_)) {
-    Close();
-    return false;
+    return fail_create();
   }
 
   auto* ctrl              = control();
@@ -100,7 +180,7 @@ bool LocalShmRegion::Create(const std::string& region_name,
     header->table_name_len    = 0;
     header->key_count         = 0;
     header->embedding_dim     = 0;
-    header->reserved0         = 0;
+    header->learning_rate     = 0.0f;
     header->input_bytes       = 0;
     header->output_bytes      = 0;
     header->server_seen_epoch = ctrl->server_epoch;
@@ -149,9 +229,17 @@ bool LocalShmRegion::Attach(const std::string& region_name,
   slot_count_        = ctrl->slot_count;
   slot_buffer_bytes_ = ctrl->slot_buffer_bytes;
   ready_queue_count_ = ctrl->ready_queue_count;
-  if (ctrl->magic != kLocalShmMagic || ctrl->version != kLocalShmVersion) {
-    LOG(ERROR) << "LocalShmRegion attach validation failed for "
-               << region_name_;
+  if (ctrl->magic != kLocalShmMagic) {
+    LOG(ERROR) << "LocalShmRegion attach validation failed for " << region_name_
+               << ": bad magic";
+    Close();
+    return false;
+  }
+  if (ctrl->version != kLocalShmVersion) {
+    LOG(ERROR) << "LocalShmRegion attach version mismatch for " << region_name_
+               << ": expected " << kLocalShmVersion << ", found "
+               << ctrl->version
+               << "; restart the local_shm server after upgrading";
     Close();
     return false;
   }

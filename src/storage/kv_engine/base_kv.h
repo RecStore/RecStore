@@ -1,5 +1,6 @@
 #pragma once
 #include <boost/coroutine2/all.hpp>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <tuple>
@@ -51,6 +52,7 @@ public:
     return;
   }
   virtual std::string ExtraResultFields() const { return ""; }
+  virtual void ResetStats() {}
   virtual void Get(const uint64_t key, std::string& value, unsigned tid) = 0;
   virtual bool Exists(const uint64_t key, unsigned tid) {
     std::string value;
@@ -91,6 +93,38 @@ public:
     std::uint64_t missing_rows    = 0;
   };
 
+  // Sub-stage breakdown of ApplySgdUpdateFlat. Only filled when the caller
+  // passes a non-null pointer, so the hot path stays untouched otherwise.
+  struct UpdateFlatStats {
+    std::uint64_t tag_ns           = 0;
+    std::uint64_t batch_get_ns     = 0;
+    std::uint64_t index_lookup_ns  = 0;
+    std::uint64_t store_read_ns    = 0;
+    std::uint64_t writeback_ns     = 0;
+    std::uint64_t missing_write_ns = 0;
+    std::uint64_t missing_alloc_ns = 0;
+    std::uint64_t missing_index_ns = 0;
+    std::uint64_t missing_track_ns = 0;
+    std::uint64_t missing_rows     = 0;
+  };
+
+  // positions points to a caller-owned buffer for compact missing-row
+  // positions. Entries are zero-based row indices into the original keys, not
+  // key values. Positions are returned in ascending input order, including
+  // every occurrence of a missing key.
+  //
+  // capacity is measured in uint64_t elements, not bytes. KVEngineComposite
+  // requires capacity >= num_rows when this output is requested.
+  //
+  // On success, count is the number of positions written. Only
+  // positions[0, count) is valid; remaining elements need not be modified or
+  // cleared.
+  struct MissingPositionsOutput {
+    std::uint64_t* positions = nullptr;
+    size_t capacity          = 0;
+    size_t count             = 0;
+  };
+
   struct BulkLoadStats {
     std::uint64_t prepare_ns         = 0;
     std::uint64_t value_alloc_ns     = 0;
@@ -111,13 +145,15 @@ public:
     size_t size = 0;
   };
 
+  // On success, found distinguishes missing keys from stored zero rows.
   virtual bool BatchGetFlat(
       base::ConstArray<uint64_t> keys,
       float* values,
       int64_t num_rows,
       int64_t embedding_dim,
       unsigned tid,
-      BatchGetFlatStats* stats = nullptr) {
+      BatchGetFlatStats* stats = nullptr,
+      uint8_t* found           = nullptr) {
     return false;
   }
 
@@ -134,6 +170,20 @@ public:
       // When non-null, the first stats->missing_rows entries contain compact,
       // ascending positions of missing keys. Remaining entries are unspecified.
       int64_t* missing_positions = nullptr) {
+    return false;
+  }
+
+  virtual bool BatchGetFlatRangeWithMissing(
+      base::ConstArray<uint64_t> keys,
+      float* values,
+      int64_t num_rows,
+      int64_t row_dim,
+      int64_t value_offset,
+      int64_t value_dim,
+      unsigned tid,
+      MissingPositionsOutput* missing_positions,
+      BatchGetFlatStats* stats = nullptr,
+      bool collect_profile     = true) {
     return false;
   }
 
@@ -186,7 +236,8 @@ public:
       int64_t embedding_dim,
       float learning_rate,
       uint8_t tag,
-      unsigned tid) {
+      unsigned tid,
+      UpdateFlatStats* stats = nullptr) {
     return false;
   }
 
@@ -263,6 +314,13 @@ public:
   virtual uint64_t ActiveKeyCount() const { return CheckpointRecordCount(); }
 
   virtual std::vector<uint64_t> SnapshotKeys() const { return {}; }
+
+  // Complete optional maintenance and surface its failures at a quiescent
+  // point.
+  // Owned snapshots remain valid while COW writes publish new handles.
+  virtual bool HasConcurrentOwnedReads() const { return false; }
+
+  virtual void DrainBackgroundWork() {}
 
 protected:
 };

@@ -19,6 +19,8 @@ enum PSCommand{
   RELOAD_PS = 1;
   LOAD_FAKE_DATA = 2;
   DUMP_FAKE_DATA = 3;
+  SAVE_CHECKPOINT = 4;
+  LOAD_CHECKPOINT = 5;
 };
 
 message CommandRequest{
@@ -42,6 +44,9 @@ message PutParameterResponse{
 message UpdateParameterRequest{
   string table_name = 1;
   optional bytes gradients = 2;
+  // Client-side optimizer learning rate; the server rejects updates whose
+  // rate does not match its own optimizer. 0 means "not advertised".
+  optional float learning_rate = 3;
 };
 
 message UpdateParameterResponse{
@@ -58,7 +63,17 @@ message InitEmbeddingTableResponse{
   optional int32 tag = 2;
 };
 
+message SparseGradientCommitRequest {
+  string table_name = 1;
+  bytes payload = 2;
+}
+message SparseGradientCommitResponse {
+  int64 committed_step = 1;
+  string error = 2;
+}
+
 service ParameterService {
+  rpc SparseGradientCommit(SparseGradientCommitRequest) returns (SparseGradientCommitResponse);
   rpc GetParameter(GetParameterRequest) returns (GetParameterResponse);
   rpc Command(CommandRequest) returns (CommandResponse);
   rpc PutParameter(PutParameterRequest) returns (PutParameterResponse);

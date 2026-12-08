@@ -9,32 +9,7 @@
 
 ## Embedding 模块
 
-### RecStoreEmbeddingBagCollection
-
-```python
-module = RecStoreEmbeddingBagCollection(
-    embedding_bag_configs=configs,
-    lr=0.01,
-    enable_fusion=True,
-    fusion_k=30,
-)
-```
-
-输入是 `KeyedJaggedTensor`。模块按 feature 找到 table，读取 ids 对应的 embedding，再用 `torch.nn.functional.embedding_bag` 做 sum pooling。
-
-### DistEmbedding
-
-```python
-emb = DistEmbedding(
-    num_embeddings=100000,
-    embedding_dim=64,
-    name="user_embedding",
-    init_func=None,
-    lr=0.01,
-)
-```
-
-`forward(ids)` 通过 `DistTensor.__getitem__` 调 `client.pull`。backward 会对重复 id 做 `torch.unique + index_add_`，把聚合后的 `(ids, grads)` 写入 `_trace`。
+构造示例与输入说明见 [Embedding API](../api/embedding.md)。
 
 ## fused id
 
@@ -81,7 +56,7 @@ Python 侧 optimizer 先消费模块 `_trace`。EBC 和 `DistEmbedding` 后续�
 
 ??? note "后端 optimizer"
 
-    后端实现位于 `src/optimizer/optimizer.cpp`。SGD 无额外状态；AdaGrad 和 RowWiseAdaGrad 的累积状态都在后端维护。EBC 的远端更新应保持这个边界。
+    后端实现位于 `src/optimizer/optimizer.cpp`。SGD 无额外状态；AdaGrad 和 RowWiseAdaGrad 的累积状态都在后端维护。EBC 的远端更新应保持这个边界。AdamW 持久化参数、两个 moment 与 step；四者的 tensor tag 都由 `MakeTensorTag(table_id, role, 4)` 生成，键空间按 `table_id` 分开，因此同一台 PS 可以注册多张 AdamW 表（[#400](https://github.com/RecStore/RecStore/issues/400)）。两个限制：tag 仍是 8 位，`table_id * 4 + 3 > 255` 时 `MakeTensorTag` 直接报错（每台 PS 最多 63 张）；两个不同表名共用一个 `table_id` 会在 `AdamW::Init` 报错，因为那等于共享同一套键。客户端提交的 key 必须带上该表的 tag，服务端会校验。
 
 ## 修改检查
 
