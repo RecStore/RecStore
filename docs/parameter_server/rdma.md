@@ -150,7 +150,7 @@ stateDiagram-v2
 2. **只要 slot 内存可能仍被对端引用，就报废整条 lane。** 等待超时、drain 超时、CQE 错误
    都属此类。代价是丢一条 lane，收益是绝不出现"两个请求的 payload 混在一起"这种静默错误。
 3. **服务端业务错误不涉及 lane。** `RpcStatus` 走 status word，是正常响应；
-   重试一次大概率还是同一个错误码，所以传输层不做任何重试。
+   重试一次大概率还是同一个错误码，所以请求层也不重试这类错误（见 3.3）。
 
 #### 三种没有设备层信号的失败
 
@@ -165,14 +165,14 @@ RDMA RC 只在**有 WR 在飞**时才通过 ACK 超时暴露链路问题。因�
 前两种只能靠节点层心跳（`dead` 阈值默认 9 s）或等待超时兜住——这是"设备层 + 节点层"
 两条检测通道必须同时在的原因。
 
-### 3.3 重试：四层，只有一层是真重试
+### 3.3 重试：四层，只有请求层会重放幂等请求
 
 | 层 | 机制 | 重试对象 | 应用可见 | 默认 |
 | --- | --- | --- | --- | --- |
 | 硬件 | verbs RC 重试（`timeout=14`、`retry_cnt=7`、`rnr_retry=7`） | 单个 WQE | 不可见 | 恒开 |
 | 传输 | tracked-write 重等：复用 slot 前先等上一个 CQE | 完成事件 | 不可见 | 恒开 |
 | lane | QP 重建（reset → drain → 重配 → 双边 generation 握手） | 整条 lane | 可见 | `--rdma-lane-rebuild-enabled`，默认关 |
-| 请求 | **不存在** | — | 可见（异常） | — |
+| 请求 | 释放 `io_mu_`、重新取 lane/slot 后整批重发 | 幂等同步 GET/PUT | 可见（warning `event=op_retry`） | `--rdma-op-retry-max-attempts=2`、`--rdma-op-retry-backoff-ms=800` |
 
 lane 重建的几个稳定语义：
 
@@ -182,14 +182,31 @@ lane 重建的几个稳定语义：
   成功恢复后也保留累计次数。
 - **握手以对端 generation 增大为成功条件。** 两侧独立计数，失败握手引起的 generation 增长
   不会导致下一次握手误判成功。
-- **重建后，被中断的请求以失败结束，由上层决定是否整批重试。** 此时无法确定请求是否已被
-  服务端执行。`UPDATE` 会通过 optimizer 应用梯度，重复执行会改变结果，因此传输层不自动重放请求。
+- **重建后，被中断的请求以失败结束。** 此时无法确定请求是否已被服务端执行：同步 GET/PUT 由适配层按本节末尾的请求级重试整批重发，UPDATE 与异步 prefetch 交给上层决定。
 - **`num_os_clients > 1` 拒绝重建。** 服务端一条 lane 的 CQ 上挂着多个 client 进程的 QP，
   reset 后无法安全 drain，两端都保持终态置脏并记一次 warning。
 
-请求级重试当前不存在：`ShardUnreachableError` 会一路冒到调用方，多 shard batch 里任一 shard
-失败即整批失败，由上层整批重试。异常里只有拼好的文本，没有结构化的 shard / lane 字段，
-因此上层还不能只重试失败的那个 shard。
+#### 请求级重试的范围
+
+`RDMAPSClientAdapter` 对**同步、幂等**的请求做整批重试，默认最多 2 次（首次尝试 + 2 次重试，
+`--rdma-op-retry-max-attempts` 设 0 关闭），退避从 `--rdma-op-retry-backoff-ms`（默认 800 ms）
+起逐次翻倍、上限 2 s，每次重试打一条 `event=op_retry` 的 warning：
+
+| 路径 | 是否重试 | 原因 |
+| --- | --- | --- |
+| `GetParameter`（含 GET+found） | 是 | 读幂等，重发只覆盖调用方的输出 buffer |
+| `PutParameter` | 是 | 整行覆盖、payload 不变，重放收敛 |
+| `UPDATE` / `SparseGradientCommit` | 否 | optimizer 会再次应用梯度，重复执行改变结果 |
+| 异步 prefetch（`async_stream`） | 否 | 提交后由调用方按 rpc_id 收割，适配层没有重放点 |
+
+触发条件是**只重试 `ShardUnreachableError`**：节点层 `dead` 裁决、peer 侧 CQ 完成错误（retry
+用尽 / flush）、lane 已 retire、等待期间 lane 被重建、以及没有可用 lane。以下都不重试，直接抛给
+调用方：参数与容量校验失败、`RawVerbsCompletionException` 里的本地错误与 `peer_rejected`、
+普通等待超时（`RC write RPC wait timeout`，它只把 lane 置脏）、以及服务端 `RpcStatus` 业务错误。
+
+重试前会释放 `io_mu_` 并重新 `DrainBatchSlots` 租 lane/slot，因此退避睡眠期间同一进程的其他训练
+线程可以继续提交；但**一次重试仍以整批为单位**——多 shard batch 里任一 shard 失败就是整批重发，
+异常里只有拼好的文本、没有结构化的 shard / lane 字段，所以还不能只重试失败的那个 shard。
 
 ### 3.4 故障时延与恢复包线
 
@@ -248,6 +265,8 @@ CQE；**等到接近等待超时**说明收割与慢路径都被关了（对应 
 | `--rdma-lane-rebuild-poll-max-ms` | 空闲退避上限：每轮未重建则间隔翻倍，最高到此值；默认 `500` |
 | `--rdma-lane-rebuild-poll-timeout-ms` | server 侧重建轮询里 `GetMeta` 的超时；默认 `100`，避免控制面拖住数据面线程 |
 | `--rdma-lane-rebuild-cooldown-ms` | 同一 lane 两次重建尝试的最小间隔；默认 `1000` |
+| `--rdma-op-retry-max-attempts` | 幂等同步 GET/PUT 遇到 `ShardUnreachableError` 后的重试次数；默认 `2`，`0` 关闭；UPDATE 与异步路径不重试 |
+| `--rdma-op-retry-backoff-ms` | 上述重试的首次退避；默认 `800 ms`，逐次翻倍、上限 `2000 ms` |
 | `--rdma-get-response-mode` | GET response 路径：`auto`、`direct_sg` 或 `staging_copy` |
 | `--server-rdma-threads` | generic PS runner 的 server polling thread 数 |
 | `--rdma-rc-server-get-workers` | GET payload worker 数；`0` 表示 poller 同步处理 |
