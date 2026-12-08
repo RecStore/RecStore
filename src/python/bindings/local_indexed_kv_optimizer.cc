@@ -72,11 +72,31 @@ bool MergeTwoGradientBatches(const Int64KeyView& keys_a,
                              const float* grads_b,
                              size_t dim,
                              std::vector<uint64_t>* merged_keys,
-                             std::vector<float>* merged_grads) {
+                             std::vector<float>* merged_grads,
+                             const int64_t* rows_a = nullptr,
+                             const int64_t* rows_b = nullptr,
+                             std::vector<int64_t>* merged_rows = nullptr) {
+  const bool include_rows = merged_rows != nullptr;
+  if (include_rows != (rows_a != nullptr && rows_b != nullptr)) {
+    throw std::invalid_argument("merged row inputs must be provided together");
+  }
   merged_keys->clear();
   merged_grads->clear();
+  if (include_rows)
+    merged_rows->clear();
   merged_keys->reserve(keys_a.size() + keys_b.size());
   merged_grads->reserve((keys_a.size() + keys_b.size()) * dim);
+  if (include_rows)
+    merged_rows->reserve(keys_a.size() + keys_b.size());
+  auto append = [&](const Int64KeyView& keys,
+                    const float* grads,
+                    const int64_t* rows,
+                    size_t row) {
+    AppendMergedGradient(
+        merged_keys, merged_grads, keys[row], grads + row * dim, dim);
+    if (include_rows)
+      merged_rows->push_back(rows[row]);
+  };
 
   const bool ordered = IsStrictlyPartitionOrdered(keys_a) &&
                        IsStrictlyPartitionOrdered(keys_b);
@@ -88,20 +108,19 @@ bool MergeTwoGradientBatches(const Int64KeyView& keys_a,
           (a < keys_a.size() &&
            QuantaPartitionOrder(keys_a[a]) <
                QuantaPartitionOrder(keys_b[b]))) {
-        AppendMergedGradient(
-            merged_keys, merged_grads, keys_a[a], grads_a + a * dim, dim);
+        append(keys_a, grads_a, rows_a, a);
         ++a;
       } else if (a == keys_a.size() ||
                  QuantaPartitionOrder(keys_b[b]) <
                      QuantaPartitionOrder(keys_a[a])) {
-        AppendMergedGradient(
-            merged_keys, merged_grads, keys_b[b], grads_b + b * dim, dim);
+        append(keys_b, grads_b, rows_b, b);
         ++b;
       } else {
         // The partition transform is bijective, so equal order keys are equal
         // semantic IDs. Preserve the old concatenation accumulation order.
-        AppendMergedGradient(
-            merged_keys, merged_grads, keys_a[a], grads_a + a * dim, dim);
+        append(keys_a, grads_a, rows_a, a);
+        if (include_rows && rows_a[a] != rows_b[b])
+          merged_rows->back() = -1;
         float* destination =
             merged_grads->data() + (merged_keys->size() - 1) * dim;
         const float* source = grads_b + b * dim;
@@ -119,14 +138,18 @@ bool MergeTwoGradientBatches(const Int64KeyView& keys_a,
   // the production path.
   std::unordered_map<uint64_t, size_t> positions;
   positions.reserve(keys_a.size() + keys_b.size());
-  auto accumulate = [&](const Int64KeyView& keys, const float* grads) {
+  auto accumulate = [&](const Int64KeyView& keys,
+                        const float* grads,
+                        const int64_t* rows) {
     for (size_t row = 0; row < keys.size(); ++row) {
       const auto [iterator, inserted] =
           positions.emplace(keys[row], merged_keys->size());
       if (inserted) {
-        AppendMergedGradient(
-            merged_keys, merged_grads, keys[row], grads + row * dim, dim);
+        append(keys, grads, rows, row);
         continue;
+      }
+      if (include_rows && (*merged_rows)[iterator->second] != rows[row]) {
+        (*merged_rows)[iterator->second] = -1;
       }
       float* destination = merged_grads->data() + iterator->second * dim;
       const float* source = grads + row * dim;
@@ -134,8 +157,8 @@ bool MergeTwoGradientBatches(const Int64KeyView& keys_a,
         destination[column] += source[column];
     }
   };
-  accumulate(keys_a, grads_a);
-  accumulate(keys_b, grads_b);
+  accumulate(keys_a, grads_a, rows_a);
+  accumulate(keys_b, grads_b, rows_b);
   return false;
 }
 
@@ -255,10 +278,7 @@ void LocalIndexedKV::ClearAdamSlotRow(int64_t row_index) {
   }
   std::memset(AdamSlotPtr(row_index, false),
               0,
-              static_cast<size_t>(dim) * sizeof(float));
-  std::memset(AdamSlotPtr(row_index, true),
-              0,
-              static_cast<size_t>(dim) * sizeof(float));
+              static_cast<size_t>(dim) * 2 * sizeof(float));
 }
 
 void LocalIndexedKV::EnsureAdamSlotRows(int64_t rows) {
@@ -296,11 +316,11 @@ void LocalIndexedKV::EnsureAdamSlotRows(int64_t rows) {
       const size_t local_begin = begin > block_begin ? begin - block_begin : 0;
       const size_t local_end = std::min(
           end - block_begin, static_cast<size_t>(kAdamSlotBlockRows));
-      const size_t offset = local_begin * static_cast<size_t>(dim);
-      const size_t bytes =
-          (local_end - local_begin) * static_cast<size_t>(dim) * sizeof(float);
-      std::memset(new_blocks[block]->exp_avg.get() + offset, 0, bytes);
-      std::memset(new_blocks[block]->exp_avg_sq.get() + offset, 0, bytes);
+      const size_t offset =
+          local_begin * static_cast<size_t>(dim) * 2;
+      const size_t bytes = (local_end - local_begin) *
+                           static_cast<size_t>(dim) * 2 * sizeof(float);
+      std::memset(new_blocks[block]->values.get() + offset, 0, bytes);
     }
   }
   for (auto& block : new_blocks) {
@@ -311,9 +331,9 @@ void LocalIndexedKV::EnsureAdamSlotRows(int64_t rows) {
 float* LocalIndexedKV::AdamSlotPtr(int64_t row_index, bool squared) {
   const size_t block = static_cast<size_t>(row_index / kAdamSlotBlockRows);
   const size_t row   = static_cast<size_t>(row_index % kAdamSlotBlockRows);
-  float* values      = squared ? adam_slot_blocks[block]->exp_avg_sq.get()
-                               : adam_slot_blocks[block]->exp_avg.get();
-  return values + row * static_cast<size_t>(dim);
+  return adam_slot_blocks[block]->values.get() +
+         row * static_cast<size_t>(dim) * 2 +
+         (squared ? static_cast<size_t>(dim) : 0);
 }
 
 void LocalIndexedKV::EnableAdamSlots() {
@@ -456,15 +476,17 @@ bool LocalIndexedKV::ApplyAdamWTFUpdateParallel(
         const size_t ahead = local + static_cast<size_t>(adam_prefetch_distance);
 #if defined(__GNUC__) || defined(__clang__)
         __builtin_prefetch(local_rows[ahead].data + sizeof(int64_t), 1, 1);
-        __builtin_prefetch(AdamSlotPtr(row_indices[begin + ahead], false), 1, 1);
-        __builtin_prefetch(AdamSlotPtr(row_indices[begin + ahead], true), 1, 1);
+        float* ahead_slots =
+            AdamSlotPtr(row_indices[begin + ahead], false);
+        __builtin_prefetch(ahead_slots, 1, 1);
+        __builtin_prefetch(ahead_slots + dim, 1, 1);
 #endif
       }
       const size_t row_pos = begin + local;
       float* embedding     = reinterpret_cast<float*>(
           const_cast<char*>(local_rows[local].data) + sizeof(int64_t));
       float* exp_avg    = AdamSlotPtr(row_indices[row_pos], false);
-      float* exp_avg_sq = AdamSlotPtr(row_indices[row_pos], true);
+      float* exp_avg_sq = exp_avg + dim;
       const float* grad = grads + row_pos * static_cast<size_t>(dim);
 #if RECSTORE_ADAM_TARGET_AVX2
       if (use_avx2) {
@@ -500,6 +522,115 @@ bool LocalIndexedKV::ApplyAdamWTFUpdateParallel(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             math_end - math_start)
             .count());
+  }
+  return true;
+}
+
+bool LocalIndexedKV::ApplyAdamWTFUpdateRowsParallel(
+    const Int64KeyView& keys,
+    const int64_t* row_indices,
+    const float* grads,
+    double lr,
+    double beta1,
+    double beta2,
+    double eps,
+    double weight_decay,
+    AdamUpdateStats* stats) {
+  using clock       = std::chrono::steady_clock;
+  const int workers = EffectiveWorkers(keys.size());
+  const auto validate_start = clock::now();
+  int invalid_row           = 0;
+  int64_t max_row_index     = -1;
+#pragma omp parallel for num_threads(workers) schedule(static)                 \
+    reduction(| : invalid_row) reduction(max : max_row_index)
+  for (int64_t row = 0; row < static_cast<int64_t>(keys.size()); ++row) {
+    const int64_t row_index = row_indices[row];
+    if (row_index < 0 || static_cast<size_t>(row_index) >= direct_rows.size()) {
+      invalid_row = 1;
+      continue;
+    }
+    const auto& direct = direct_rows[static_cast<size_t>(row_index)];
+    if (direct.row == nullptr || direct.key != keys[static_cast<size_t>(row)]) {
+      invalid_row = 1;
+      continue;
+    }
+    max_row_index = std::max(max_row_index, row_index);
+  }
+  const auto validate_end = clock::now();
+  if (stats != nullptr) {
+    stats->row_validate_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            validate_end - validate_start)
+            .count());
+  }
+  if (invalid_row != 0)
+    return false;
+
+  const auto alloc_start = clock::now();
+  EnsureAdamSlotRows(max_row_index + 1);
+  const auto alloc_end = clock::now();
+  const float next_beta1_t = static_cast<float>(
+      static_cast<double>(adam_beta1_t) * beta1);
+  const float next_beta2_t = static_cast<float>(
+      static_cast<double>(adam_beta2_t) * beta2);
+  const float alpha = static_cast<float>(
+      -lr / static_cast<double>(1.0f - next_beta1_t) *
+      static_cast<double>(std::sqrt(1.0f - next_beta2_t)));
+  const double weight_scale = 1.0 - weight_decay;
+  const bool use_avx2 = adam_vectorized && dim >= 4 && AdamAvx2Available();
+  const auto math_start = clock::now();
+#pragma omp parallel for num_threads(workers) schedule(static)
+  for (int worker = 0; worker < workers; ++worker) {
+    const size_t begin = keys.size() * static_cast<size_t>(worker) /
+                         static_cast<size_t>(workers);
+    const size_t end = keys.size() * static_cast<size_t>(worker + 1) /
+                       static_cast<size_t>(workers);
+    for (size_t row = begin; row < end; ++row) {
+      if (adam_prefetch_distance > 0 &&
+          static_cast<size_t>(adam_prefetch_distance) < end - row) {
+        const size_t ahead = row + static_cast<size_t>(adam_prefetch_distance);
+        const int64_t ahead_index = row_indices[ahead];
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(
+            direct_rows[static_cast<size_t>(ahead_index)].row + sizeof(int64_t),
+            1,
+            1);
+        float* ahead_slots = AdamSlotPtr(ahead_index, false);
+        __builtin_prefetch(ahead_slots, 1, 1);
+        __builtin_prefetch(ahead_slots + dim, 1, 1);
+#endif
+      }
+      const int64_t row_index = row_indices[row];
+      float* embedding = reinterpret_cast<float*>(const_cast<char*>(
+          direct_rows[static_cast<size_t>(row_index)].row + sizeof(int64_t)));
+      float* exp_avg    = AdamSlotPtr(row_index, false);
+      float* exp_avg_sq = exp_avg + dim;
+      const float* grad = grads + row * static_cast<size_t>(dim);
+#if RECSTORE_ADAM_TARGET_AVX2
+      if (use_avx2) {
+        UpdateAdamRowAvx2(embedding, exp_avg, exp_avg_sq, grad, dim,
+                          beta1, beta2, eps, weight_scale, alpha);
+        continue;
+      }
+#endif
+      UpdateAdamRowScalar(embedding, exp_avg, exp_avg_sq, grad, dim,
+                          beta1, beta2, eps, weight_scale, alpha);
+    }
+  }
+  const auto math_end = clock::now();
+  adam_beta1_t        = next_beta1_t;
+  adam_beta2_t        = next_beta2_t;
+  ++adam_step;
+  if (stats != nullptr) {
+    stats->slot_alloc_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            alloc_end - alloc_start)
+            .count());
+    stats->math_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            math_end - math_start)
+            .count());
+    stats->direct_row_update = true;
   }
   return true;
 }
@@ -746,6 +877,216 @@ py::dict LocalIndexedKV::AdamWTFUpdateIndexedTwoBatches(
   return profile;
 }
 
+py::dict LocalIndexedKV::AdamWTFUpdateRows(
+    const py::array_t<int64_t, py::array::c_style | py::array::forcecast>& ids,
+    const py::array_t<int64_t, py::array::c_style | py::array::forcecast>&
+        row_indices,
+    const py::array_t<float, py::array::c_style | py::array::forcecast>& grads,
+    double lr,
+    double beta1,
+    double beta2,
+    double eps,
+    double weight_decay,
+    bool release_gil) {
+  using clock            = std::chrono::steady_clock;
+  const auto total_start = clock::now();
+  const auto keys        = CheckIdsView(ids);
+  auto rows              = row_indices.unchecked<1>();
+  auto g                 = grads.unchecked<2>();
+  if (rows.shape(0) != static_cast<py::ssize_t>(keys.size()) ||
+      g.shape(0) != static_cast<py::ssize_t>(keys.size()) ||
+      g.shape(1) != dim) {
+    throw std::invalid_argument(
+        "adamw_tf_update_rows: ids, rows, and gradients must align");
+  }
+  if (!(beta1 >= 0.0 && beta1 < 1.0 && beta2 >= 0.0 && beta2 < 1.0) ||
+      eps < 0.0 || lr < 0.0 || weight_decay < 0.0) {
+    throw std::invalid_argument("adamw_tf_update_rows: invalid parameters");
+  }
+  const auto convert_end = clock::now();
+  const auto lock_start  = clock::now();
+  std::lock_guard<std::mutex> lock(mu);
+  const auto lock_end = clock::now();
+  bool ok             = true;
+  AdamUpdateStats update_stats;
+  auto execute = [&]() {
+    if (keys.empty())
+      return;
+    ok = ApplyAdamWTFUpdateRowsParallel(
+        keys, rows.data(0), g.data(0, 0), lr, beta1, beta2, eps, weight_decay,
+        &update_stats);
+    if (!ok) {
+      update_stats.direct_row_fallback = true;
+      ok = ApplyAdamWTFUpdateParallel(
+          keys, g.data(0, 0), lr, beta1, beta2, eps, weight_decay,
+          &update_stats);
+    }
+  };
+  if (release_gil) {
+    py::gil_scoped_release nogil;
+    execute();
+  } else {
+    execute();
+  }
+  if (!ok) {
+    throw std::runtime_error(
+        "AdamWTF row update failed (keys and stable rows must be valid)");
+  }
+  const auto engine_end = clock::now();
+  auto ns = [](clock::duration duration) {
+    return static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
+  };
+  py::dict profile;
+  profile["arg_convert_ns"]   = ns(convert_end - total_start);
+  profile["lock_wait_ns"]     = ns(lock_end - lock_start);
+  profile["engine_update_ns"] = ns(engine_end - lock_end);
+  profile["engine_get_ns"] = static_cast<double>(update_stats.engine_get_ns);
+  profile["engine_index_lookup_ns"] =
+      static_cast<double>(update_stats.index_lookup_ns);
+  profile["engine_index_lookup_max_ns"] =
+      static_cast<double>(update_stats.index_lookup_max_ns);
+  profile["row_validate_ns"] =
+      static_cast<double>(update_stats.row_validate_ns);
+  profile["slot_alloc_ns"] = static_cast<double>(update_stats.slot_alloc_ns);
+  profile["adam_math_ns"]  = static_cast<double>(update_stats.math_ns);
+  profile["direct_row_update"]   = update_stats.direct_row_update;
+  profile["direct_row_fallback"] = update_stats.direct_row_fallback;
+  profile["total_ns"] = ns(engine_end - total_start);
+  profile["rows"]     = static_cast<double>(keys.size());
+  profile["workers"]  = static_cast<double>(EffectiveWorkers(keys.size()));
+  profile["step"]     = static_cast<double>(adam_step);
+  return profile;
+}
+
+py::dict LocalIndexedKV::AdamWTFUpdateRowsTwoBatches(
+    const py::array_t<int64_t, py::array::c_style | py::array::forcecast>& ids_a,
+    const py::array_t<int64_t, py::array::c_style | py::array::forcecast>&
+        row_indices_a,
+    const py::array_t<float, py::array::c_style | py::array::forcecast>& grads_a,
+    const py::array_t<int64_t, py::array::c_style | py::array::forcecast>& ids_b,
+    const py::array_t<int64_t, py::array::c_style | py::array::forcecast>&
+        row_indices_b,
+    const py::array_t<float, py::array::c_style | py::array::forcecast>& grads_b,
+    double lr,
+    double beta1,
+    double beta2,
+    double eps,
+    double weight_decay,
+    bool release_gil) {
+  using clock            = std::chrono::steady_clock;
+  const auto total_start = clock::now();
+  const auto keys_a      = CheckIdsView(ids_a);
+  const auto keys_b      = CheckIdsView(ids_b);
+  auto rows_a            = row_indices_a.unchecked<1>();
+  auto rows_b            = row_indices_b.unchecked<1>();
+  auto g_a               = grads_a.unchecked<2>();
+  auto g_b               = grads_b.unchecked<2>();
+  if (rows_a.shape(0) != static_cast<py::ssize_t>(keys_a.size()) ||
+      rows_b.shape(0) != static_cast<py::ssize_t>(keys_b.size()) ||
+      g_a.shape(0) != static_cast<py::ssize_t>(keys_a.size()) ||
+      g_b.shape(0) != static_cast<py::ssize_t>(keys_b.size()) ||
+      g_a.shape(1) != dim || g_b.shape(1) != dim) {
+    throw std::invalid_argument(
+        "adamw_tf_update_rows_two_batches: inputs must align");
+  }
+  if (!(beta1 >= 0.0 && beta1 < 1.0 && beta2 >= 0.0 && beta2 < 1.0) ||
+      eps < 0.0 || lr < 0.0 || weight_decay < 0.0) {
+    throw std::invalid_argument(
+        "adamw_tf_update_rows_two_batches: invalid parameters");
+  }
+  const auto convert_end = clock::now();
+  const auto lock_start  = clock::now();
+  std::lock_guard<std::mutex> lock(mu);
+  const auto lock_end = clock::now();
+  bool ordered_merge = false;
+  bool ok            = true;
+  AdamUpdateStats update_stats;
+  clock::time_point merge_end;
+  clock::time_point engine_end;
+  auto execute = [&]() {
+    ordered_merge = MergeTwoGradientBatches(
+        keys_a,
+        grads_a.data(),
+        keys_b,
+        grads_b.data(),
+        static_cast<size_t>(dim),
+        &merged_keys_scratch,
+        &merged_grads_scratch,
+        rows_a.data(0),
+        rows_b.data(0),
+        &merged_row_indices_scratch);
+    merge_end = clock::now();
+    if (!merged_keys_scratch.empty()) {
+      const Int64KeyView merged{
+          merged_keys_scratch.data(), merged_keys_scratch.size()};
+      ok = ApplyAdamWTFUpdateRowsParallel(
+          merged,
+          merged_row_indices_scratch.data(),
+          merged_grads_scratch.data(),
+          lr,
+          beta1,
+          beta2,
+          eps,
+          weight_decay,
+          &update_stats);
+      if (!ok) {
+        update_stats.direct_row_fallback = true;
+        ok = ApplyAdamWTFUpdateParallel(
+            merged,
+            merged_grads_scratch.data(),
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            &update_stats);
+      }
+    }
+    engine_end = clock::now();
+  };
+  if (release_gil) {
+    py::gil_scoped_release nogil;
+    execute();
+  } else {
+    execute();
+  }
+  if (!ok) {
+    throw std::runtime_error(
+        "AdamWTF row update failed (keys and stable rows must be valid)");
+  }
+  auto ns = [](clock::duration duration) {
+    return static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
+  };
+  py::dict profile;
+  profile["arg_convert_ns"]   = ns(convert_end - total_start);
+  profile["lock_wait_ns"]     = ns(lock_end - lock_start);
+  profile["coalesce_ns"]      = ns(merge_end - lock_end);
+  profile["engine_update_ns"] = ns(engine_end - merge_end);
+  profile["engine_get_ns"] = static_cast<double>(update_stats.engine_get_ns);
+  profile["engine_index_lookup_ns"] =
+      static_cast<double>(update_stats.index_lookup_ns);
+  profile["engine_index_lookup_max_ns"] =
+      static_cast<double>(update_stats.index_lookup_max_ns);
+  profile["row_validate_ns"] =
+      static_cast<double>(update_stats.row_validate_ns);
+  profile["slot_alloc_ns"] = static_cast<double>(update_stats.slot_alloc_ns);
+  profile["adam_math_ns"]  = static_cast<double>(update_stats.math_ns);
+  profile["direct_row_update"]   = update_stats.direct_row_update;
+  profile["direct_row_fallback"] = update_stats.direct_row_fallback;
+  profile["total_ns"] = ns(engine_end - total_start);
+  profile["input_rows"] = static_cast<double>(keys_a.size() + keys_b.size());
+  profile["rows"]       = static_cast<double>(merged_keys_scratch.size());
+  profile["duplicate_rows"] = static_cast<double>(
+      keys_a.size() + keys_b.size() - merged_keys_scratch.size());
+  profile["ordered_merge"] = ordered_merge;
+  profile["workers"] = static_cast<double>(
+      EffectiveWorkers(merged_keys_scratch.size()));
+  profile["step"] = static_cast<double>(adam_step);
+  return profile;
+}
+
 py::dict LocalIndexedKV::OptimizerStateStats() const {
   py::dict stats;
   stats["adam_step"]        = static_cast<double>(adam_step);
@@ -753,6 +1094,7 @@ py::dict LocalIndexedKV::OptimizerStateStats() const {
   stats["adam_beta2_t"]     = static_cast<double>(adam_beta2_t);
   stats["adam_slot_blocks"] = static_cast<double>(adam_slot_blocks.size());
   stats["adam_slots_eager"]  = eager_adam_slots;
+  stats["adam_slot_layout"] = "row_interleaved";
   stats["adam_slot_rows"]   = static_cast<double>(
       adam_slot_blocks.size() * static_cast<size_t>(kAdamSlotBlockRows));
   stats["adam_slot_bytes"] = static_cast<double>(

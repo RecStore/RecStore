@@ -222,15 +222,22 @@ bool LocalIndexedKV::WriteIndexedState(const std::filesystem::path& state_path,
 
   for (bool squared : {false, true}) {
     int64_t remaining_rows = slot_rows;
+    int64_t global_row     = 0;
+    std::vector<float> packed;
     for (size_t block = 0;
          ok && remaining_rows > 0 && block < adam_slot_blocks.size();
          ++block) {
       const int64_t rows =
           std::min<int64_t>(remaining_rows, kAdamSlotBlockRows);
-      const float* values = squared ? adam_slot_blocks[block]->exp_avg_sq.get()
-                                    : adam_slot_blocks[block]->exp_avg.get();
       const size_t count = static_cast<size_t>(rows) * static_cast<size_t>(dim);
-      ok                 = write(values, count * sizeof(float));
+      packed.resize(count);
+      for (int64_t row = 0; row < rows; ++row) {
+        std::memcpy(packed.data() + static_cast<size_t>(row) * dim,
+                    AdamSlotPtr(global_row + row, squared),
+                    static_cast<size_t>(dim) * sizeof(float));
+      }
+      ok = write(packed.data(), count * sizeof(float));
+      global_row += rows;
       remaining_rows -= rows;
     }
     ok = ok && remaining_rows == 0;
@@ -327,11 +334,24 @@ LocalIndexedKV::ReadIndexedState(const std::filesystem::path& state_path,
   const size_t slot_values = static_cast<size_t>(slot_values_u64);
   state.exp_avg.resize(slot_values);
   state.exp_avg_sq.resize(slot_values);
-  if (!read(metadata.data(), metadata_size) ||
-      !read(state.free_rows.data(), free_bytes) ||
-      !read(state.exp_avg.data(), slot_bytes) ||
-      !read(state.exp_avg_sq.data(), slot_bytes) ||
-      metadata != expected_metadata) {
+  bool payload_ok =
+      read(metadata.data(), metadata_size) &&
+      read(state.free_rows.data(), free_bytes) &&
+      metadata == expected_metadata;
+  // The writer hashes each slot array one 32K-row block at a time; this hash
+  // is not streaming, so the reader must use the same chunking.
+  const size_t values_per_block =
+      static_cast<size_t>(kAdamSlotBlockRows) * static_cast<size_t>(dim);
+  for (std::vector<float>* slots : {&state.exp_avg, &state.exp_avg_sq}) {
+    for (size_t offset = 0;
+         payload_ok && offset < slot_values;
+         offset += values_per_block) {
+      const size_t count = std::min(values_per_block, slot_values - offset);
+      payload_ok = read(
+          slots->data() + offset, count * sizeof(float));
+    }
+  }
+  if (!payload_ok) {
     throw std::runtime_error("invalid RecStore indexed state payload");
   }
   uint64_t saved_checksum = 0;
@@ -367,11 +387,14 @@ void LocalIndexedKV::ValidateRestoredRows(const RestoredIndexedState& state) {
     throw std::runtime_error("RecStore restored row lookup failed");
   }
   std::vector<uint8_t> seen(static_cast<size_t>(state.next_row_index), 0);
+  std::vector<DirectRowRef> restored_direct_rows(
+      static_cast<size_t>(state.next_row_index));
   for (const int64_t row_index : state.free_rows) {
     seen[static_cast<size_t>(row_index)] = 1;
   }
   const size_t row_bytes = static_cast<size_t>(storage_dim) * sizeof(float);
-  for (const auto& row : rows) {
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const auto& row = rows[i];
     if (row.missing || row.data == nullptr || row.size != row_bytes) {
       throw std::runtime_error("RecStore restored an invalid value row");
     }
@@ -382,10 +405,13 @@ void LocalIndexedKV::ValidateRestoredRows(const RestoredIndexedState& state) {
       throw std::runtime_error("RecStore restored invalid stable indices");
     }
     seen[static_cast<size_t>(row_index)] = 1;
+    restored_direct_rows[static_cast<size_t>(row_index)] =
+        DirectRowRef{keys[i], row.data};
   }
   if (std::find(seen.begin(), seen.end(), 0) != seen.end()) {
     throw std::runtime_error("RecStore restored allocator has unowned rows");
   }
+  direct_rows = std::move(restored_direct_rows);
 }
 
 bool LocalIndexedKV::WriteIndexedManifest(
@@ -536,12 +562,19 @@ bool LocalIndexedKV::LoadCheckpoint(const std::string& checkpoint,
   for (size_t block = 0; remaining_rows > 0; ++block) {
     const int64_t rows = std::min<int64_t>(remaining_rows, kAdamSlotBlockRows);
     const size_t count = static_cast<size_t>(rows) * static_cast<size_t>(dim);
-    std::memcpy(restored_slot_blocks[block]->exp_avg.get(),
-                state.exp_avg.data() + offset,
-                count * sizeof(float));
-    std::memcpy(restored_slot_blocks[block]->exp_avg_sq.get(),
-                state.exp_avg_sq.data() + offset,
-                count * sizeof(float));
+    for (int64_t row = 0; row < rows; ++row) {
+      float* row_values = restored_slot_blocks[block]->values.get() +
+                          static_cast<size_t>(row) *
+                              static_cast<size_t>(dim) * 2;
+      std::memcpy(row_values,
+                  state.exp_avg.data() + offset +
+                      static_cast<size_t>(row) * dim,
+                  static_cast<size_t>(dim) * sizeof(float));
+      std::memcpy(row_values + dim,
+                  state.exp_avg_sq.data() + offset +
+                      static_cast<size_t>(row) * dim,
+                  static_cast<size_t>(dim) * sizeof(float));
+    }
     offset += count;
     remaining_rows -= rows;
   }
@@ -552,6 +585,7 @@ bool LocalIndexedKV::LoadCheckpoint(const std::string& checkpoint,
     ValidateRestoredRows(state);
   } catch (...) {
     kv->clear();
+    direct_rows.clear();
     throw;
   }
 

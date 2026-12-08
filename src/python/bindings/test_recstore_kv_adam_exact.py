@@ -55,6 +55,21 @@ def _values(engine, ids, dim):
     return values
 
 
+def _values_and_rows(engine, ids, dim):
+    values = np.empty((ids.size, dim), dtype=np.float32)
+    rows = np.empty(ids.size, dtype=np.int64)
+    missing_positions = np.empty(ids.size, dtype=np.int64)
+    missing = engine.lookup_values_rows_with_misses_into_raw(
+        ids.ctypes.data,
+        ids.size,
+        rows.ctypes.data,
+        values.ctypes.data,
+        missing_positions.ctypes.data,
+    )
+    assert missing == 0
+    return values, rows
+
+
 def _assert_bits(actual, expected):
     np.testing.assert_array_equal(
         np.asarray(actual, dtype=np.float32).view(np.uint32),
@@ -181,12 +196,119 @@ def test_bulk_insert_prepares_zeroed_adam_slots(tmp_path):
     stats = engine.optimizer_state_stats()
     assert profile["slot_prepare_ns"] > 0
     assert stats["adam_slots_eager"] is True
+    assert stats["adam_slot_layout"] == "row_interleaved"
     assert stats["adam_slot_blocks"] == 2
     assert stats["adam_step"] == 0
 
     _, state = _state(engine, tmp_path / "prepared.checkpoint")
     _assert_bits(state["m"], np.zeros_like(state["m"]))
     _assert_bits(state["v"], np.zeros_like(state["v"]))
+
+
+def test_direct_rows_match_keyed_adam_and_skip_second_lookup(tmp_path):
+    rng = np.random.default_rng(817)
+    dim = 16
+    ids = np.arange(1, 8, dtype=np.int64)
+    indices = np.array([5, 1, 9, 3, 7, 0, 11], dtype=np.int64)
+    values = rng.normal(size=(ids.size, dim)).astype(np.float32)
+    keyed = _engine(tmp_path / "keyed", dim)
+    direct = _engine(tmp_path / "direct", dim)
+    for engine in (keyed, direct):
+        engine.bulk_insert_indexed(ids, indices, values)
+
+    ids_a = np.array([1, 3, 5, 7], dtype=np.int64)
+    ids_b = np.array([2, 3, 6, 7], dtype=np.int64)
+    grads_a = rng.normal(size=(ids_a.size, dim)).astype(np.float32)
+    grads_b = rng.normal(size=(ids_b.size, dim)).astype(np.float32)
+    _, rows_a = _values_and_rows(direct, ids_a, dim)
+    _, rows_b = _values_and_rows(direct, ids_b, dim)
+    np.testing.assert_array_equal(rows_a, indices[ids_a - 1])
+    np.testing.assert_array_equal(rows_b, indices[ids_b - 1])
+
+    params = (0.003, 0.8, 0.95, 1e-6, 0.02)
+    keyed.adamw_tf_update_indexed_two_batches(
+        ids_a, grads_a, ids_b, grads_b, *params
+    )
+    profile = direct.adamw_tf_update_rows_two_batches(
+        ids_a, rows_a, grads_a, ids_b, rows_b, grads_b, *params
+    )
+    assert profile["direct_row_update"] is True
+    assert profile["direct_row_fallback"] is False
+    assert profile["engine_get_ns"] == 0
+    assert profile["engine_index_lookup_ns"] == 0
+    assert profile["row_validate_ns"] >= 0
+    _assert_bits(_values(direct, ids, dim), _values(keyed, ids, dim))
+    assert _state(direct, tmp_path / "direct.checkpoint")[0] == _state(
+        keyed, tmp_path / "keyed.checkpoint"
+    )[0]
+
+
+def test_stale_direct_row_falls_back_without_partial_write(tmp_path):
+    dim = 4
+    engine = _engine(tmp_path / "engine", dim)
+    ids = np.array([11, 22], dtype=np.int64)
+    indices = np.array([0, 1], dtype=np.int64)
+    values = np.arange(8, dtype=np.float32).reshape(2, dim)
+    engine.bulk_insert_indexed(ids, indices, values)
+    assert engine.delete_indexed(np.array([11], dtype=np.int64)) == 1
+    reused_rows, _, found = engine.lookup_indexed(
+        np.array([33], dtype=np.int64), True
+    )
+    assert not found[0]
+    np.testing.assert_array_equal(reused_rows, [0])
+    engine.bulk_insert_indexed(
+        np.array([33], dtype=np.int64),
+        reused_rows,
+        np.full((1, dim), 3.0, dtype=np.float32),
+    )
+    live_ids = np.array([22, 33], dtype=np.int64)
+    before_values = _values(engine, live_ids, dim)
+    before_state = _state(engine, tmp_path / "before.checkpoint")[0]
+
+    with pytest.raises(RuntimeError, match="keys and stable rows"):
+        engine.adamw_tf_update_rows(
+            np.array([22, 11], dtype=np.int64),
+            np.array([1, 0], dtype=np.int64),
+            np.ones((2, dim), dtype=np.float32),
+            0.003, 0.8, 0.95, 1e-6, 0.02,
+        )
+    _assert_bits(_values(engine, live_ids, dim), before_values)
+    assert _state(engine, tmp_path / "after.checkpoint")[0] == before_state
+
+    profile = engine.adamw_tf_update_rows(
+        live_ids,
+        np.array([0, 1], dtype=np.int64),
+        np.ones((2, dim), dtype=np.float32),
+        0.003, 0.8, 0.95, 1e-6, 0.02,
+    )
+    assert profile["direct_row_update"] is False
+    assert profile["direct_row_fallback"] is True
+    assert profile["engine_index_lookup_ns"] >= 0
+
+
+def test_checkpoint_restore_rebuilds_direct_rows(tmp_path):
+    dim = 3
+    ids = np.array([7, 11, 29], dtype=np.int64)
+    indices = np.array([4, 1, 8], dtype=np.int64)
+    values = np.arange(ids.size * dim, dtype=np.float32).reshape(-1, dim)
+    source = _engine(tmp_path / "source", dim)
+    source.bulk_insert_indexed(ids, indices, values)
+    checkpoint = tmp_path / "rows.checkpoint"
+    assert source.save_checkpoint(str(checkpoint), "direct-rows")
+
+    restored = _engine(tmp_path / "restored", dim)
+    assert restored.load_checkpoint(str(checkpoint), "direct-rows")
+    restored_values, restored_rows = _values_and_rows(restored, ids, dim)
+    _assert_bits(restored_values, values)
+    np.testing.assert_array_equal(restored_rows, indices)
+    profile = restored.adamw_tf_update_rows(
+        ids,
+        restored_rows,
+        np.ones_like(values),
+        0.003, 0.8, 0.95, 1e-6, 0.02,
+    )
+    assert profile["direct_row_update"] is True
+    assert profile["direct_row_fallback"] is False
 
 
 @pytest.mark.parametrize("ordered", [False, True])

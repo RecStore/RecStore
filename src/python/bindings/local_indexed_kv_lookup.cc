@@ -531,7 +531,8 @@ uint64_t LocalIndexedKV::LookupValuesIntoRawImpl(
     uintptr_t values_address,
     bool release_gil,
     py::dict* profile,
-    uintptr_t missing_positions_address) {
+    uintptr_t missing_positions_address,
+    uintptr_t row_indices_address) {
   using clock                = std::chrono::steady_clock;
   const bool collect_profile = profile != nullptr;
   const auto total_start     = clock::now();
@@ -550,6 +551,7 @@ uint64_t LocalIndexedKV::LookupValuesIntoRawImpl(
   auto* value_ptr = reinterpret_cast<float*>(values_address);
   auto* missing_positions =
       reinterpret_cast<int64_t*>(missing_positions_address);
+  auto* row_indices = reinterpret_cast<int64_t*>(row_indices_address);
   const int workers = EffectiveWorkers(keys.size());
   std::vector<BaseKV::BatchGetFlatStats> worker_stats(
       static_cast<size_t>(workers));
@@ -562,6 +564,10 @@ uint64_t LocalIndexedKV::LookupValuesIntoRawImpl(
     lock_start = clock::now();
     std::unique_lock<std::mutex> lock(mu);
     lock_end = clock::now();
+    if (row_indices != nullptr && found_scratch_rows < keys.size()) {
+      found_scratch = std::make_unique<bool[]>(keys.size());
+      found_scratch_rows = keys.size();
+    }
 #pragma omp parallel for num_threads(workers) schedule(static)
     for (int worker = 0; worker < workers; ++worker) {
       const size_t begin = keys.size() * static_cast<size_t>(worker) /
@@ -570,8 +576,10 @@ uint64_t LocalIndexedKV::LookupValuesIntoRawImpl(
                          static_cast<size_t>(workers);
       if (begin == end)
         continue;
-      worker_ok[static_cast<size_t>(worker)] =
-          kv->BatchGetFlatRange(
+      auto& stats = worker_stats[static_cast<size_t>(worker)];
+      if (row_indices == nullptr) {
+        worker_ok[static_cast<size_t>(worker)] =
+            kv->BatchGetFlatRange(
               base::ConstArray<uint64_t>(
                   keys.data() + begin, static_cast<int>(end - begin)),
               value_ptr + begin * static_cast<size_t>(dim),
@@ -580,12 +588,48 @@ uint64_t LocalIndexedKV::LookupValuesIntoRawImpl(
               static_cast<int64_t>(sizeof(int64_t) / sizeof(float)),
               dim,
               static_cast<unsigned>(worker),
-              &worker_stats[static_cast<size_t>(worker)],
+              &stats,
               collect_profile,
               missing_positions == nullptr ? nullptr
                                            : missing_positions + begin)
-              ? 1
-              : 0;
+                ? 1
+                : 0;
+        continue;
+      }
+
+      const bool ok = kv->BatchGetIndexedFlat(
+          base::ConstArray<uint64_t>(
+              keys.data() + begin, static_cast<int>(end - begin)),
+          row_indices + begin,
+          value_ptr + begin * static_cast<size_t>(dim),
+          found_scratch.get() + begin,
+          static_cast<int64_t>(end - begin),
+          dim,
+          static_cast<unsigned>(worker),
+          &stats,
+          collect_profile);
+      if (!ok) {
+        worker_ok[static_cast<size_t>(worker)] = 0;
+        continue;
+      }
+      uint64_t local_missing = 0;
+      for (size_t local = 0; local < end - begin; ++local) {
+        const size_t output = begin + local;
+        if (!found_scratch[output]) {
+          if (missing_positions != nullptr) {
+            missing_positions[begin + local_missing] =
+                static_cast<int64_t>(local);
+          }
+          ++local_missing;
+          continue;
+        }
+        const int64_t row_index = row_indices[output];
+        if (row_index < 0 || row_index >= next_row_index) {
+          worker_ok[static_cast<size_t>(worker)] = 0;
+          break;
+        }
+      }
+      stats.missing_rows = local_missing;
     }
     engine_end = clock::now();
   };
@@ -714,6 +758,218 @@ py::dict LocalIndexedKV::LookupValuesWithMissesIntoRawProfiled(
       &profile,
       missing_positions_address);
   return profile;
+}
+
+uint64_t LocalIndexedKV::LookupValuesRowsWithMissesIntoRaw(
+    uintptr_t ids_address,
+    int64_t num_rows,
+    uintptr_t row_indices_address,
+    uintptr_t values_address,
+    uintptr_t missing_positions_address,
+    bool release_gil) {
+  if (num_rows > 0 &&
+      (row_indices_address == 0 || missing_positions_address == 0)) {
+    throw std::invalid_argument(
+        "lookup_values_rows_with_misses_into_raw: output pointers must be "
+        "valid");
+  }
+  return LookupValuesIntoRawImpl(ids_address,
+                                 num_rows,
+                                 values_address,
+                                 release_gil,
+                                 nullptr,
+                                 missing_positions_address,
+                                 row_indices_address);
+}
+
+py::dict LocalIndexedKV::LookupValuesRowsWithMissesIntoRawProfiled(
+    uintptr_t ids_address,
+    int64_t num_rows,
+    uintptr_t row_indices_address,
+    uintptr_t values_address,
+    uintptr_t missing_positions_address,
+    bool release_gil) {
+  if (num_rows > 0 &&
+      (row_indices_address == 0 || missing_positions_address == 0)) {
+    throw std::invalid_argument(
+        "lookup_values_rows_with_misses_into_raw_profiled: output pointers "
+        "must be valid");
+  }
+  py::dict profile;
+  LookupValuesIntoRawImpl(ids_address,
+                          num_rows,
+                          values_address,
+                          release_gil,
+                          &profile,
+                          missing_positions_address,
+                          row_indices_address);
+  return profile;
+}
+
+py::dict LocalIndexedKV::LookupValuesRowsInitMissingIntoRaw(
+    uintptr_t ids_address,
+    int64_t num_rows,
+    uintptr_t row_indices_address,
+    uintptr_t values_address,
+    uintptr_t missing_positions_address,
+    py::function initializer,
+    bool release_gil) {
+  using clock = std::chrono::steady_clock;
+  const auto total_start = clock::now();
+  if (num_rows < 0 || (num_rows > 0 &&
+                       (ids_address == 0 || row_indices_address == 0 ||
+                        values_address == 0 || missing_positions_address == 0))) {
+    throw std::invalid_argument(
+        "lookup_values_rows_init_missing_into_raw: invalid arguments");
+  }
+  if (!initializer) {
+    throw std::invalid_argument(
+        "lookup_values_rows_init_missing_into_raw: initializer is required");
+  }
+
+  const auto keys = Int64KeyView{
+      reinterpret_cast<const uint64_t*>(ids_address),
+      static_cast<size_t>(num_rows)};
+  auto* rows = reinterpret_cast<int64_t*>(row_indices_address);
+  auto* values = reinterpret_cast<float*>(values_address);
+  auto* missing_positions =
+      reinterpret_cast<int64_t*>(missing_positions_address);
+
+  py::dict lookup_profile;
+  const uint64_t missing_count = LookupValuesIntoRawImpl(
+      ids_address,
+      num_rows,
+      values_address,
+      release_gil,
+      &lookup_profile,
+      missing_positions_address,
+      row_indices_address);
+  const auto lookup_end = clock::now();
+  const double lookup_only_ns =
+      static_cast<double>(lookup_profile["total_ns"].cast<double>());
+  if (missing_count == 0) {
+    lookup_profile["initialized_rows"] = 0.0;
+    lookup_profile["init_ns"] = 0.0;
+    lookup_profile["insert_ns"] = 0.0;
+    lookup_profile["fused_missing"] = true;
+    lookup_profile["total_ns"] = static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            lookup_end - total_start)
+            .count());
+    return lookup_profile;
+  }
+  if (missing_count > static_cast<uint64_t>(num_rows)) {
+    throw std::runtime_error(
+        "lookup_values_rows_init_missing_into_raw: missing count exceeds rows");
+  }
+
+  // This fast path is for the training contract where the lookup input is
+  // unique. Duplicate missing keys need a separate dedup/scatter policy.
+  for (uint64_t i = 0; i < missing_count; ++i) {
+    const int64_t position = missing_positions[i];
+    if (position < 0 || position >= num_rows) {
+      throw std::runtime_error(
+          "lookup_values_rows_init_missing_into_raw: invalid missing position");
+    }
+  }
+
+  std::unique_ptr<bool[]> found(new bool[static_cast<size_t>(num_rows)]);
+  std::fill(found.get(), found.get() + num_rows, true);
+  for (uint64_t i = 0; i < missing_count; ++i) {
+    found[static_cast<size_t>(missing_positions[i])] = false;
+  }
+
+  MissingAllocationProof allocation_proof = MissingAllocationProof::None;
+  std::vector<uint64_t> missing_keys(static_cast<size_t>(missing_count));
+  std::vector<int64_t> missing_rows(static_cast<size_t>(missing_count));
+  const auto allocate_start = clock::now();
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    allocation_proof =
+        AllocateMissingRowIndices(*this, keys, found.get(), rows, missing_count);
+    for (uint64_t i = 0; i < missing_count; ++i) {
+      const size_t position = static_cast<size_t>(missing_positions[i]);
+      missing_keys[static_cast<size_t>(i)] = keys[position];
+      missing_rows[static_cast<size_t>(i)] = rows[position];
+    }
+  }
+  const auto allocate_end = clock::now();
+
+  py::array_t<float, py::array::c_style | py::array::forcecast> initialized =
+      initializer(static_cast<py::ssize_t>(missing_count));
+  if (initialized.ndim() != 2 ||
+      initialized.shape(0) != static_cast<py::ssize_t>(missing_count) ||
+      initialized.shape(1) != static_cast<py::ssize_t>(dim)) {
+    throw std::invalid_argument(
+        "lookup_values_rows_init_missing_into_raw: initializer must return "
+        "[missing_rows, embedding_dim]");
+  }
+  const auto init_end = clock::now();
+
+  BulkInsertStats insert_stats;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (release_gil) {
+      py::gil_scoped_release nogil;
+      insert_stats = BulkInsertIndexedLocked(
+          Int64KeyView{missing_keys.data(), missing_keys.size()},
+          missing_rows.data(),
+          initialized.data());
+    } else {
+      insert_stats = BulkInsertIndexedLocked(
+          Int64KeyView{missing_keys.data(), missing_keys.size()},
+          missing_rows.data(),
+          initialized.data());
+    }
+  }
+  const auto insert_end = clock::now();
+
+  const int workers = EffectiveWorkers(static_cast<size_t>(missing_count));
+#pragma omp parallel for num_threads(workers) schedule(static)
+  for (int64_t i = 0; i < static_cast<int64_t>(missing_count); ++i) {
+    const size_t position = static_cast<size_t>(missing_positions[i]);
+    std::memcpy(values + position * static_cast<size_t>(dim),
+                initialized.data(static_cast<py::ssize_t>(i), 0),
+                static_cast<size_t>(dim) * sizeof(float));
+  }
+  const auto total_end = clock::now();
+
+  auto ns = [](clock::duration duration) {
+    return static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
+  };
+  lookup_profile["missing_rows"] = static_cast<double>(missing_count);
+  lookup_profile["initialized_rows"] = static_cast<double>(missing_count);
+  lookup_profile["missing_allocate_proof"] =
+      MissingAllocationProofName(allocation_proof);
+  lookup_profile["engine_internal_us"] = lookup_only_ns / 1000.0;
+  lookup_profile["missing_allocate_ns"] = ns(allocate_end - allocate_start);
+  lookup_profile["init_ns"] = ns(init_end - allocate_end);
+  lookup_profile["insert_ns"] = ns(insert_end - init_end);
+  lookup_profile["bulk_engine_insert_ns"] =
+      static_cast<double>(insert_stats.engine_insert_ns);
+  lookup_profile["bulk_pack_ns"] = static_cast<double>(insert_stats.pack_ns);
+  lookup_profile["bulk_slot_prepare_ns"] =
+      static_cast<double>(insert_stats.slot_prepare_ns);
+  static constexpr const char* kBulkFields[] = {
+      "prepare",
+      "value_alloc",
+      "handle_validate",
+      "index_put",
+      "key_track",
+      "worker_total",
+  };
+  for (size_t i = 0; i < 6; ++i) {
+    lookup_profile[py::str(std::string("bulk_") + kBulkFields[i] +
+                           "_cpu_ns")] =
+        static_cast<double>(insert_stats.bulk_cpu_ns[i]);
+    lookup_profile[py::str(std::string("bulk_") + kBulkFields[i] +
+                           "_max_ns")] =
+        static_cast<double>(insert_stats.bulk_max_ns[i]);
+  }
+  lookup_profile["fused_missing"] = true;
+  lookup_profile["total_ns"] = ns(total_end - total_start);
+  return lookup_profile;
 }
 
 } // namespace recstore::python

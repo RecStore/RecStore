@@ -711,7 +711,8 @@ public:
       int64_t num_rows,
       int64_t value_dim,
       unsigned tid,
-      BulkLoadStats* stats = nullptr) override {
+      BulkLoadStats* stats = nullptr,
+      DirectFixedRow* inserted_rows = nullptr) override {
     using clock            = std::chrono::steady_clock;
     const auto total_start = clock::now();
     if (row_indices == nullptr || values == nullptr || num_rows < 0 ||
@@ -744,6 +745,10 @@ public:
                   values + row_index * value_dim,
                   static_cast<size_t>(value_dim) * sizeof(float));
       handles[static_cast<size_t>(row_index)] = handle;
+      if (inserted_rows != nullptr) {
+        inserted_rows[static_cast<size_t>(row_index)] =
+            DirectFixedRow{row, row_bytes, false};
+      }
     }
     const auto alloc_end    = clock::now();
     const auto validate_end = alloc_end;

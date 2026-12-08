@@ -224,7 +224,8 @@ public:
       int64_t num_rows,
       int64_t value_dim,
       unsigned tid,
-      BulkLoadStats* stats = nullptr) {
+      BulkLoadStats* stats = nullptr,
+      DirectFixedRow* inserted_rows = nullptr) {
     return false;
   }
 
