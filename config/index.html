@@ -3532,7 +3532,7 @@
 <td><code>num_shards</code></td>
 <td>integer</td>
 <td>是</td>
-<td>分片总数，应与 <code>cache_ps.num_shards</code> 一致</td>
+<td>分片总数，应与 <code>cache_ps.num_shards</code> 一致；必须 <code>&gt; 0</code></td>
 </tr>
 <tr>
 <td><code>hash_method</code></td>
@@ -3543,18 +3543,24 @@
 <tr>
 <td><code>max_keys_per_request</code></td>
 <td>integer</td>
-<td>否（默认 500）</td>
-<td>单次请求最大键数量</td>
+<td>否（默认 16384）</td>
+<td>单个分片每个 RPC 最多携带的 key 数</td>
+</tr>
+<tr>
+<td><code>max_payload_bytes_per_request</code></td>
+<td>integer</td>
+<td>否（默认 1048576，最小 65536）</td>
+<td>单个 RPC 的近似字节预算；与 key 上限取较小者决定切块；<code>PrefetchParameter</code> 不知道维度时按 128 维估算行宽</td>
 </tr>
 <tr>
 <td><code>servers</code></td>
 <td>array</td>
 <td>是</td>
-<td>服务器节点配置，结构同 <code>cache_ps.servers</code></td>
+<td>服务器节点配置，结构同 <code>cache_ps.servers</code>；<code>shard</code> 必须恰好覆盖 <code>0 .. num_shards-1</code> 且不重复</td>
 </tr>
 </tbody>
 </table>
-<p>作用位置：分片数与哈希方法在 <code>src/ps/brpc/dist_brpc_ps_client.cpp</code> 与 <code>src/ps/grpc/dist_grpc_ps_client.cpp</code> 的 <code>GetShardId</code>、<code>PartitionKeys</code> 中决定路由；<code>max_keys_per_request</code> 限制单分片请求大小；<code>servers</code> 列表在 <code>InitializeClients</code> 中生成各分片客户端。</p>
+<p>作用位置：分片数与哈希方法在 <code>src/ps/base/dist_sharded_client.h</code> 的 <code>GetShardId</code>、<code>PartitionKeys</code> 中决定路由；<code>max_keys_per_request</code> 与 <code>max_payload_bytes_per_request</code> 共同限制单分片请求大小；<code>servers</code> 列表在 <code>InitializeClients</code> 中生成各分片客户端，缺失、重复或越界的 shard 在构造时抛 <code>std::invalid_argument</code>。注意 <code>max_keys_per_request</code> 的默认值只在配置省略时生效：仓库自带 <code>recstore_config.json</code> 显式配置 <code>500</code>，<code>model_zoo/criteo_kaggle/recstore_config.json</code> 配置 <code>65536</code>。</p>
 <h2 id="3-client">3. client 配置<a class="headerlink" href="#3-client" title="Permanent link">&para;</a></h2>
 <p><code>client</code> 配置用于单节点客户端，直接连接单个参数服务器。</p>
 <table>
