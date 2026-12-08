@@ -44,6 +44,10 @@ LocalIndexedKV::LocalIndexedKV(
       allocator_capacity,
       num_threads,
       index_prefetch);
+  // Direct-row metadata is indexed by stable row id. Reserve the dense side
+  // table once so table growth does not copy it at power-of-two boundaries.
+  direct_rows.reserve(static_cast<size_t>(
+      std::min<int64_t>(capacity, 32'000'000)));
   worker_rows_scratch.resize(static_cast<size_t>(this->num_threads));
 }
 

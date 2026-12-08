@@ -127,6 +127,19 @@ struct LocalIndexedKV {
       double eps,
       double weight_decay,
       AdamUpdateStats* stats);
+  bool ApplyAdamWTFUpdateRowsTwoBatchesParallel(
+      const Int64KeyView& keys_a,
+      const int64_t* row_indices_a,
+      const float* grads_a,
+      const Int64KeyView& keys_b,
+      const int64_t* row_indices_b,
+      const float* grads_b,
+      double lr,
+      double beta1,
+      double beta2,
+      double eps,
+      double weight_decay,
+      AdamUpdateStats* stats);
   py::tuple LookupIndexedImpl(
       const py::array_t<int64_t, py::array::c_style | py::array::forcecast>&
           ids,

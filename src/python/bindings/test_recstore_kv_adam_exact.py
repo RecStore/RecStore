@@ -355,6 +355,45 @@ def test_two_batch_merge_matches_explicit_coalesce(tmp_path, ordered):
     )[0]
 
 
+def test_disjoint_two_batch_rows_match_explicit_coalesce(tmp_path):
+    rng = np.random.default_rng(195)
+    dim = 16
+    ids = np.arange(1, 9, dtype=np.int64)
+    indices = np.arange(ids.size, dtype=np.int64)
+    values = rng.normal(size=(ids.size, dim)).astype(np.float32)
+    ids_a = np.array([1, 3, 5, 7], dtype=np.int64)
+    ids_b = np.array([2, 4, 6, 8], dtype=np.int64)
+    grads_a = rng.normal(size=(ids_a.size, dim)).astype(np.float32)
+    grads_b = rng.normal(size=(ids_b.size, dim)).astype(np.float32)
+
+    reference = _engine(tmp_path / "reference", dim)
+    disjoint = _engine(tmp_path / "disjoint", dim)
+    for engine in (reference, disjoint):
+        engine.bulk_insert_indexed(ids, indices, values)
+    _, rows_a = _values_and_rows(disjoint, ids_a, dim)
+    _, rows_b = _values_and_rows(disjoint, ids_b, dim)
+
+    params = (0.003, 0.8, 0.95, 1e-6, 0.02)
+    concatenated_ids = np.concatenate((ids_a, ids_b))
+    concatenated_grads = np.concatenate((grads_a, grads_b))
+    order = np.argsort(concatenated_ids)
+    reference.adamw_tf_update_indexed(
+        concatenated_ids[order], concatenated_grads[order], *params
+    )
+    profile = disjoint.adamw_tf_update_rows_two_batches(
+        ids_a, rows_a, grads_a, ids_b, rows_b, grads_b, *params
+    )
+
+    assert profile["disjoint_batches"] is True
+    assert profile["direct_row_update"] is True
+    assert profile["rows"] == ids.size
+    assert profile["duplicate_rows"] == 0
+    _assert_bits(_values(reference, ids, dim), _values(disjoint, ids, dim))
+    assert _state(reference, tmp_path / "reference.checkpoint")[0] == _state(
+        disjoint, tmp_path / "disjoint.checkpoint"
+    )[0]
+
+
 @pytest.mark.parametrize("vectorized", [False, True])
 def test_missing_key_does_not_partially_update(tmp_path, vectorized):
     engine = _engine(tmp_path / "engine", 5)

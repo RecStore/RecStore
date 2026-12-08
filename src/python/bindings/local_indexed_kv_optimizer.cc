@@ -55,6 +55,28 @@ bool IsStrictlyPartitionOrdered(const Int64KeyView& keys) {
   return true;
 }
 
+bool AreDisjointPartitionOrdered(const Int64KeyView& keys_a,
+                                 const Int64KeyView& keys_b) {
+  if (!IsStrictlyPartitionOrdered(keys_a) ||
+      !IsStrictlyPartitionOrdered(keys_b)) {
+    return false;
+  }
+  size_t a = 0;
+  size_t b = 0;
+  while (a < keys_a.size() && b < keys_b.size()) {
+    const uint64_t order_a = QuantaPartitionOrder(keys_a[a]);
+    const uint64_t order_b = QuantaPartitionOrder(keys_b[b]);
+    if (order_a < order_b) {
+      ++a;
+    } else if (order_b < order_a) {
+      ++b;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
 void AppendMergedGradient(std::vector<uint64_t>* keys,
                           std::vector<float>* grads,
                           uint64_t key,
@@ -101,6 +123,26 @@ bool MergeTwoGradientBatches(const Int64KeyView& keys_a,
   const bool ordered = IsStrictlyPartitionOrdered(keys_a) &&
                        IsStrictlyPartitionOrdered(keys_b);
   if (ordered) {
+    const size_t total_rows = keys_a.size() + keys_b.size();
+    merged_keys->resize(total_rows);
+    merged_grads->resize(total_rows * dim);
+    if (include_rows)
+      merged_rows->resize(total_rows);
+    size_t write = 0;
+    uint64_t* out_keys = merged_keys->data();
+    float* out_grads = merged_grads->data();
+    int64_t* out_rows = include_rows ? merged_rows->data() : nullptr;
+    auto append_at = [&](const Int64KeyView& keys,
+                         const float* grads,
+                         const int64_t* rows,
+                         size_t row) {
+      out_keys[write] = keys[row];
+      std::memcpy(
+          out_grads + write * dim, grads + row * dim, dim * sizeof(float));
+      if (include_rows)
+        out_rows[write] = rows[row];
+      ++write;
+    };
     size_t a = 0;
     size_t b = 0;
     while (a < keys_a.size() || b < keys_b.size()) {
@@ -108,21 +150,20 @@ bool MergeTwoGradientBatches(const Int64KeyView& keys_a,
           (a < keys_a.size() &&
            QuantaPartitionOrder(keys_a[a]) <
                QuantaPartitionOrder(keys_b[b]))) {
-        append(keys_a, grads_a, rows_a, a);
+        append_at(keys_a, grads_a, rows_a, a);
         ++a;
       } else if (a == keys_a.size() ||
                  QuantaPartitionOrder(keys_b[b]) <
                      QuantaPartitionOrder(keys_a[a])) {
-        append(keys_b, grads_b, rows_b, b);
+        append_at(keys_b, grads_b, rows_b, b);
         ++b;
       } else {
         // The partition transform is bijective, so equal order keys are equal
         // semantic IDs. Preserve the old concatenation accumulation order.
-        append(keys_a, grads_a, rows_a, a);
+        append_at(keys_a, grads_a, rows_a, a);
         if (include_rows && rows_a[a] != rows_b[b])
-          merged_rows->back() = -1;
-        float* destination =
-            merged_grads->data() + (merged_keys->size() - 1) * dim;
+          out_rows[write - 1] = -1;
+        float* destination = out_grads + (write - 1) * dim;
         const float* source = grads_b + b * dim;
         for (size_t column = 0; column < dim; ++column)
           destination[column] += source[column];
@@ -130,6 +171,10 @@ bool MergeTwoGradientBatches(const Int64KeyView& keys_a,
         ++b;
       }
     }
+    merged_keys->resize(write);
+    merged_grads->resize(write * dim);
+    if (include_rows)
+      merged_rows->resize(write);
     return true;
   }
 
@@ -635,6 +680,136 @@ bool LocalIndexedKV::ApplyAdamWTFUpdateRowsParallel(
   return true;
 }
 
+bool LocalIndexedKV::ApplyAdamWTFUpdateRowsTwoBatchesParallel(
+    const Int64KeyView& keys_a,
+    const int64_t* row_indices_a,
+    const float* grads_a,
+    const Int64KeyView& keys_b,
+    const int64_t* row_indices_b,
+    const float* grads_b,
+    double lr,
+    double beta1,
+    double beta2,
+    double eps,
+    double weight_decay,
+    AdamUpdateStats* stats) {
+  using clock = std::chrono::steady_clock;
+  const size_t rows_a_count = keys_a.size();
+  const size_t rows_b_count = keys_b.size();
+  const size_t total_rows   = rows_a_count + rows_b_count;
+  const int workers         = EffectiveWorkers(total_rows);
+  auto key_at = [&](size_t row) -> uint64_t {
+    return row < rows_a_count ? keys_a[row] : keys_b[row - rows_a_count];
+  };
+  auto row_index_at = [&](size_t row) -> int64_t {
+    return row < rows_a_count ? row_indices_a[row]
+                              : row_indices_b[row - rows_a_count];
+  };
+  auto grad_at = [&](size_t row) -> const float* {
+    return row < rows_a_count
+               ? grads_a + row * static_cast<size_t>(dim)
+               : grads_b + (row - rows_a_count) * static_cast<size_t>(dim);
+  };
+
+  const auto validate_start = clock::now();
+  int invalid_row           = 0;
+  int64_t max_row_index     = -1;
+#pragma omp parallel for num_threads(workers) schedule(static)                 \
+    reduction(| : invalid_row) reduction(max : max_row_index)
+  for (int64_t row = 0; row < static_cast<int64_t>(total_rows); ++row) {
+    const int64_t row_index = row_index_at(static_cast<size_t>(row));
+    if (row_index < 0 ||
+        static_cast<size_t>(row_index) >= direct_rows.size()) {
+      invalid_row = 1;
+      continue;
+    }
+    const auto& direct = direct_rows[static_cast<size_t>(row_index)];
+    if (direct.row == nullptr ||
+        direct.key != key_at(static_cast<size_t>(row))) {
+      invalid_row = 1;
+      continue;
+    }
+    max_row_index = std::max(max_row_index, row_index);
+  }
+  const auto validate_end = clock::now();
+  if (stats != nullptr) {
+    stats->row_validate_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            validate_end - validate_start)
+            .count());
+  }
+  if (invalid_row != 0)
+    return false;
+
+  const auto alloc_start = clock::now();
+  EnsureAdamSlotRows(max_row_index + 1);
+  const auto alloc_end = clock::now();
+  const float next_beta1_t = static_cast<float>(
+      static_cast<double>(adam_beta1_t) * beta1);
+  const float next_beta2_t = static_cast<float>(
+      static_cast<double>(adam_beta2_t) * beta2);
+  const float alpha = static_cast<float>(
+      -lr / static_cast<double>(1.0f - next_beta1_t) *
+      static_cast<double>(std::sqrt(1.0f - next_beta2_t)));
+  const double weight_scale = 1.0 - weight_decay;
+  const bool use_avx2 = adam_vectorized && dim >= 4 && AdamAvx2Available();
+  const auto math_start = clock::now();
+#pragma omp parallel for num_threads(workers) schedule(static)
+  for (int worker = 0; worker < workers; ++worker) {
+    const size_t begin = total_rows * static_cast<size_t>(worker) /
+                         static_cast<size_t>(workers);
+    const size_t end = total_rows * static_cast<size_t>(worker + 1) /
+                       static_cast<size_t>(workers);
+    for (size_t row = begin; row < end; ++row) {
+      if (adam_prefetch_distance > 0 &&
+          static_cast<size_t>(adam_prefetch_distance) < end - row) {
+        const size_t ahead = row + static_cast<size_t>(adam_prefetch_distance);
+        const int64_t ahead_index = row_index_at(ahead);
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(
+            direct_rows[static_cast<size_t>(ahead_index)].row + sizeof(int64_t),
+            1,
+            1);
+        float* ahead_slots = AdamSlotPtr(ahead_index, false);
+        __builtin_prefetch(ahead_slots, 1, 1);
+        __builtin_prefetch(ahead_slots + dim, 1, 1);
+#endif
+      }
+      const int64_t row_index = row_index_at(row);
+      float* embedding = reinterpret_cast<float*>(const_cast<char*>(
+          direct_rows[static_cast<size_t>(row_index)].row + sizeof(int64_t)));
+      float* exp_avg    = AdamSlotPtr(row_index, false);
+      float* exp_avg_sq = exp_avg + dim;
+      const float* grad = grad_at(row);
+#if RECSTORE_ADAM_TARGET_AVX2
+      if (use_avx2) {
+        UpdateAdamRowAvx2(embedding, exp_avg, exp_avg_sq, grad, dim,
+                          beta1, beta2, eps, weight_scale, alpha);
+        continue;
+      }
+#endif
+      UpdateAdamRowScalar(embedding, exp_avg, exp_avg_sq, grad, dim,
+                          beta1, beta2, eps, weight_scale, alpha);
+    }
+  }
+  const auto math_end = clock::now();
+  adam_beta1_t        = next_beta1_t;
+  adam_beta2_t        = next_beta2_t;
+  ++adam_step;
+  if (stats != nullptr) {
+    stats->slot_alloc_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            alloc_end - alloc_start)
+            .count());
+    stats->math_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            math_end - math_start)
+            .count());
+    stats->direct_row_update = true;
+  }
+  return true;
+}
+
 py::dict LocalIndexedKV::SgdUpdateIndexed(
     const py::array_t<int64_t, py::array::c_style | py::array::forcecast>& ids,
     const py::array_t<float, py::array::c_style | py::array::forcecast>& grads,
@@ -1000,22 +1175,69 @@ py::dict LocalIndexedKV::AdamWTFUpdateRowsTwoBatches(
   std::lock_guard<std::mutex> lock(mu);
   const auto lock_end = clock::now();
   bool ordered_merge = false;
+  bool disjoint_batches = false;
   bool ok            = true;
   AdamUpdateStats update_stats;
   clock::time_point merge_end;
   clock::time_point engine_end;
   auto execute = [&]() {
-    ordered_merge = MergeTwoGradientBatches(
-        keys_a,
-        grads_a.data(),
-        keys_b,
-        grads_b.data(),
-        static_cast<size_t>(dim),
-        &merged_keys_scratch,
-        &merged_grads_scratch,
-        rows_a.data(0),
-        rows_b.data(0),
-        &merged_row_indices_scratch);
+    disjoint_batches = AreDisjointPartitionOrdered(keys_a, keys_b);
+    if (disjoint_batches) {
+      ordered_merge = true;
+      merge_end = clock::now();
+      ok = ApplyAdamWTFUpdateRowsTwoBatchesParallel(
+          keys_a,
+          rows_a.data(0),
+          grads_a.data(),
+          keys_b,
+          rows_b.data(0),
+          grads_b.data(),
+          lr,
+          beta1,
+          beta2,
+          eps,
+          weight_decay,
+          &update_stats);
+      if (!ok) {
+        update_stats.direct_row_fallback = true;
+        MergeTwoGradientBatches(
+            keys_a,
+            grads_a.data(),
+            keys_b,
+            grads_b.data(),
+            static_cast<size_t>(dim),
+            &merged_keys_scratch,
+            &merged_grads_scratch,
+            rows_a.data(0),
+            rows_b.data(0),
+            &merged_row_indices_scratch);
+        const Int64KeyView merged{
+            merged_keys_scratch.data(), merged_keys_scratch.size()};
+        ok = ApplyAdamWTFUpdateParallel(
+            merged,
+            merged_grads_scratch.data(),
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            &update_stats);
+      }
+      engine_end = clock::now();
+      return;
+    } else {
+      ordered_merge = MergeTwoGradientBatches(
+          keys_a,
+          grads_a.data(),
+          keys_b,
+          grads_b.data(),
+          static_cast<size_t>(dim),
+          &merged_keys_scratch,
+          &merged_grads_scratch,
+          rows_a.data(0),
+          rows_b.data(0),
+          &merged_row_indices_scratch);
+    }
     merge_end = clock::now();
     if (!merged_keys_scratch.empty()) {
       const Int64KeyView merged{
@@ -1077,10 +1299,14 @@ py::dict LocalIndexedKV::AdamWTFUpdateRowsTwoBatches(
   profile["direct_row_fallback"] = update_stats.direct_row_fallback;
   profile["total_ns"] = ns(engine_end - total_start);
   profile["input_rows"] = static_cast<double>(keys_a.size() + keys_b.size());
-  profile["rows"]       = static_cast<double>(merged_keys_scratch.size());
+  const size_t result_rows = disjoint_batches
+                                 ? keys_a.size() + keys_b.size()
+                                 : merged_keys_scratch.size();
+  profile["rows"] = static_cast<double>(result_rows);
   profile["duplicate_rows"] = static_cast<double>(
-      keys_a.size() + keys_b.size() - merged_keys_scratch.size());
+      keys_a.size() + keys_b.size() - result_rows);
   profile["ordered_merge"] = ordered_merge;
+  profile["disjoint_batches"] = disjoint_batches;
   profile["workers"] = static_cast<double>(
       EffectiveWorkers(merged_keys_scratch.size()));
   profile["step"] = static_cast<double>(adam_step);
