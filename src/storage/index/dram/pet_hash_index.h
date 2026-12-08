@@ -72,7 +72,7 @@ public:
                 Value_t* pointers,
                 unsigned tid) override {
     (void)tid;
-    impl_->BatchSet(keys, pointers);
+    impl_->BatchSet(keys, pointers, nullptr, prefetch_distance_);
   }
 
   void BatchPutWithOld(base::ConstArray<Key_t> keys,
@@ -80,7 +80,7 @@ public:
                        Value_t* old_pointers,
                        unsigned tid) override {
     (void)tid;
-    impl_->BatchSet(keys, pointers, old_pointers);
+    impl_->BatchSet(keys, pointers, old_pointers, prefetch_distance_);
   }
 
   bool Delete(Key_t& key) override { return impl_->Delete(key); }
