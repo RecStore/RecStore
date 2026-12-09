@@ -1,4 +1,5 @@
 #include "storage/index/ssd/CCEH.h"
+#include "storage/index/ssd/ssd_extendible_hash_index.h"
 #include "test_io_uring_helper.h"
 #include "gtest/gtest.h"
 #include <filesystem>
@@ -11,6 +12,12 @@ std::string GetDirectIOTestFilePath() {
   const std::filesystem::path dir =
       std::filesystem::current_path() / "test_cceh_data";
   return (dir / "test_cceh.db").string();
+}
+
+std::string GetWrapperIndexTestFilePath() {
+  const std::filesystem::path dir =
+      std::filesystem::current_path() / "test_cceh_data";
+  return (dir / "test_cceh_wrapper.db").string();
 }
 } // namespace
 
@@ -76,6 +83,30 @@ TEST_F(CCEHTest, DeleteIsExplicitlyUnsupported) {
   EXPECT_FALSE(cceh.SupportsDelete());
   EXPECT_EQ(cceh.Delete(key), DeleteStatus::kUnsupported);
   EXPECT_EQ(cceh.DeleteUnsupportedCalls(), 1u);
+}
+
+TEST_F(CCEHTest, SsdIndexWrapperForwardsDeleteSupport) {
+  // KVEngineComposite only ever sees the factory wrapper, so the engine's
+  // delete-unsupported fast path depends on the wrapper forwarding
+  // SupportsDelete() instead of inheriting the "true" default.
+  BaseKVConfig wrapper_config{
+      0,
+      {{"index",
+        {{"type", "SSD_EXTENDIBLE_HASH"},
+         {"path", GetWrapperIndexTestFilePath()},
+         {"io",
+          {{"type", "IOURING"},
+           {"queue_depth", 512},
+           {"base_offset_bytes", 0}}}}}}};
+  const std::string path = GetWrapperIndexTestFilePath();
+  std::remove(path.c_str());
+  {
+    SsdExtendibleHashIndex index(wrapper_config);
+    EXPECT_FALSE(index.SupportsDelete());
+    Key_t key = 7;
+    EXPECT_EQ(index.Delete(key), DeleteStatus::kUnsupported);
+  }
+  std::remove(path.c_str());
 }
 
 TEST(CCEHDirectoryLimit, ExpansionStopsAtMaxDepth) {

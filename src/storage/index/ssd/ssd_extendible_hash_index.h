@@ -39,6 +39,7 @@ public:
   }
 
   DeleteStatus Delete(Key_t& key) override { return impl_->Delete(key); }
+  bool SupportsDelete() const override { return impl_->SupportsDelete(); }
 
 private:
   static BaseKVConfig BuildConfig(const BaseKVConfig& config) {
