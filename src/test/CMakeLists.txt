@@ -1066,6 +1066,39 @@ target_link_libraries(brpc_ps_server_unit_test PUBLIC
 add_test(NAME brpc_ps_server_unit_test COMMAND brpc_ps_server_unit_test)
 set_tests_properties(brpc_ps_server_unit_test PROPERTIES LABELS "ps_unit")
 
+add_executable(test_ps_batch_put
+    test_ps_batch_put.cpp
+    ${PROJECT_SOURCE_DIR}/src/ps/brpc/brpc_ps_server.cpp
+)
+target_include_directories(test_ps_batch_put PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/src/ps/brpc
+    ${BRPC_INCLUDE_PATH}
+)
+target_compile_definitions(test_ps_batch_put PRIVATE RECSTORE_NO_SERVER_MAIN)
+target_link_libraries(test_ps_batch_put PUBLIC
+    base
+    ps_base
+    ps_proto
+    ${BRPC_LIB}
+    ${CUSTOM_PROTOBUF_LIB}
+    ${SYSTEM_OPENSSL_SSL_LIB}
+    ${SYSTEM_OPENSSL_CRYPTO_LIB}
+    ZLIB::ZLIB
+    Threads::Threads
+    dl
+    stdc++fs
+    kv_engine
+    sparse_tensor
+    gflags
+    leveldb
+    TBB::tbb
+    gtest
+    gtest_main
+)
+add_test(NAME test_ps_batch_put COMMAND test_ps_batch_put)
+set_tests_properties(test_ps_batch_put PROPERTIES LABELS "ps_unit")
+
 add_executable(test_rdma_rc_protocol test_rdma_rc_protocol.cpp)
 target_sources(test_rdma_rc_protocol PRIVATE
     ${PROJECT_SOURCE_DIR}/src/ps/base/parameters.cpp

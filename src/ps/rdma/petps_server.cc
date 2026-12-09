@@ -1236,8 +1236,19 @@ private:
       response->status->response_bytes = 0;
       return;
     }
-    for (int i = 0; i < reader->item_size(); ++i) {
-      cache_ps_->PutSingleParameter(reader->item(i), thread_id);
+    try {
+      cache_ps_->PutParameter(reader, thread_id);
+    } catch (const std::exception& error) {
+      // Keep an engine exception inside this request instead of unwinding
+      // through the transport's dispatch frame.
+      RECSTORE_LOG_EVERY_MS(ERROR, 1000)
+          << "component=rdma_rc_server event=put_parameter_error"
+          << " shard=" << shard_id_ << " thread_id=" << thread_id << " error=\""
+          << error.what() << "\"";
+      response->status->status =
+          static_cast<std::int32_t>(petps::RpcStatus::kInternalError);
+      response->status->response_bytes = 0;
+      return;
     }
     response->status->status = static_cast<std::int32_t>(petps::RpcStatus::kOk);
     response->status->response_bytes = 0;

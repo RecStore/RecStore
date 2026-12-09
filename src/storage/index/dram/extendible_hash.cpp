@@ -103,12 +103,12 @@ int Block::Insert(
       _[i].key = INVALID;
       // auto invalid = _[slot].key;
       // CAS(&_[slot].key, &invalid, INVALID);
-      // do I need clflush? i don't think so. as long as it is shared through
-      // cache..
     }
     if (CAS(&_[i].key, &LOCK, SENTINEL)) {
       _[i].value = value;
-      mfence();
+      // Publish the value before the key. x86 stores are ordered, so a
+      // compiler barrier is enough: readers only match a fully written key.
+      std::atomic_thread_fence(std::memory_order_release);
       _[i].key = key;
       ret      = i;
       break;
@@ -163,7 +163,9 @@ int Block::Insert(
   for (unsigned i = 0; i < kNumSlot; ++i) {
     if (CAS(&_[i].key, &LOCK, SENTINEL)) {
       _[i].value = value;
-      mfence();
+      // Publish the value before the key. x86 stores are ordered, so a
+      // compiler barrier is enough: readers only match a fully written key.
+      std::atomic_thread_fence(std::memory_order_release);
       _[i].key = key;
       ret      = i;
       break;
@@ -227,9 +229,7 @@ Block** Block::Split(void) {
     }
   }
 
-  clflush((char*)split[1], sizeof(Block));
   local_depth = local_depth + 1;
-  clflush((char*)&local_depth, sizeof(size_t));
 
   // Release the announcement for the owner. In-place splits keep `this` as
   // split[0] and the directory keeps pointing at it, so a stale `splitting`
@@ -256,9 +256,6 @@ Block** Block::Split(void) {
     }
   }
 
-  clflush((char*)split[0], sizeof(Block));
-  clflush((char*)split[1], sizeof(Block));
-
   splitting.store(false, std::memory_order_release);
   return split;
 #endif
@@ -281,8 +278,7 @@ bool Block::Delete(Key_t& key) {
   for (unsigned i = 0; i < kNumSlot; ++i) {
     if (_[i].key == key) {
       _[i].key = INVALID;
-      clflush((char*)&_[i].key, sizeof(Key_t));
-      found = true;
+      found    = true;
       break;
     }
   }
@@ -347,14 +343,10 @@ void Directory::LSBUpdate(
   if (depth_diff == 0) {
     if ((x % dir_cap) >= dir_cap / 2) {
       _[x - dir_cap / 2] = s[0];
-      clflush((char*)&_[x - dir_cap / 2], sizeof(Block*));
-      _[x] = s[1];
-      clflush((char*)&_[x], sizeof(Block*));
+      _[x]               = s[1];
     } else {
-      _[x] = s[0];
-      clflush((char*)&_[x], sizeof(Block*));
+      _[x]               = s[0];
       _[x + dir_cap / 2] = s[1];
-      clflush((char*)&_[x + dir_cap / 2], sizeof(Block*));
     }
   } else {
     if ((x % dir_cap) >= dir_cap / 2) {
@@ -388,7 +380,6 @@ Value_t ExtendibleHash::Insert(Key_t& key, Value_t value) {
       Block* target  = dir._[x];
       const auto ret = target->Insert(key, value, key_hash, &old_value);
       if (ret > -1) {
-        clflush((char*)&dir._[x]->_[ret], sizeof(Pair));
         return old_value;
       }
       if (ret == -2) {
@@ -400,9 +391,7 @@ Value_t ExtendibleHash::Insert(Key_t& key, Value_t value) {
     // Slow path: the block is full. Take every shard exclusively so the old
     // block and the old directory array can be freed the moment they are
     // unlinked: no reader can still hold them.
-    std::array<std::unique_lock<std::shared_mutex>, kShardCount> shards;
-    for (size_t i = 0; i < kShardCount; ++i)
-      shards[i] = std::unique_lock<std::shared_mutex>(shards_[i].mu);
+    auto shards = LockAllExclusive();
 
     const auto split_start =
         g_hash_counters_enabled
@@ -412,7 +401,6 @@ Value_t ExtendibleHash::Insert(Key_t& key, Value_t value) {
     Block* target = dir._[x];
     auto ret      = target->Insert(key, value, key_hash, &old_value);
     if (ret > -1) {
-      clflush((char*)&dir._[x]->_[ret], sizeof(Pair));
       return old_value;
     }
     if (ret == -2) {
@@ -466,22 +454,10 @@ Value_t ExtendibleHash::Insert(Key_t& key, Value_t value) {
         if (depth_diff == 0) {
           if (x % 2 == 0) {
             dir._[x + 1] = s[1];
-#  ifdef INPLACE
-            clflush((char*)&dir._[x + 1], 8);
-#  else
-            mfence();
-            dir._[x] = s[0];
-            clflush((char*)&dir._[x], 16);
-#  endif
+            dir._[x]     = s[0];
           } else {
-            dir._[x] = s[1];
-#  ifdef INPLACE
-            clflush((char*)&dir._[x], 8);
-#  else
-            mfence();
+            dir._[x]     = s[1];
             dir._[x - 1] = s[0];
-            clflush((char*)&dir._[x - 1], 16);
-#  endif
           }
         } else {
           int chunk_size = mypow(2, global_depth - (s[0]->local_depth - 1));
@@ -489,13 +465,10 @@ Value_t ExtendibleHash::Insert(Key_t& key, Value_t value) {
           for (unsigned i = 0; i < chunk_size / 2; ++i) {
             dir._[x + chunk_size / 2 + i] = s[1];
           }
-          clflush((char*)&dir._[x + chunk_size / 2],
-                  sizeof(void*) * chunk_size / 2);
 #  ifndef INPLACE
           for (unsigned i = 0; i < chunk_size / 2; ++i) {
             dir._[x + i] = s[0];
           }
-          clflush((char*)&dir._[x], sizeof(void*) * chunk_size / 2);
 #  endif
         }
 #endif
@@ -518,13 +491,11 @@ Value_t ExtendibleHash::Insert(Key_t& key, Value_t value) {
           }
         }
 #endif
-        clflush((char*)&dir._[0], sizeof(Block*) * dir.capacity);
+        // Every reader is excluded by the exclusive shard locks, so the lock
+        // release publishes the new directory; no flush is needed in DRAM.
         dir._ = _dir;
-        clflush((char*)&dir._, sizeof(void*));
         dir.capacity *= 2;
-        clflush((char*)&dir.capacity, sizeof(size_t));
         global_depth += 1;
-        clflush((char*)&global_depth, sizeof(global_depth));
         // Safe: every reader is excluded by the exclusive shard locks.
         delete[] d;
       }
@@ -554,7 +525,6 @@ bool ExtendibleHash::InsertOnly(Key_t& key, Value_t value) {
   auto x   = DirectoryIndex(key_hash);
   auto ret = dir._[x]->Insert(key, value, key_hash);
   if (ret > -1) {
-    clflush((char*)&dir._[x]->_[ret], sizeof(Pair));
     return true;
   }
 
@@ -590,6 +560,15 @@ Value_t ExtendibleHash::ExtractWithHash(Key_t& key, size_t key_hash) {
 }
 
 Value_t ExtendibleHash::ExtractWithHashUnlocked(Key_t& key, size_t key_hash) {
+  // Memory model: this reader issues no acquire barrier on the directory or
+  // bucket loads. Writers publish with std::atomic_thread_fence(release) after
+  // storing _[i].value and before storing _[i].key (or with an ACQ_REL exchange
+  // on overwrite), but a release fence alone does not synchronize-with a plain
+  // load, so the pairing is only sound on x86 TSO: loads are not reordered with
+  // other loads and stores become visible in program order, so a matching key
+  // implies the value store already landed. Any non-x86 port needs a dedicated
+  // acquire/memory-model audit before trusting this path -- either acquire
+  // loads on `dir._[x]` / `_[i].key` here or release stores on the writer side.
   auto x = DirectoryIndex(key_hash);
 
   auto dir_ = dir._[x];
@@ -687,15 +666,32 @@ Value_t ExtendibleHash::Put(Key_t key, Value_t pointer, unsigned tid) {
   return Insert(key, static_cast<Value_t>(pointer));
 }
 
+namespace {
+
+// Pick one stable shard per OS thread for batch shared locks. This is sound
+// only because of the structural-writer invariant in the header: every
+// directory growth / bucket split / table resize takes all kShardCount (64)
+// shards exclusively in ascending order, so one shared shard excludes all of
+// them without touching all 64 locks on the read path.
+size_t BatchShardIndex() {
+  static std::atomic<size_t> next_shard{0};
+  thread_local const size_t shard =
+      next_shard.fetch_add(1, std::memory_order_relaxed);
+  return shard;
+}
+
+} // namespace
+
 void ExtendibleHash::BatchGet(
     base::ConstArray<Key_t> keys, Value_t* pointers, unsigned tid) {
+  (void)tid;
   if (pointers == nullptr || keys.Size() == 0) {
     LOG(FATAL) << "Invalid pointers array or empty keys";
   }
-  // One shared acquisition for the whole batch: 500 keys would otherwise pay
-  // 500 lock/unlock pairs. Writers (splits, directory growth) are rare and
-  // wait for the batch to finish.
-  auto guards = LockAllShared();
+  // One shared shard lock for the whole batch: structural writers acquire all
+  // shards exclusively (see the header invariant), so one thread-local shard
+  // lock excludes every split.
+  std::shared_lock<std::shared_mutex> lock(ShardFor(BatchShardIndex()));
   for (size_t i = 0; i < keys.Size(); ++i) {
     Key_t key     = keys[static_cast<int>(i)];
     auto key_hash = h(&key, sizeof(key));
@@ -705,11 +701,58 @@ void ExtendibleHash::BatchGet(
 
 void ExtendibleHash::BatchPut(
     base::ConstArray<Key_t> keys, Value_t* pointers, unsigned tid) {
+  BatchPutImpl(keys, pointers, nullptr, tid);
+}
+
+void ExtendibleHash::BatchPutWithOld(
+    base::ConstArray<Key_t> keys,
+    Value_t* pointers,
+    Value_t* old_pointers,
+    unsigned tid) {
+  BatchPutImpl(keys, pointers, old_pointers, tid);
+}
+
+// One shared shard lock for the whole batch. A key that lands in a full block
+// (or races a split) goes through Put(), which takes all shard locks
+// exclusively and can grow the directory; the rest stay on the fast path.
+void ExtendibleHash::BatchPutImpl(
+    base::ConstArray<Key_t> keys,
+    Value_t* pointers,
+    Value_t* old_pointers,
+    unsigned tid) {
   if (pointers == nullptr || keys.Size() == 0) {
     LOG(FATAL) << "Invalid pointers array or empty keys";
   }
-  for (size_t i = 0; i < keys.Size(); ++i) {
-    Key_t key = keys[i];
-    Put(key, pointers[i], tid);
+  const size_t shard_idx = BatchShardIndex();
+  size_t i               = 0;
+  while (i < keys.Size()) {
+    {
+      std::shared_lock<std::shared_mutex> lock(ShardFor(shard_idx));
+      for (; i < keys.Size(); ++i) {
+        if (old_pointers != nullptr) {
+          // Block::Insert only writes *old_value on overwrite; fresh inserts
+          // must still report kValueHandleNone even with uninitialized buffers.
+          old_pointers[i] = kValueHandleNone;
+        }
+        Key_t key      = keys[i];
+        auto key_hash  = h(&key, sizeof(key));
+        const auto ret = dir._[DirectoryIndex(key_hash)]->Insert(
+            key,
+            pointers[i],
+            key_hash,
+            old_pointers != nullptr ? &old_pointers[i] : nullptr);
+        if (ret < 0) {
+          break;
+        }
+      }
+    }
+    if (i < keys.Size()) {
+      Key_t key         = keys[i];
+      Value_t old_value = Put(key, pointers[i], tid);
+      if (old_pointers != nullptr) {
+        old_pointers[i] = old_value;
+      }
+      ++i;
+    }
   }
 }

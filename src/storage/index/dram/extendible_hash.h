@@ -148,6 +148,10 @@ public:
   void BatchPut(base::ConstArray<Key_t> keys,
                 Value_t* pointers,
                 unsigned tid) override;
+  void BatchPutWithOld(base::ConstArray<Key_t> keys,
+                       Value_t* pointers,
+                       Value_t* old_pointers,
+                       unsigned tid) override;
 
   void operator delete(void* p) noexcept { std::free(p); }
   void operator delete(void* p, std::size_t) noexcept { std::free(p); }
@@ -170,6 +174,32 @@ private:
     return shards_[index % kShardCount].mu;
   }
 
+  // Structural-writer invariant.
+  //
+  // Every structural writer -- directory growth, bucket split, table resize --
+  // MUST acquire all kShardCount (64) shard locks exclusively, and only through
+  // LockAllExclusive() below so the acquisitions stay in canonical ascending
+  // order (two writers cannot deadlock). This invariant is what makes the
+  // batched reader paths sound: BatchGet/BatchPutImpl hold a single
+  // thread-local shard lock shared for a whole batch, and the whole-directory
+  // helpers hold every shard shared. Because each structural writer excludes
+  // every shard, no reader can observe a directory array, a Block or a split
+  // array that the writer unlinks or frees; a writer that took only "its" shard
+  // would let another thread keep reading the old snapshot.
+  static_assert(kShardCount == 64,
+                "reader batching assumes the 64-shard stripe declared above");
+
+  using ShardGuardArray =
+      std::array<std::unique_lock<std::shared_mutex>, kShardCount>;
+
+  // The only legal way for a structural writer to take the shard set.
+  ShardGuardArray LockAllExclusive() {
+    ShardGuardArray guards;
+    for (size_t i = 0; i < kShardCount; ++i)
+      guards[i] = std::unique_lock<std::shared_mutex>(shards_[i].mu);
+    return guards;
+  }
+
   // Structural snapshots (capacity, utilization, whole-directory scans) need
   // every shard so a concurrent split cannot free a block under them.
   std::array<std::shared_lock<std::shared_mutex>, kShardCount>
@@ -185,6 +215,10 @@ private:
   mutable std::array<Shard, kShardCount> shards_;
 
   size_t DirectoryIndex(size_t key_hash) const;
+  void BatchPutImpl(base::ConstArray<Key_t> keys,
+                    Value_t* pointers,
+                    Value_t* old_pointers,
+                    unsigned tid);
   Value_t ExtractWithHash(Key_t& key, size_t key_hash);
   // Caller holds D (all shards shared, or one shard shared).
   Value_t ExtractWithHashUnlocked(Key_t& key, size_t key_hash);

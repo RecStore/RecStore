@@ -23,6 +23,19 @@ namespace recstore {
 // Fixed embedding width shared by the v4 exact-owner replacement wire format.
 inline constexpr size_t kCanonicalSparseDim = 128;
 
+// RPC transports (bRPC, gRPC) accept one sparse commit packet per request.
+// The advertised slot is 16 MiB so a caller can send a pre-packed payload of
+// that size, and it stays far below bRPC's default 64 MiB -max_body_size.
+inline constexpr size_t kSparseGradientCommitPayloadLimit = 16 * 1024 * 1024;
+
+// Chunk target for RPC clients. bRPC and gRPC cap commit chunks to 1 MiB while
+// local-SHM clients keep their full slot budget
+// (SparseGradientCommitPayloadLimit()). Bodies around 1 MiB still cut the RPC
+// count by 4x versus the old 256 KiB slot while staying in the range where
+// allocation buffers are reused; larger fresh allocations cost more in page
+// faults and copies than the saved round trips on a local network.
+inline constexpr size_t kSparseGradientCommitChunkBytes = 1024 * 1024;
+
 // Byte-unaligned finite scan over wire payloads (v4 rejects nonfinite rows).
 inline bool CanonicalAllFinite(const void* values, size_t count) {
   const auto* bytes = static_cast<const char*>(values);
@@ -112,16 +125,18 @@ DecodeSparseGradientCommit(const std::string& payload) {
 inline std::string PackSparseGradientCommit(SparseGradientCommitHeader h,
                                             const uint64_t* keys = nullptr,
                                             const float* grads   = nullptr) {
-  std::string result(
-      sizeof(h) + size_t(h.rows) * (8 + size_t(h.dim) * 4), '\0');
-  std::memcpy(result.data(), &h, sizeof(h));
+  // Append instead of resize(count, '\0'): every byte is overwritten below, so
+  // the zero-fill was a wasted second write of the whole payload. Large commit
+  // packets are dominated by these buffer writes.
+  std::string result;
+  result.reserve(sizeof(h) + size_t(h.rows) * (8 + size_t(h.dim) * 4));
+  result.append(reinterpret_cast<const char*>(&h), sizeof(h));
   if (h.rows) {
     if (!keys || !grads)
       throw std::invalid_argument("Missing sparse gradient commit rows");
-    std::memcpy(result.data() + sizeof(h), keys, size_t(h.rows) * 8);
-    std::memcpy(result.data() + sizeof(h) + size_t(h.rows) * 8,
-                grads,
-                size_t(h.rows) * h.dim * 4);
+    result.append(reinterpret_cast<const char*>(keys), size_t(h.rows) * 8);
+    result.append(
+        reinterpret_cast<const char*>(grads), size_t(h.rows) * h.dim * 4);
   }
   DecodeSparseGradientCommit(result);
   return result;
@@ -138,6 +153,13 @@ public:
 
   virtual size_t SparseGradientCommitPayloadLimit() const { return 256 * 1024; }
 
+  // Chunker target. RPC clients cap chunks to kSparseGradientCommitChunkBytes
+  // (1 MiB) so no single body approaches the transport limit; local-SHM clients
+  // keep their full slot budget (SparseGradientCommitPayloadLimit()).
+  virtual size_t SparseGradientCommitChunkBytes() const {
+    return SparseGradientCommitPayloadLimit();
+  }
+
   virtual int64_t SparseGradientCommit(
       const std::string& table,
       SparseGradientCommitHeader h,
@@ -150,7 +172,8 @@ public:
         grads.shape(1) != h.dim || grads.dtype() != base::DataType::FLOAT32) {
       throw std::invalid_argument("Invalid sparse gradient shape");
     }
-    const size_t limit     = SparseGradientCommitPayloadLimit();
+    const size_t limit = std::min(
+        SparseGradientCommitPayloadLimit(), SparseGradientCommitChunkBytes());
     const size_t row_bytes = 8 + size_t(h.dim) * 4;
     if (limit < sizeof(h) + row_bytes)
       throw std::runtime_error("Gradient row exceeds transport slot");

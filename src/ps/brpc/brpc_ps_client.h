@@ -68,6 +68,14 @@ public:
   int64_t ExchangeSparseGradientCommit(const std::string& table,
                                        const std::string& payload) override;
 
+  // 16 MiB stays well below brpc's default 64 MiB -max_body_size; the chunker
+  // targets 1 MiB bodies by default.
+  size_t SparseGradientCommitPayloadLimit() const override;
+
+  size_t SparseGradientCommitChunkBytes() const override {
+    return recstore::kSparseGradientCommitChunkBytes;
+  }
+
   int GetParameter(const base::ConstArray<uint64_t>& keys,
                    base::RecTensor& values) override;
 
@@ -145,6 +153,10 @@ private:
                        int64_t embedding_dim,
                        uint8_t* found);
 
+  // One client instance may be shared by concurrent callers (the distributed
+  // client fans out with one thread per shard), so every access to the
+  // prefetch registry must be serialized.
+  mutable std::mutex prefetch_mu_;
   std::unordered_map<uint64_t, struct BrpcPrefetchBatch> prefetch_batches_;
   uint64_t next_prefetch_id_ = 1;
 };

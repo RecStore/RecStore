@@ -20,6 +20,20 @@
 
 namespace cg = cooperative_groups;
 
+namespace {
+// Teardown runs from noexcept destructors (for example unique_ptr members
+// destroyed during static teardown), so a CUDA error must be reported instead
+// of thrown: an escaping exception would call std::terminate. Clearing the
+// sticky error keeps it from being attributed to a later, unrelated call.
+inline void CheckTeardown(cudaError_t status, const char* what) {
+  if (status != cudaSuccess) {
+    fprintf(stderr, "gpu_cache teardown: %s failed: %s\n", what,
+            cudaGetErrorString(status));
+    (void)cudaGetLastError();
+  }
+}
+} // namespace
+
 // Overload CUDA atomic for other 64bit unsinged/signed integer type
 __forceinline__ __device__ long atomicAdd(long* address, long val) {
   return (long)atomicAdd((unsigned long long*)address, (unsigned long long)val);
@@ -2122,44 +2136,56 @@ template <typename key_type, typename ref_counter_type, key_type empty_key, int 
           int warp_size, typename set_hasher, typename slab_hasher>
 gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
           slab_hasher>::~gpu_cache() {
-  // Device Restorer
-  nv::CudaDeviceRestorer dev_restorer;
-
-  // Check device
-  dev_restorer.check_device(dev_);
+  // Switch to the cache device for teardown, then restore the caller's
+  // device. Both failures are logged, never thrown.
+  int prev_device             = -1;
+  const bool have_prev_device = cudaGetDevice(&prev_device) == cudaSuccess;
+  if (have_prev_device && prev_device != dev_) {
+    CheckTeardown(cudaSetDevice(dev_), "cudaSetDevice(cache device)");
+  }
 
   // Destruct CUDA std object
   destruct_kernel<<<((capacity_in_set_ - 1) / BLOCK_SIZE_) + 1, BLOCK_SIZE_>>>(
       global_counter_, set_mutex_, capacity_in_set_);
   // Wait for destruction to finish
-  CUDA_CHECK(cudaStreamSynchronize(0));
+  CheckTeardown(cudaStreamSynchronize(0), "cudaStreamSynchronize");
 
   // Free GPU memory for cache
-  CUDA_CHECK(cudaFree(keys_));
-  CUDA_CHECK(cudaFree(vals_));
-  CUDA_CHECK(cudaFree(slot_counter_));
-  CUDA_CHECK(cudaFree(global_counter_));
+  CheckTeardown(cudaFree(keys_), "cudaFree(keys)");
+  CheckTeardown(cudaFree(vals_), "cudaFree(vals)");
+  CheckTeardown(cudaFree(slot_counter_), "cudaFree(slot_counter)");
+  CheckTeardown(cudaFree(global_counter_), "cudaFree(global_counter)");
   // Free GPU memory for set mutex
-  CUDA_CHECK(cudaFree(set_mutex_));
+  CheckTeardown(cudaFree(set_mutex_), "cudaFree(set_mutex)");
+
+  if (have_prev_device && prev_device != dev_) {
+    CheckTeardown(cudaSetDevice(prev_device), "cudaSetDevice(restore)");
+  }
 }
 #else
 template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
           int warp_size, typename set_hasher, typename slab_hasher>
 gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
           slab_hasher>::~gpu_cache() {
-  // Device Restorer
-  nv::CudaDeviceRestorer dev_restorer;
-
-  // Check device
-  dev_restorer.check_device(dev_);
+  // Switch to the cache device for teardown, then restore the caller's
+  // device. Both failures are logged, never thrown.
+  int prev_device             = -1;
+  const bool have_prev_device = cudaGetDevice(&prev_device) == cudaSuccess;
+  if (have_prev_device && prev_device != dev_) {
+    CheckTeardown(cudaSetDevice(dev_), "cudaSetDevice(cache device)");
+  }
 
   // Free GPU memory for cache
-  CUDA_CHECK(cudaFree(keys_));
-  CUDA_CHECK(cudaFree(vals_));
-  CUDA_CHECK(cudaFree(slot_counter_));
-  CUDA_CHECK(cudaFree(global_counter_));
+  CheckTeardown(cudaFree(keys_), "cudaFree(keys)");
+  CheckTeardown(cudaFree(vals_), "cudaFree(vals)");
+  CheckTeardown(cudaFree(slot_counter_), "cudaFree(slot_counter)");
+  CheckTeardown(cudaFree(global_counter_), "cudaFree(global_counter)");
   // Free GPU memory for set mutex
-  CUDA_CHECK(cudaFree(set_mutex_));
+  CheckTeardown(cudaFree(set_mutex_), "cudaFree(set_mutex)");
+
+  if (have_prev_device && prev_device != dev_) {
+    CheckTeardown(cudaSetDevice(prev_device), "cudaSetDevice(restore)");
+  }
 }
 #endif
 

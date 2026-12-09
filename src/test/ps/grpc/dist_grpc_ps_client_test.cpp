@@ -8,6 +8,7 @@
 #include <future>
 #include <iostream>
 #include <random>
+#include <thread>
 #include <vector>
 
 #include "base/array.h"
@@ -280,6 +281,68 @@ void TestPrefetchConcurrency(const std::vector<int>& ports) {
   }
 }
 
+// Each GetParameter call owns its request buffers and completion queue, so
+// several threads may read through one distributed client concurrently.
+void TestConcurrentGetParameter(const std::vector<int>& ports) {
+  std::cout << "=== Testing Distributed gRPC Concurrent GetParameter ==="
+            << std::endl;
+
+  json config = {
+      {"distributed_client",
+       {{"servers",
+         {{{"host", "127.0.0.1"}, {"port", ports[0]}, {"shard", 0}},
+          {{"host", "127.0.0.1"}, {"port", ports[1]}, {"shard", 1}}}},
+        {"num_shards", 2},
+        {"hash_method", "city_hash"}}}};
+
+  DistributedGRPCParameterClient client(config);
+  client.ClearPS();
+
+  constexpr int kRows = 8000;
+  constexpr int kDim  = 64;
+  std::vector<uint64_t> keys(kRows);
+  std::vector<float> values(static_cast<size_t>(kRows) * kDim);
+  for (int i = 0; i < kRows; ++i) {
+    keys[static_cast<size_t>(i)] = 5000000 + static_cast<uint64_t>(i);
+    for (int col = 0; col < kDim; ++col) {
+      values[static_cast<size_t>(i) * kDim + col] =
+          static_cast<float>(i % 97) + 0.25f * static_cast<float>(col);
+    }
+  }
+  base::ConstArray<uint64_t> keys_array(keys);
+  auto tensor = OwnedEmbedding(kRows, kDim, values);
+  CHECK(client.PutParameter(keys_array, tensor) == 0);
+
+  constexpr int kThreads = 6;
+  std::vector<std::thread> threads;
+  std::vector<char> ok(kThreads, 0);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      auto got =
+          OwnedEmbedding(kRows, kDim, std::vector<float>(values.size(), -1.0f));
+      if (client.GetParameter(keys_array, got) != 0 || !TensorEq(got, values)) {
+        return;
+      }
+      std::vector<float> flat(values.size(), -1.0f);
+      std::vector<uint8_t> found(kRows, 0);
+      if (!client.GetParameterFlatWithFound(
+              keys_array, flat.data(), found.data(), kRows, kDim) ||
+          flat != values) {
+        return;
+      }
+      ok[t] = 1;
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  for (int t = 0; t < kThreads; ++t) {
+    CHECK(ok[t] == 1);
+  }
+  client.ClearPS();
+  std::cout << "Concurrent GetParameter passed!" << std::endl;
+}
+
 // An unreachable shard must make the fan-out fail instead of returning
 // zero-filled rows to the caller.
 void TestShardFailurePropagation() {
@@ -340,6 +403,9 @@ int main(int argc, char** argv) {
   std::cout << std::endl;
 
   TestPrefetchConcurrency(ports);
+  std::cout << std::endl;
+
+  TestConcurrentGetParameter(ports);
   std::cout << std::endl;
 
   TestShardFailurePropagation();

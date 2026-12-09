@@ -560,10 +560,11 @@ void BRPCParameterServiceImpl::PutParameter(
   uint64_t total_bytes = 0;
 
   try {
-    for (int i = 0; i < size; i++) {
-      cache_ps_->PutSingleParameter(reader->item(i), 0);
-      total_bytes += reader->item(i)->dim * sizeof(float);
+    for (int i = 0; i < size; ++i) {
+      total_bytes +=
+          static_cast<uint64_t>(reader->item(i)->dim) * sizeof(float);
     }
+    cache_ps_->PutParameter(reader, 0);
   } catch (const std::exception& error) {
     // An engine exception must not unwind through brpc's dispatch frame.
     LOG(ERROR) << "PutParameter failed: " << error.what();
