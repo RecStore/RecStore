@@ -21,6 +21,8 @@
 #include "base/json.h"
 #include "base/lock.h"
 #include "memory/shm_file.h"
+#include "optimizer/optimizer.h"
+#include "ps/base/parameters.h"
 
 #include "storage/kv_engine/engine_factory.h"
 #include "storage/kv_engine/engine_selector.h"
@@ -1774,6 +1776,142 @@ TEST(KVEngineCompositeConfigTest, DramValueStoreAcceptsDevShmPath) {
          {{"type", "PERSIST_LOOP_SLAB"}, {"capacity_bytes", 1024 * 128}}}}}};
 
   EXPECT_NO_THROW(CreateCompositeEngine(cfg));
+}
+
+TEST(KVEngineTableValueSizeTest, RegisteredTagBoundsReadsAndWrites) {
+  const std::string test_dir =
+      "/dev/shm/test_kv_table_value_size_" + std::to_string(getpid());
+  std::filesystem::remove_all(test_dir);
+  std::filesystem::create_directories(test_dir);
+
+  BaseKVConfig config;
+  config.num_threads_ = 2;
+  config.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 1024},
+      {"index", {{"type", "DRAM_UNORDERED_MAP"}}},
+      {"value",
+       {{"type", "DRAM_VALUE_STORE"},
+        {"path", test_dir + "/value"},
+        {"dram_allocator",
+         {{"type", "R2_SLAB"}, {"capacity_bytes", 64ULL << 20}}}}}};
+  std::unique_ptr<BaseKV> engine = CreateCompositeEngine(config);
+  ASSERT_NE(engine, nullptr);
+
+  constexpr size_t kDim       = 10;
+  constexpr uint8_t kTableTag = 7;
+  constexpr uint8_t kShortTag = 9;
+  constexpr uint8_t kPlainTag = 11;
+  const auto tagged_key       = [](uint8_t tag, uint64_t key) {
+    return (static_cast<uint64_t>(tag) << 56) | key;
+  };
+
+  engine->RegisterTableValueSize(kTableTag, kDim * sizeof(float));
+  std::vector<float> row(kDim);
+  for (size_t i = 0; i < kDim; ++i) {
+    row[i] = static_cast<float>(i + 1);
+  }
+  const uint64_t key = tagged_key(kTableTag, 1);
+  engine->Put(key,
+              std::string_view(reinterpret_cast<const char*>(row.data()),
+                               row.size() * sizeof(float)),
+              0);
+
+  // A 40 B row lands in jemalloc's 48 B size class; reads must report the
+  // registered 40 B table length, not the slot capacity.
+  std::string stored;
+  engine->Get(key, stored, 0);
+  ASSERT_EQ(stored.size(), kDim * sizeof(float));
+  EXPECT_EQ(std::memcmp(stored.data(), row.data(), stored.size()), 0);
+
+  std::vector<uint64_t> keys{key};
+  std::vector<base::ConstArray<float>> slices;
+  engine->BatchGet(base::ConstArray<uint64_t>(keys), &slices, 0);
+  ASSERT_EQ(slices.size(), 1u);
+  ASSERT_EQ(slices[0].Size(), static_cast<int>(kDim));
+  EXPECT_EQ(std::memcmp(slices[0].Data(), row.data(), stored.size()), 0);
+
+  std::vector<float> flat(kDim, 0.0f);
+  ASSERT_TRUE(engine->BatchGetFlat(
+      base::ConstArray<uint64_t>(keys), flat.data(), 1, kDim, 0));
+  EXPECT_EQ(std::memcmp(flat.data(), row.data(), stored.size()), 0);
+
+  std::vector<float> wrong_dim(kDim + 2, 0.0f);
+  EXPECT_FALSE(engine->BatchGetFlat(
+      base::ConstArray<uint64_t>(keys), wrong_dim.data(), 1, kDim + 2, 0));
+
+  EXPECT_THROW(engine->Put(key, std::string(kDim * sizeof(float) - 4, '\0'), 0),
+               std::invalid_argument);
+  EXPECT_THROW(engine->RegisterTableValueSize(12, 41), std::invalid_argument);
+
+  // A slot smaller than the registered table length is a contract violation.
+  const uint64_t short_key = tagged_key(kShortTag, 2);
+  engine->Put(short_key, std::string(40, '\x1'), 0);
+  engine->RegisterTableValueSize(kShortTag, 96);
+  EXPECT_THROW(engine->Get(short_key, stored, 0), std::runtime_error);
+
+  engine->RegisterTableValueSize(13, 40);
+  EXPECT_THROW(engine->RegisterTableValueSize(13, 44), std::invalid_argument);
+
+  // Tags without a registered length keep the previous capacity semantics.
+  const uint64_t plain_key = tagged_key(kPlainTag, 3);
+  engine->Put(plain_key, std::string(40, '\0'), 0);
+  engine->Get(plain_key, stored, 0);
+  EXPECT_EQ(stored.size(), 48u);
+
+  engine.reset();
+  std::filesystem::remove_all(test_dir);
+}
+
+TEST(KVEngineTableValueSizeTest,
+     RowWiseAdaGradUpdatesNonSizeClassRowsOnR2Slab) {
+  const std::string test_dir =
+      "/dev/shm/test_kv_table_rowwise_" + std::to_string(getpid());
+  std::filesystem::remove_all(test_dir);
+  std::filesystem::create_directories(test_dir);
+
+  BaseKVConfig config;
+  config.num_threads_ = 2;
+  config.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 1024},
+      {"index", {{"type", "DRAM_UNORDERED_MAP"}}},
+      {"value",
+       {{"type", "DRAM_VALUE_STORE"},
+        {"path", test_dir + "/value"},
+        {"dram_allocator",
+         {{"type", "R2_SLAB"}, {"capacity_bytes", 64ULL << 20}}}}}};
+  std::unique_ptr<BaseKV> engine = CreateCompositeEngine(config);
+  ASSERT_NE(engine, nullptr);
+
+  // dim 10 stores 40 B rows, which jemalloc rounds to a 48 B slot; the scalar
+  // row-wise accumulator lands in a 16 B slot for its 4 B value. Before the
+  // table-length contract both reads came back wider than the table width.
+  RowWiseAdaGrad optimizer(0.1f, 1e-8f);
+  const int tag =
+      optimizer.Init({"table"}, EmbeddingTableConfig{8, 10, 3}, engine.get());
+  ASSERT_EQ(tag, 6); // RowWise keeps parameter and accumulator per table.
+
+  const uint64_t key = (static_cast<uint64_t>(tag) << 56) | 1;
+  std::vector<float> grads(10, 0.5f);
+  ParameterCompressor compressor;
+  ParameterPack pack(key, 10, grads.data());
+  compressor.AddItem(pack, nullptr);
+  std::string block;
+  compressor.ToBlock(&block);
+  const auto* reader =
+      reinterpret_cast<const ParameterCompressReader*>(block.data());
+  ASSERT_TRUE(reader->Valid(static_cast<int>(block.size())));
+
+  EXPECT_NO_THROW(optimizer.Update("table", reader, 0));
+  EXPECT_NO_THROW(optimizer.Update("table", reader, 0));
+
+  std::string value;
+  engine->Get(key, value, 0);
+  EXPECT_EQ(value.size(), 10 * sizeof(float));
+
+  engine.reset();
+  std::filesystem::remove_all(test_dir);
 }
 
 TEST(KVEngineFlatReadTest, DramRowsReportMissingPositions) {

@@ -49,6 +49,47 @@ private:
   std::unordered_map<uint64_t, std::string> values_;
 };
 
+// Records the table-layer value lengths declared by SparseTensor::init.
+class RecordingKV final : public BaseKV {
+public:
+  RecordingKV() : BaseKV(BaseKVConfig{}) {}
+
+  void Get(uint64_t, std::string& value, unsigned) override { value.clear(); }
+  void Put(uint64_t, const std::string_view&, unsigned) override {}
+  void BatchGet(base::ConstArray<uint64_t> keys,
+                std::vector<base::ConstArray<float>>* values,
+                unsigned) override {
+    values->assign(static_cast<size_t>(keys.Size()), base::ConstArray<float>());
+  }
+  void RegisterTableValueSize(uint8_t tag, size_t value_bytes) override {
+    sizes_[tag] = value_bytes;
+  }
+
+  const std::unordered_map<uint8_t, size_t>& sizes() const { return sizes_; }
+
+private:
+  std::unordered_map<uint8_t, size_t> sizes_;
+};
+
+TEST(OptimizerTableValueSizeTest, RegistersFixedRowBytesPerTensorTag) {
+  RecordingKV kv;
+  SGD sgd(0.1f);
+  const int tag = sgd.Init({"table"}, EmbeddingTableConfig{100, 10, 3}, &kv);
+  EXPECT_EQ(tag, 3);
+  ASSERT_EQ(kv.sizes().count(3), 1u);
+  EXPECT_EQ(kv.sizes().at(3), 40u);
+
+  RecordingKV adam_kv;
+  AdamW adamw;
+  const int param_tag =
+      adamw.Init({"table"}, EmbeddingTableConfig{100, 10, 5}, &adam_kv);
+  EXPECT_EQ(param_tag, 20);
+  EXPECT_EQ(adam_kv.sizes().at(20), 40u); // parameter
+  EXPECT_EQ(adam_kv.sizes().at(21), 40u); // first moment
+  EXPECT_EQ(adam_kv.sizes().at(22), 40u); // second moment
+  EXPECT_EQ(adam_kv.sizes().at(23), 4u);  // scalar step
+}
+
 uint64_t TaggedKey(uint64_t key, TAG_TYPE tag) {
   constexpr int tag_bits = sizeof(TAG_TYPE) * 8;
   constexpr int shift    = sizeof(uint64_t) * 8 - tag_bits;

@@ -59,6 +59,7 @@ public:
         num_threads_(std::max(num_threads, 1)),
         default_value_size_hint_(value_size_hint),
         checkpoint_keys_by_thread_(static_cast<size_t>(num_threads_)) {
+    ResetTableValueSizes();
     read_epochs_ = read_epochs;
     if (retired_rows_limit == 0)
       throw std::invalid_argument("retired row limit must be positive");
@@ -68,6 +69,7 @@ public:
   }
 
   explicit KVEngineComposite(const BaseKVConfig& config) : BaseKV(config) {
+    ResetTableValueSizes();
     config_                      = config;
     const auto& j                = config.json_config_;
     const std::string index_type = j.at("index").at("type").get<std::string>();
@@ -168,6 +170,21 @@ public:
     return handle != kValueHandleNone;
   }
 
+  void RegisterTableValueSize(uint8_t tag, size_t value_bytes) override {
+    if (value_bytes == 0 || value_bytes % sizeof(float) != 0) {
+      throw std::invalid_argument(
+          "registered table value size must be a positive float multiple");
+    }
+    auto& slot            = table_value_bytes_[tag];
+    const size_t existing = slot.load(std::memory_order_relaxed);
+    if (existing != 0 && existing != value_bytes) {
+      throw std::invalid_argument(
+          "table tag " + std::to_string(tag) +
+          " is already registered with a different value size");
+    }
+    slot.store(value_bytes, std::memory_order_release);
+  }
+
   void Put(const uint64_t key,
            const std::string_view& value,
            unsigned tid) override {
@@ -196,6 +213,8 @@ public:
     for (int i = 0; i < keys.Size(); ++i) {
       const auto& item = (*values)[i];
       ValidateOnlineRowSize(static_cast<size_t>(item.Size()) * sizeof(float));
+      ValidateTableValueSize(
+          keys[i], static_cast<size_t>(item.Size()) * sizeof(float));
     }
 
     struct PutItem {
@@ -287,18 +306,29 @@ public:
     }
     std::vector<uint64_t> batch_handles;
     std::vector<size_t> batch_indices;
+    std::vector<size_t> batch_expected;
     batch_handles.reserve(static_cast<size_t>(keys.Size()));
     batch_indices.reserve(static_cast<size_t>(keys.Size()));
+    batch_expected.reserve(static_cast<size_t>(keys.Size()));
     for (int i = 0; i < keys.Size(); ++i) {
       if (handles[i] == kValueHandleNone) {
         (*values)[i] = base::ConstArray<float>();
         continue;
       }
       if (const char* ptr = value_store_->DirectPtr(handles[i])) {
+        const size_t expected = TableValueBytes(keys[i]);
         const size_t bytes =
-            online_store_ != nullptr
-                ? default_value_size_hint_
-                : value_store_->SlotCapacity(handles[i]);
+            expected != 0
+                ? expected
+                : (online_store_ != nullptr
+                       ? default_value_size_hint_
+                       : value_store_->SlotCapacity(handles[i]));
+        if (expected != 0 &&
+            value_store_->SlotCapacity(handles[i]) < expected) {
+          throw std::runtime_error(
+              "KVEngine::BatchGet slot shorter than the registered table "
+              "value size");
+        }
         if (online_store_ != nullptr || read_epochs_) {
           buffers[i].resize(bytes / sizeof(float));
           std::memcpy(buffers[i].data(), ptr, bytes);
@@ -312,6 +342,7 @@ public:
       }
       batch_handles.push_back(handles[i]);
       batch_indices.push_back(static_cast<size_t>(i));
+      batch_expected.push_back(TableValueBytes(keys[i]));
     }
 
     std::vector<ValueStore::ReadResult> batch_results;
@@ -321,12 +352,23 @@ public:
         LOG(FATAL) << "KVEngine::BatchGet read result size mismatch";
       }
       for (size_t i = 0; i < batch_indices.size(); ++i) {
-        const size_t idx   = batch_indices[i];
-        const auto& result = batch_results[i];
-        buffers[idx].resize(result.data.size() / sizeof(float));
-        if (!result.data.empty()) {
-          std::memcpy(
-              buffers[idx].data(), result.data.data(), result.data.size());
+        const size_t idx      = batch_indices[i];
+        const auto& result    = batch_results[i];
+        const size_t expected = batch_expected[i];
+        if (expected != 0) {
+          if (result.data.size() < expected) {
+            throw std::runtime_error(
+                "KVEngine::BatchGet slot shorter than the registered table "
+                "value size");
+          }
+          buffers[idx].resize(expected / sizeof(float));
+          std::memcpy(buffers[idx].data(), result.data.data(), expected);
+        } else {
+          buffers[idx].resize(result.data.size() / sizeof(float));
+          if (!result.data.empty()) {
+            std::memcpy(
+                buffers[idx].data(), result.data.data(), result.data.size());
+          }
         }
         (*values)[idx] =
             base::ConstArray<float>(buffers[idx].data(), buffers[idx].size());
@@ -410,8 +452,10 @@ public:
     }
     std::vector<uint64_t> batch_handles;
     std::vector<size_t> batch_rows;
+    std::vector<size_t> batch_expected;
     batch_handles.reserve(static_cast<size_t>(num_rows));
     batch_rows.reserve(static_cast<size_t>(num_rows));
+    batch_expected.reserve(static_cast<size_t>(num_rows));
     for (int64_t row = 0; row < num_rows; ++row) {
       const Value_t handle = handles[static_cast<size_t>(row)];
       float* dst           = values + row * embedding_dim;
@@ -429,10 +473,20 @@ public:
         ++missing_rows;
         continue;
       }
+      const size_t expected = TableValueBytes(keys[static_cast<int>(row)]);
       if (const char* ptr = value_store_->DirectPtr(handle)) {
-        if (default_value_size_hint_ != row_bytes ||
-            !value_store_->GetLayoutId().plain()) {
-          const size_t slot_bytes = value_store_->SlotCapacity(handle);
+        const size_t slot_bytes = value_store_->SlotCapacity(handle);
+        if (expected != 0) {
+          if (row_bytes != expected || slot_bytes < expected) {
+            LOG(ERROR) << "KVEngine::BatchGetFlat table value size mismatch"
+                       << " row=" << row
+                       << " key=" << keys[static_cast<int>(row)]
+                       << " table_bytes=" << expected << " requested_bytes="
+                       << row_bytes << " slot_bytes=" << slot_bytes;
+            return false;
+          }
+        } else if (default_value_size_hint_ != row_bytes ||
+                   !value_store_->GetLayoutId().plain()) {
           if (slot_bytes != row_bytes) {
             LOG(ERROR) << "KVEngine::BatchGetFlat row size mismatch row=" << row
                        << " key=" << keys[static_cast<int>(row)]
@@ -445,6 +499,7 @@ public:
       } else {
         batch_handles.push_back(handle);
         batch_rows.push_back(static_cast<size_t>(row));
+        batch_expected.push_back(expected);
       }
     }
     if (!batch_handles.empty()) {
@@ -455,17 +510,20 @@ public:
         return false;
       }
       for (size_t i = 0; i < batch_rows.size(); ++i) {
-        const size_t row   = batch_rows[i];
-        const auto& result = batch_results[i];
-        if (result.data.size() != row_bytes) {
+        const size_t row      = batch_rows[i];
+        const size_t expected = batch_expected[i];
+        const auto& result    = batch_results[i];
+        const size_t bytes    = expected != 0 ? expected : row_bytes;
+        const bool size_ok    = expected != 0 ? result.data.size() >= expected
+                                              : result.data.size() == row_bytes;
+        if (!size_ok) {
           LOG(ERROR) << "KVEngine::BatchGetFlat read size mismatch row=" << row
                      << " key=" << keys[static_cast<int>(row)]
-                     << " expected_bytes=" << row_bytes
+                     << " expected_bytes=" << bytes
                      << " actual_bytes=" << result.data.size();
           return false;
         }
-        std::memcpy(
-            values + row * embedding_dim, result.data.data(), row_bytes);
+        std::memcpy(values + row * embedding_dim, result.data.data(), bytes);
       }
     }
     if (stats != nullptr) {
@@ -2000,6 +2058,30 @@ private:
     }
   }
 
+  static constexpr uint8_t KeyTag(uint64_t key) {
+    return static_cast<uint8_t>(key >> 56);
+  }
+
+  size_t TableValueBytes(uint64_t key) const {
+    return table_value_bytes_[KeyTag(key)].load(std::memory_order_relaxed);
+  }
+
+  void ValidateTableValueSize(uint64_t key, size_t size) const {
+    const size_t expected = TableValueBytes(key);
+    if (expected != 0 && expected != size) {
+      throw std::invalid_argument(
+          "KVEngine table value size mismatch: key=" + std::to_string(key) +
+          " expected_bytes=" + std::to_string(expected) +
+          " actual_bytes=" + std::to_string(size));
+    }
+  }
+
+  void ResetTableValueSizes() {
+    for (auto& entry : table_value_bytes_) {
+      entry.store(0, std::memory_order_relaxed);
+    }
+  }
+
   void ReadValue(uint64_t key,
                  std::string& value,
                  bool* cold          = nullptr,
@@ -2008,30 +2090,48 @@ private:
     index_->Get(key, handle);
     if (out_handle != nullptr)
       *out_handle = handle;
-    ReadValueByHandle(handle, value, cold);
+    ReadValueByHandle(handle, value, cold, TableValueBytes(key));
   }
 
-  void
-  ReadValueByHandle(Value_t handle, std::string& value, bool* cold = nullptr) {
+  void ReadValueByHandle(Value_t handle,
+                         std::string& value,
+                         bool* cold            = nullptr,
+                         size_t expected_bytes = 0) {
     if (handle == kValueHandleNone) {
       value.clear();
       return;
     }
-    if (online_store_ == nullptr && !read_epochs_) {
+    if (expected_bytes == 0 && online_store_ == nullptr && !read_epochs_) {
       value_store_->ReadValue(handle, value);
       return;
     }
     if (const char* ptr = value_store_->DirectPtr(handle)) {
-      value.resize(online_store_ != nullptr
-                       ? default_value_size_hint_
-                       : value_store_->SlotCapacity(handle));
+      const size_t bytes =
+          expected_bytes != 0
+              ? expected_bytes
+              : (online_store_ != nullptr ? default_value_size_hint_
+                                          : value_store_->SlotCapacity(handle));
+      if (expected_bytes != 0 &&
+          value_store_->SlotCapacity(handle) < expected_bytes) {
+        throw std::runtime_error(
+            "KVEngine read slot shorter than the registered table value size");
+      }
+      value.resize(bytes);
       std::memcpy(value.data(), ptr, value.size());
       return;
     }
     if (cold != nullptr)
       *cold = true;
-    value.resize(value_store_->SlotCapacity(handle));
-    value.resize(value_store_->Read(handle, value.data(), value.size()));
+    value.resize(expected_bytes != 0 ? expected_bytes
+                                     : value_store_->SlotCapacity(handle));
+    const size_t actual =
+        value_store_->Read(handle, value.data(), value.size());
+    if (expected_bytes != 0 && actual != expected_bytes) {
+      throw std::runtime_error(
+          "KVEngine read returned fewer bytes than the registered table value "
+          "size");
+    }
+    value.resize(actual);
   }
 
   // Runs under the checkpoint write lock when handles is null (the store
@@ -2074,7 +2174,7 @@ private:
       const uint64_t key = keys[i];
       std::string value;
       if (handles != nullptr) {
-        ReadValueByHandle((*handles)[i], value);
+        ReadValueByHandle((*handles)[i], value, nullptr, TableValueBytes(key));
       } else {
         ReadValue(key, value);
         if (!Exists(key, 0)) {
@@ -2427,6 +2527,7 @@ private:
                    bool emit_fence,
                    PutInternalStats* stats = nullptr) {
     ValidateOnlineRowSize(size);
+    ValidateTableValueSize(key, size);
     (void)tid;
     (void)emit_fence;
     using clock = std::chrono::steady_clock;
@@ -2484,6 +2585,9 @@ private:
   uint64_t retired_rows_limit_    = 65536;
   int num_threads_                = 0;
   size_t default_value_size_hint_ = 0;
+  // Table-layer fixed value length per 8-bit key tag; 0 means unregistered and
+  // reads fall back to the allocator's slot capacity.
+  std::array<std::atomic<size_t>, 256> table_value_bytes_;
   HybridValueStore* online_store_ = nullptr;
   // ponytail: serialize opt-in exchange and writes; shard this guard only
   // after measurements show contention on a changing working set.
