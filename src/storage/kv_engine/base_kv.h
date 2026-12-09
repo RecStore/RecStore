@@ -107,6 +107,17 @@ public:
                         std::vector<base::ConstArray<float>>* values,
                         unsigned tid) = 0;
 
+  // Optional table-layer contract: the owner of the key space (the optimizer)
+  // registers the fixed byte length of every value under an 8-bit key tag.
+  // Engines whose allocator reports rounded slot capacities (jemalloc size
+  // classes) use the registered length for reads instead of treating the
+  // capacity as the value length, and reject writes whose size disagrees.
+  // Engines without table metadata keep the default no-op.
+  virtual void RegisterTableValueSize(uint8_t tag, size_t value_bytes) {
+    (void)tag;
+    (void)value_bytes;
+  }
+
   struct BatchGetFlatStats {
     std::uint64_t index_lookup_ns = 0;
     std::uint64_t zero_fill_ns    = 0;
