@@ -248,14 +248,22 @@ public:
           old_handles.data(),
           tid);
     } catch (...) {
-      // A refused key (CCEH directory cap) aborts the batch. Release every
-      // slot that never reached the index so the failure does not leak value
-      // storage; rows that already landed stay readable.
+      // A refused key (CCEH directory cap) aborts the batch. Rows that already
+      // landed stay readable, so the rollback has to classify each item by the
+      // handle currently in the index: a landed insert still needs checkpoint
+      // tracking, a landed overwrite must retire the previous value, and a key
+      // that never landed releases the slot allocated for it.
       for (size_t i = 0; i < items.size(); ++i) {
         Value_t current = kValueHandleNone;
         index_->Get(items[i].key, current, tid);
         if (current != new_handles[i]) {
           RetireHandle(new_handles[i]);
+          continue;
+        }
+        if (old_handles[i] == kValueHandleNone) {
+          TrackKey(items[i].key, tid);
+        } else if (old_handles[i] != new_handles[i]) {
+          RetireHandle(old_handles[i]);
         }
       }
       throw;
@@ -2438,21 +2446,35 @@ private:
   }
 
   // BulkLoad allocates every value before touching the index, so a refused key
-  // (CCEH directory cap) must release the rows that never landed.
+  // (CCEH directory cap) must release the rows that never landed. Keys that
+  // already landed stay readable; they need checkpoint tracking, and an
+  // overwrite must retire the value it replaced.
   void IndexBatchPutWithRollback(base::ConstArray<uint64_t> keys,
                                  std::vector<uint64_t>& handles,
                                  unsigned tid) {
+    std::vector<Value_t> old_handles(handles.size(), kValueHandleNone);
     try {
-      index_->BatchPut(keys, handles.data(), tid);
+      index_->BatchPutWithOld(keys, handles.data(), old_handles.data(), tid);
     } catch (...) {
       for (size_t i = 0; i < handles.size(); ++i) {
         Value_t current = kValueHandleNone;
         index_->Get(keys[static_cast<int>(i)], current, tid);
         if (current != handles[i]) {
           RetireHandle(handles[i]);
+          continue;
+        }
+        if (old_handles[i] == kValueHandleNone) {
+          TrackKey(keys[static_cast<int>(i)], tid);
+        } else if (old_handles[i] != handles[i]) {
+          RetireHandle(old_handles[i]);
         }
       }
       throw;
+    }
+    for (size_t i = 0; i < handles.size(); ++i) {
+      if (old_handles[i] != kValueHandleNone && old_handles[i] != handles[i]) {
+        RetireHandle(old_handles[i]);
+      }
     }
   }
 
