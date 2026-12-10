@@ -143,7 +143,7 @@ py::tuple LocalIndexedKV::LookupIndexedImpl(
       })) {
     throw std::runtime_error("BatchGetDirectFixedRows failed");
   }
-  const auto engine_end = clock::now();
+  const auto engine_end  = clock::now();
   const size_t row_bytes = static_cast<size_t>(storage_dim) * sizeof(float);
   int invalid_row        = 0;
 #pragma omp parallel for num_threads(workers) schedule(static)                 \
@@ -177,11 +177,11 @@ py::tuple LocalIndexedKV::LookupIndexedImpl(
   if (invalid_row != 0) {
     throw std::runtime_error("LocalIndexedKV stored row has invalid size");
   }
-  auto missing_allocate_proof = MissingAllocationProof::None;
-  uint64_t missing_allocate_ns    = 0;
+  auto missing_allocate_proof  = MissingAllocationProof::None;
+  uint64_t missing_allocate_ns = 0;
   if (allocate_missing) {
-    const auto allocation_start = profile != nullptr ? clock::now()
-                                                    : clock::time_point{};
+    const auto allocation_start =
+        profile != nullptr ? clock::now() : clock::time_point{};
     missing_allocate_proof =
         AllocateMissingRowIndices(*this, keys, found_ptr, index_ptr);
     if (profile != nullptr) {
@@ -215,10 +215,10 @@ py::tuple LocalIndexedKV::LookupIndexedImpl(
         missing_allocate_proof != MissingAllocationProof::None;
     (*profile)["missing_allocate_proof"] =
         MissingAllocationProofName(missing_allocate_proof);
-    (*profile)["total_ns"]               = ns(unpack_end - total_start);
-    (*profile)["missing_rows"]           = static_cast<double>(missing_rows);
-    (*profile)["rows"]                   = static_cast<double>(keys.size());
-    (*profile)["workers"]                = static_cast<double>(workers);
+    (*profile)["total_ns"]     = ns(unpack_end - total_start);
+    (*profile)["missing_rows"] = static_cast<double>(missing_rows);
+    (*profile)["rows"]         = static_cast<double>(keys.size());
+    (*profile)["workers"]      = static_cast<double>(workers);
   }
   return py::make_tuple(
       std::move(indices), std::move(values), std::move(found));
@@ -343,9 +343,9 @@ py::dict LocalIndexedKV::LookupIndexedIntoRawImpl(
   clock::time_point lock_start;
   clock::time_point lock_end;
   clock::time_point engine_end;
-  uint64_t missing_rows = 0;
+  uint64_t missing_rows        = 0;
   uint64_t missing_allocate_ns = 0;
-  auto missing_allocate_proof = MissingAllocationProof::None;
+  auto missing_allocate_proof  = MissingAllocationProof::None;
 
   auto execute = [&]() {
     lock_start = clock::now();
@@ -440,8 +440,8 @@ py::dict LocalIndexedKV::LookupIndexedIntoRawImpl(
     }
 
     if (allocate_missing && missing_rows != 0) {
-      const auto allocation_start = collect_profile ? clock::now()
-                                                    : clock::time_point{};
+      const auto allocation_start =
+          collect_profile ? clock::now() : clock::time_point{};
       missing_allocate_proof = AllocateMissingRowIndices(
           *this, keys, found_ptr, index_ptr, static_cast<size_t>(missing_rows));
       if (collect_profile) {
@@ -516,12 +516,12 @@ py::dict LocalIndexedKV::LookupIndexedIntoRawImpl(
     profile["row_copy_max_ns"] = static_cast<double>(copy_max_ns);
   }
   profile["engine_get_unpack_ns"] = ns(engine_end - lock_end);
-  profile["missing_allocate_ns"] = static_cast<double>(missing_allocate_ns);
+  profile["missing_allocate_ns"]  = static_cast<double>(missing_allocate_ns);
   profile["missing_allocate_fast_path"] =
       missing_allocate_proof != MissingAllocationProof::None;
   profile["missing_allocate_proof"] =
       MissingAllocationProofName(missing_allocate_proof);
-  profile["total_ns"]             = ns(total_end - total_start);
+  profile["total_ns"] = ns(total_end - total_start);
   return profile;
 }
 
@@ -565,7 +565,7 @@ uint64_t LocalIndexedKV::LookupValuesIntoRawImpl(
     std::unique_lock<std::mutex> lock(mu);
     lock_end = clock::now();
     if (row_indices != nullptr && found_scratch_rows < keys.size()) {
-      found_scratch = std::make_unique<bool[]>(keys.size());
+      found_scratch      = std::make_unique<bool[]>(keys.size());
       found_scratch_rows = keys.size();
     }
 #pragma omp parallel for num_threads(workers) schedule(static)
@@ -580,18 +580,18 @@ uint64_t LocalIndexedKV::LookupValuesIntoRawImpl(
       if (row_indices == nullptr) {
         worker_ok[static_cast<size_t>(worker)] =
             kv->BatchGetFlatRange(
-              base::ConstArray<uint64_t>(
-                  keys.data() + begin, static_cast<int>(end - begin)),
-              value_ptr + begin * static_cast<size_t>(dim),
-              static_cast<int64_t>(end - begin),
-              storage_dim,
-              static_cast<int64_t>(sizeof(int64_t) / sizeof(float)),
-              dim,
-              static_cast<unsigned>(worker),
-              &stats,
-              collect_profile,
-              missing_positions == nullptr ? nullptr
-                                           : missing_positions + begin)
+                base::ConstArray<uint64_t>(
+                    keys.data() + begin, static_cast<int>(end - begin)),
+                value_ptr + begin * static_cast<size_t>(dim),
+                static_cast<int64_t>(end - begin),
+                storage_dim,
+                static_cast<int64_t>(sizeof(int64_t) / sizeof(float)),
+                dim,
+                static_cast<unsigned>(worker),
+                &stats,
+                collect_profile,
+                missing_positions == nullptr ? nullptr
+                                             : missing_positions + begin)
                 ? 1
                 : 0;
         continue;
@@ -773,13 +773,14 @@ uint64_t LocalIndexedKV::LookupValuesRowsWithMissesIntoRaw(
         "lookup_values_rows_with_misses_into_raw: output pointers must be "
         "valid");
   }
-  return LookupValuesIntoRawImpl(ids_address,
-                                 num_rows,
-                                 values_address,
-                                 release_gil,
-                                 nullptr,
-                                 missing_positions_address,
-                                 row_indices_address);
+  return LookupValuesIntoRawImpl(
+      ids_address,
+      num_rows,
+      values_address,
+      release_gil,
+      nullptr,
+      missing_positions_address,
+      row_indices_address);
 }
 
 py::dict LocalIndexedKV::LookupValuesRowsWithMissesIntoRawProfiled(
@@ -796,13 +797,14 @@ py::dict LocalIndexedKV::LookupValuesRowsWithMissesIntoRawProfiled(
         "must be valid");
   }
   py::dict profile;
-  LookupValuesIntoRawImpl(ids_address,
-                          num_rows,
-                          values_address,
-                          release_gil,
-                          &profile,
-                          missing_positions_address,
-                          row_indices_address);
+  LookupValuesIntoRawImpl(
+      ids_address,
+      num_rows,
+      values_address,
+      release_gil,
+      &profile,
+      missing_positions_address,
+      row_indices_address);
   return profile;
 }
 
@@ -814,11 +816,12 @@ py::dict LocalIndexedKV::LookupValuesRowsInitMissingIntoRaw(
     uintptr_t missing_positions_address,
     py::function initializer,
     bool release_gil) {
-  using clock = std::chrono::steady_clock;
+  using clock            = std::chrono::steady_clock;
   const auto total_start = clock::now();
-  if (num_rows < 0 || (num_rows > 0 &&
-                       (ids_address == 0 || row_indices_address == 0 ||
-                        values_address == 0 || missing_positions_address == 0))) {
+  if (num_rows < 0 ||
+      (num_rows > 0 &&
+       (ids_address == 0 || row_indices_address == 0 || values_address == 0 ||
+        missing_positions_address == 0))) {
     throw std::invalid_argument(
         "lookup_values_rows_init_missing_into_raw: invalid arguments");
   }
@@ -827,11 +830,10 @@ py::dict LocalIndexedKV::LookupValuesRowsInitMissingIntoRaw(
         "lookup_values_rows_init_missing_into_raw: initializer is required");
   }
 
-  const auto keys = Int64KeyView{
-      reinterpret_cast<const uint64_t*>(ids_address),
-      static_cast<size_t>(num_rows)};
-  auto* rows = reinterpret_cast<int64_t*>(row_indices_address);
-  auto* values = reinterpret_cast<float*>(values_address);
+  const auto keys = Int64KeyView{reinterpret_cast<const uint64_t*>(ids_address),
+                                 static_cast<size_t>(num_rows)};
+  auto* rows      = reinterpret_cast<int64_t*>(row_indices_address);
+  auto* values    = reinterpret_cast<float*>(values_address);
   auto* missing_positions =
       reinterpret_cast<int64_t*>(missing_positions_address);
 
@@ -849,10 +851,10 @@ py::dict LocalIndexedKV::LookupValuesRowsInitMissingIntoRaw(
       static_cast<double>(lookup_profile["total_ns"].cast<double>());
   if (missing_count == 0) {
     lookup_profile["initialized_rows"] = 0.0;
-    lookup_profile["init_ns"] = 0.0;
-    lookup_profile["insert_ns"] = 0.0;
-    lookup_profile["fused_missing"] = true;
-    lookup_profile["total_ns"] = static_cast<double>(
+    lookup_profile["init_ns"]          = 0.0;
+    lookup_profile["insert_ns"]        = 0.0;
+    lookup_profile["fused_missing"]    = true;
+    lookup_profile["total_ns"]         = static_cast<double>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             lookup_end - total_start)
             .count());
@@ -885,8 +887,8 @@ py::dict LocalIndexedKV::LookupValuesRowsInitMissingIntoRaw(
   const auto allocate_start = clock::now();
   {
     std::lock_guard<std::mutex> lock(mu);
-    allocation_proof =
-        AllocateMissingRowIndices(*this, keys, found.get(), rows, missing_count);
+    allocation_proof = AllocateMissingRowIndices(
+        *this, keys, found.get(), rows, missing_count);
     for (uint64_t i = 0; i < missing_count; ++i) {
       const size_t position = static_cast<size_t>(missing_positions[i]);
       missing_keys[static_cast<size_t>(i)] = keys[position];
@@ -938,14 +940,14 @@ py::dict LocalIndexedKV::LookupValuesRowsInitMissingIntoRaw(
     return static_cast<double>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
   };
-  lookup_profile["missing_rows"] = static_cast<double>(missing_count);
+  lookup_profile["missing_rows"]     = static_cast<double>(missing_count);
   lookup_profile["initialized_rows"] = static_cast<double>(missing_count);
   lookup_profile["missing_allocate_proof"] =
       MissingAllocationProofName(allocation_proof);
-  lookup_profile["engine_internal_us"] = lookup_only_ns / 1000.0;
+  lookup_profile["engine_internal_us"]  = lookup_only_ns / 1000.0;
   lookup_profile["missing_allocate_ns"] = ns(allocate_end - allocate_start);
-  lookup_profile["init_ns"] = ns(init_end - allocate_end);
-  lookup_profile["insert_ns"] = ns(insert_end - init_end);
+  lookup_profile["init_ns"]             = ns(init_end - allocate_end);
+  lookup_profile["insert_ns"]           = ns(insert_end - init_end);
   lookup_profile["bulk_engine_insert_ns"] =
       static_cast<double>(insert_stats.engine_insert_ns);
   lookup_profile["bulk_pack_ns"] = static_cast<double>(insert_stats.pack_ns);
@@ -960,15 +962,13 @@ py::dict LocalIndexedKV::LookupValuesRowsInitMissingIntoRaw(
       "worker_total",
   };
   for (size_t i = 0; i < 6; ++i) {
-    lookup_profile[py::str(std::string("bulk_") + kBulkFields[i] +
-                           "_cpu_ns")] =
+    lookup_profile[py::str(std::string("bulk_") + kBulkFields[i] + "_cpu_ns")] =
         static_cast<double>(insert_stats.bulk_cpu_ns[i]);
-    lookup_profile[py::str(std::string("bulk_") + kBulkFields[i] +
-                           "_max_ns")] =
+    lookup_profile[py::str(std::string("bulk_") + kBulkFields[i] + "_max_ns")] =
         static_cast<double>(insert_stats.bulk_max_ns[i]);
   }
   lookup_profile["fused_missing"] = true;
-  lookup_profile["total_ns"] = ns(total_end - total_start);
+  lookup_profile["total_ns"]      = ns(total_end - total_start);
   return lookup_profile;
 }
 

@@ -185,7 +185,7 @@ void BindLocalIndexedKV(py::module_& m) {
       .def("optimizer_state_stats", &LocalIndexedKV::OptimizerStateStats)
       .def("set_adam_execution",
            &LocalIndexedKV::SetAdamExecution,
-           py::arg("vectorized") = false,
+           py::arg("vectorized")        = false,
            py::arg("prefetch_distance") = 0)
       .def("set_min_rows_per_worker",
            &LocalIndexedKV::SetMinRowsPerWorker,

@@ -87,7 +87,9 @@ public:
     size_t expected = 0;
     if (uniform_row_bytes_.load(std::memory_order_relaxed) == 0) {
       if (!uniform_row_bytes_.compare_exchange_strong(
-              expected, size, std::memory_order_release,
+              expected,
+              size,
+              std::memory_order_release,
               std::memory_order_relaxed) &&
           expected != size) {
         uniform_row_size_.store(false, std::memory_order_release);

@@ -504,8 +504,8 @@ public:
       int64_t value_offset,
       int64_t value_dim,
       unsigned tid,
-      BatchGetFlatStats* stats = nullptr,
-      bool collect_profile     = true,
+      BatchGetFlatStats* stats   = nullptr,
+      bool collect_profile       = true,
       int64_t* missing_positions = nullptr) override {
     MissingPositionsOutput missing;
     MissingPositionsOutput* missing_output = nullptr;
@@ -1010,7 +1010,7 @@ public:
       int64_t num_rows,
       int64_t value_dim,
       unsigned tid,
-      BulkLoadStats* stats = nullptr,
+      BulkLoadStats* stats          = nullptr,
       DirectFixedRow* inserted_rows = nullptr) override {
     if (online_store_ != nullptr) {
       return false;

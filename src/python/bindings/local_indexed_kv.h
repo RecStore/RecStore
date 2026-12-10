@@ -56,10 +56,10 @@ struct LocalIndexedKV {
     std::vector<float> exp_avg_sq;
   };
   struct BulkInsertStats {
-    uint64_t pack_ns = 0;
+    uint64_t pack_ns          = 0;
     uint64_t engine_insert_ns = 0;
-    uint64_t slot_prepare_ns = 0;
-    uint64_t total_ns = 0;
+    uint64_t slot_prepare_ns  = 0;
+    uint64_t total_ns         = 0;
     std::array<uint64_t, 6> bulk_cpu_ns{};
     std::array<uint64_t, 6> bulk_max_ns{};
   };
@@ -69,15 +69,15 @@ struct LocalIndexedKV {
   int64_t storage_dim;
   int num_threads;
   std::atomic<int> min_rows_per_worker{256};
-  int index_prefetch       = 1;
+  int index_prefetch     = 1;
   int64_t next_row_index = 0;
   std::vector<int64_t> free_row_indices;
-  uint64_t adam_step = 0;
-  float adam_beta1_t = 1.0f;
-  float adam_beta2_t = 1.0f;
-  bool adam_vectorized = false;
+  uint64_t adam_step         = 0;
+  float adam_beta1_t         = 1.0f;
+  float adam_beta2_t         = 1.0f;
+  bool adam_vectorized       = false;
   int adam_prefetch_distance = 0;
-  bool eager_adam_slots = false;
+  bool eager_adam_slots      = false;
   std::vector<std::unique_ptr<AdamSlotBlock>> adam_slot_blocks;
   std::vector<DirectRowRef> direct_rows;
   std::vector<std::vector<BaseKV::DirectFixedRow>> worker_rows_scratch;
@@ -197,7 +197,7 @@ struct LocalIndexedKV {
       bool release_gil,
       py::dict* profile,
       uintptr_t missing_positions_address = 0,
-      uintptr_t row_indices_address = 0);
+      uintptr_t row_indices_address       = 0);
   uint64_t LookupValuesIntoRaw(uintptr_t ids_address,
                                int64_t num_rows,
                                uintptr_t values_address,
@@ -281,9 +281,7 @@ struct LocalIndexedKV {
           values,
       bool release_gil);
   BulkInsertStats BulkInsertIndexedLocked(
-      const Int64KeyView& keys,
-      const int64_t* indices,
-      const float* values);
+      const Int64KeyView& keys, const int64_t* indices, const float* values);
   py::dict SgdUpdateIndexed(
       const py::array_t<int64_t, py::array::c_style | py::array::forcecast>&
           ids,
