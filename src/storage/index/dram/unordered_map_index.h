@@ -42,9 +42,10 @@ public:
     }
   }
 
-  bool Delete(Key_t& key) override {
+  DeleteStatus Delete(Key_t& key) override {
     std::unique_lock<std::shared_mutex> lock(mu_);
-    return map_.erase(key) > 0;
+    return map_.erase(key) > 0 ? DeleteStatus::kDeleted
+                               : DeleteStatus::kNotFound;
   }
 
   size_t Capacity() override { return map_.size(); }

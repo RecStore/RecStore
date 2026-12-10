@@ -3,6 +3,7 @@
 #include <tuple>
 #include <cmath>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <string>
@@ -22,6 +24,7 @@
 #include "base/lock.h"
 #include "memory/shm_file.h"
 
+#include "storage/kv_engine/engine_composite.h"
 #include "storage/kv_engine/engine_factory.h"
 #include "storage/kv_engine/engine_selector.h"
 #include "storage/kv_engine/load_db.h"
@@ -108,6 +111,199 @@ TEST(BaseKVDefaultBatchPutTest, SizeMismatchThrows) {
 
   EXPECT_EQ(kv.put_calls, 0);
   EXPECT_TRUE(kv.store_.empty());
+}
+
+namespace {
+
+// Index that refuses one key, so the engine's batch rollback can be observed
+// without relying on the CCEH depth limit.
+class RollbackTestIndex : public Index {
+public:
+  RollbackTestIndex() : Index(BaseKVConfig{}) {}
+
+  void Refuse(Key_t key) { refuse_key_ = key; }
+
+  void Get(Key_t key, Value_t& pointer, unsigned) override {
+    const auto it = entries_.find(key);
+    pointer       = it == entries_.end() ? NONE : it->second;
+  }
+
+  Value_t Put(Key_t key, Value_t pointer, unsigned) override {
+    if (key == refuse_key_) {
+      throw std::runtime_error("index refused key");
+    }
+    const auto it     = entries_.find(key);
+    const Value_t old = it == entries_.end() ? NONE : it->second;
+    entries_[key]     = pointer;
+    return old;
+  }
+
+  void BatchPut(base::ConstArray<Key_t> keys,
+                Value_t* pointers,
+                unsigned tid) override {
+    for (int i = 0; i < keys.Size(); ++i) {
+      Put(keys[i], pointers[i], tid);
+    }
+  }
+
+  void BatchGet(base::ConstArray<Key_t> keys,
+                Value_t* pointers,
+                unsigned tid) override {
+    for (int i = 0; i < keys.Size(); ++i) {
+      Get(keys[i], pointers[i], tid);
+    }
+  }
+
+  DeleteStatus Delete(Key_t& key) override {
+    const auto it = entries_.find(key);
+    if (it == entries_.end()) {
+      return DeleteStatus::kNotFound;
+    }
+    entries_.erase(it);
+    return DeleteStatus::kDeleted;
+  }
+
+  double Utilization() override { return 0; }
+  size_t Capacity() override { return 0; }
+
+private:
+  std::unordered_map<Key_t, Value_t> entries_;
+  Key_t refuse_key_ = std::numeric_limits<Key_t>::max();
+};
+
+// Minimal value store that records allocations and frees, so the rollback test
+// can tell a retired old handle from a leaked or wrongly retired new one.
+class CountingValueStore : public ValueStore {
+public:
+  uint64_t Alloc(size_t size) override {
+    const uint64_t handle = next_handle_++;
+    data_[handle]         = std::vector<char>(size, 0);
+    return handle;
+  }
+
+  void Write(uint64_t handle, const void* data, size_t size) override {
+    const auto it = data_.find(handle);
+    if (it == data_.end()) {
+      return;
+    }
+    const auto* bytes = static_cast<const char*>(data);
+    it->second.assign(bytes, bytes + size);
+  }
+
+  uint64_t AllocAndWrite(const void* data, size_t size) override {
+    const uint64_t handle = Alloc(size);
+    Write(handle, data, size);
+    allocated_.push_back(handle);
+    return handle;
+  }
+
+  size_t Read(uint64_t handle, void* out_buf, size_t buf_size) override {
+    const auto it = data_.find(handle);
+    if (it == data_.end()) {
+      return 0;
+    }
+    const size_t count = std::min(buf_size, it->second.size());
+    std::memcpy(out_buf, it->second.data(), count);
+    return count;
+  }
+
+  void Free(uint64_t handle) override {
+    if (data_.erase(handle) != 0) {
+      freed_.push_back(handle);
+    }
+  }
+
+  size_t SlotCapacity(uint64_t handle) const override {
+    const auto it = data_.find(handle);
+    return it == data_.end() ? 0 : it->second.size();
+  }
+
+  const std::vector<uint64_t>& allocated() const { return allocated_; }
+  const std::vector<uint64_t>& freed() const { return freed_; }
+
+private:
+  uint64_t next_handle_ = 1;
+  std::unordered_map<uint64_t, std::vector<char>> data_;
+  std::vector<uint64_t> allocated_;
+  std::vector<uint64_t> freed_;
+};
+
+std::vector<base::ConstArray<float>>
+MakeRows(std::vector<std::vector<float>>& storage, float value) {
+  for (auto& row : storage) {
+    std::fill(row.begin(), row.end(), value);
+  }
+  std::vector<base::ConstArray<float>> rows;
+  rows.reserve(storage.size());
+  for (const auto& row : storage) {
+    rows.emplace_back(row.data(), static_cast<int>(row.size()));
+  }
+  return rows;
+}
+
+} // namespace
+
+TEST(KVEngineCompositeRollbackTest, TracksLandedInsertOnRefusedBatch) {
+  auto index      = std::make_unique<RollbackTestIndex>();
+  auto* index_ptr = index.get();
+  auto store      = std::make_unique<CountingValueStore>();
+  auto* store_ptr = store.get();
+  KVEngineComposite engine(
+      std::move(index), std::move(store), 1, false, 65536, 128);
+  index_ptr->Refuse(2);
+
+  const std::vector<uint64_t> keys{1, 2};
+  std::vector<std::vector<float>> storage(keys.size(), std::vector<float>(32));
+  auto rows = MakeRows(storage, 0.5f);
+
+  EXPECT_THROW(engine.BatchPut(base::ConstArray<uint64_t>(keys), &rows, 0),
+               std::runtime_error);
+
+  EXPECT_TRUE(engine.Exists(1, 0));
+  EXPECT_FALSE(engine.Exists(2, 0));
+  // Key 1 landed before key 2 was refused, so the checkpoint must see it.
+  EXPECT_EQ(engine.CheckpointRecordCount(), 1u);
+  ASSERT_EQ(store_ptr->allocated().size(), 2u);
+  ASSERT_EQ(store_ptr->freed().size(), 1u);
+  EXPECT_EQ(store_ptr->freed()[0], store_ptr->allocated()[1]);
+}
+
+TEST(KVEngineCompositeRollbackTest, RetiresOverwrittenHandleAndUnlandedSlot) {
+  auto index      = std::make_unique<RollbackTestIndex>();
+  auto* index_ptr = index.get();
+  auto store      = std::make_unique<CountingValueStore>();
+  auto* store_ptr = store.get();
+  KVEngineComposite engine(
+      std::move(index), std::move(store), 1, false, 65536, 128);
+  index_ptr->Refuse(2);
+
+  const std::vector<uint64_t> initial_keys{1};
+  std::vector<std::vector<float>> initial_storage(1, std::vector<float>(32));
+  auto initial_rows = MakeRows(initial_storage, 1.0f);
+  engine.BatchPut(base::ConstArray<uint64_t>(initial_keys), &initial_rows, 0);
+  ASSERT_EQ(engine.CheckpointRecordCount(), 1u);
+  ASSERT_EQ(store_ptr->allocated().size(), 1u);
+  const uint64_t old_handle = store_ptr->allocated()[0];
+
+  const std::vector<uint64_t> keys{1, 2};
+  std::vector<std::vector<float>> storage(keys.size(), std::vector<float>(32));
+  auto rows = MakeRows(storage, 2.0f);
+
+  EXPECT_THROW(engine.BatchPut(base::ConstArray<uint64_t>(keys), &rows, 0),
+               std::runtime_error);
+
+  ASSERT_EQ(store_ptr->allocated().size(), 3u);
+  const uint64_t new_handle = store_ptr->allocated()[1];
+  const uint64_t refused    = store_ptr->allocated()[2];
+  EXPECT_TRUE(engine.Exists(1, 0));
+  EXPECT_FALSE(engine.Exists(2, 0));
+  // The overwrite keeps its key tracked exactly once; the old value and the
+  // slot that never reached the index are both released.
+  EXPECT_EQ(engine.CheckpointRecordCount(), 1u);
+  const auto& freed = store_ptr->freed();
+  EXPECT_NE(std::find(freed.begin(), freed.end(), old_handle), freed.end());
+  EXPECT_NE(std::find(freed.begin(), freed.end(), refused), freed.end());
+  EXPECT_EQ(std::find(freed.begin(), freed.end(), new_handle), freed.end());
 }
 
 TEST(LoadDBHelperTest, RejectsValuesLargerThanTheStagingBuffer) {

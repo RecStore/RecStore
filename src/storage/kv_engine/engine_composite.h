@@ -241,11 +241,33 @@ public:
     }
 
     std::vector<Value_t> old_handles(items.size(), kValueHandleNone);
-    index_->BatchPutWithOld(
-        base::ConstArray<uint64_t>(batch_keys),
-        new_handles.data(),
-        old_handles.data(),
-        tid);
+    try {
+      index_->BatchPutWithOld(
+          base::ConstArray<uint64_t>(batch_keys),
+          new_handles.data(),
+          old_handles.data(),
+          tid);
+    } catch (...) {
+      // A refused key (CCEH directory cap) aborts the batch. Rows that already
+      // landed stay readable, so the rollback has to classify each item by the
+      // handle currently in the index: a landed insert still needs checkpoint
+      // tracking, a landed overwrite must retire the previous value, and a key
+      // that never landed releases the slot allocated for it.
+      for (size_t i = 0; i < items.size(); ++i) {
+        Value_t current = kValueHandleNone;
+        index_->Get(items[i].key, current, tid);
+        if (current != new_handles[i]) {
+          RetireHandle(new_handles[i]);
+          continue;
+        }
+        if (old_handles[i] == kValueHandleNone) {
+          TrackKey(items[i].key, tid);
+        } else if (old_handles[i] != new_handles[i]) {
+          RetireHandle(old_handles[i]);
+        }
+      }
+      throw;
+    }
     size_t retired_count = 0;
     for (size_t i = 0; i < items.size(); ++i) {
       const Value_t old_handle = old_handles[i];
@@ -912,7 +934,7 @@ public:
       }
     }
     const auto validate_end = clock::now();
-    index_->BatchPut(keys, handles.data(), tid);
+    IndexBatchPutWithRollback(keys, handles, tid);
     const auto index_end = clock::now();
     TrackKeys(keys, tid);
     const auto track_end = clock::now();
@@ -983,7 +1005,7 @@ public:
     }
     const auto alloc_end    = clock::now();
     const auto validate_end = alloc_end;
-    index_->BatchPut(keys, handles.data(), tid);
+    IndexBatchPutWithRollback(keys, handles, tid);
     const auto index_end = clock::now();
     TrackKeys(keys, tid);
     const auto track_end = clock::now();
@@ -2384,6 +2406,15 @@ private:
 
   uint64_t DeleteKeysLocked(base::ConstArray<uint64_t> keys, unsigned tid) {
     (void)tid;
+    if (!index_->SupportsDelete()) {
+      // CCEH has no page-free path: deleting is impossible, not "already
+      // missing". Skip the per-key scan and make the no-op visible.
+      RECSTORE_LOG_EVERY_MS(ERROR, 60000)
+          << "engine=kv_composite event=delete_unsupported requested="
+          << keys.Size()
+          << " keys; the index cannot remove rows, leaving them in place";
+      return 0;
+    }
     std::unordered_set<uint64_t> deleted_keys;
     deleted_keys.reserve(static_cast<size_t>(keys.Size()));
     for (int i = 0; i < keys.Size(); ++i) {
@@ -2393,7 +2424,7 @@ private:
         continue;
       }
       uint64_t key = keys[i];
-      if (!index_->Delete(key)) {
+      if (index_->Delete(key) != DeleteStatus::kDeleted) {
         continue;
       }
       RetireHandle(handle);
@@ -2412,6 +2443,39 @@ private:
       }
     }
     return static_cast<uint64_t>(deleted_keys.size());
+  }
+
+  // BulkLoad allocates every value before touching the index, so a refused key
+  // (CCEH directory cap) must release the rows that never landed. Keys that
+  // already landed stay readable; they need checkpoint tracking, and an
+  // overwrite must retire the value it replaced.
+  void IndexBatchPutWithRollback(base::ConstArray<uint64_t> keys,
+                                 std::vector<uint64_t>& handles,
+                                 unsigned tid) {
+    std::vector<Value_t> old_handles(handles.size(), kValueHandleNone);
+    try {
+      index_->BatchPutWithOld(keys, handles.data(), old_handles.data(), tid);
+    } catch (...) {
+      for (size_t i = 0; i < handles.size(); ++i) {
+        Value_t current = kValueHandleNone;
+        index_->Get(keys[static_cast<int>(i)], current, tid);
+        if (current != handles[i]) {
+          RetireHandle(handles[i]);
+          continue;
+        }
+        if (old_handles[i] == kValueHandleNone) {
+          TrackKey(keys[static_cast<int>(i)], tid);
+        } else if (old_handles[i] != handles[i]) {
+          RetireHandle(old_handles[i]);
+        }
+      }
+      throw;
+    }
+    for (size_t i = 0; i < handles.size(); ++i) {
+      if (old_handles[i] != kValueHandleNone && old_handles[i] != handles[i]) {
+        RetireHandle(old_handles[i]);
+      }
+    }
   }
 
   struct PutInternalStats {
@@ -2440,7 +2504,16 @@ private:
     }
     const auto index_start =
         stats != nullptr ? clock::now() : clock::time_point{};
-    Value_t old_handle = index_->Put(key, new_handle, tid);
+    Value_t old_handle = kValueHandleNone;
+    try {
+      old_handle = index_->Put(key, new_handle, tid);
+    } catch (...) {
+      // The index refused the row (e.g. the CCEH directory is at its depth
+      // cap). Free the value slot allocated for it so a failed write does not
+      // also leak storage.
+      RetireHandle(new_handle);
+      throw;
+    }
     if (old_handle != kValueHandleNone && old_handle != new_handle) {
       RetireHandle(old_handle);
     }
