@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -34,6 +35,15 @@
 #include "storage/value_store/dram_value_store.h"
 #include "storage/value_store/hybrid_value_store.h"
 #include "storage/value_store/ssd_value_store.h"
+
+// Temporary A/B switch for the batched known-absent insert path; default on.
+inline bool MissingBatchInsertEnabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("RECSTORE_MISSING_BATCH_INSERT");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
 
 class KVEngineComposite : public BaseKV {
   struct OnlineSnapshot {
@@ -776,24 +786,74 @@ public:
               clock::now() - loop_start)
               .count());
     }
-    for (size_t i = 0; i < missing_keys.size(); ++i) {
+    if (!missing_keys.empty() && MissingBatchInsertEnabled()) {
+      ValidateOnlineRowSize(row_bytes);
       const auto miss_start =
           stats != nullptr ? clock::now() : clock::time_point{};
-      PutInternalStats miss_stats;
-      PutInternal(missing_keys[i],
-                  missing_values.data() + i * row_dim,
-                  row_bytes,
-                  tid,
-                  false,
-                  stats != nullptr ? &miss_stats : nullptr);
+      std::vector<ValueStore::WriteSpec> specs;
+      specs.reserve(missing_keys.size());
+      for (size_t i = 0; i < missing_keys.size(); ++i) {
+        specs.push_back({missing_values.data() + i * row_dim, row_bytes});
+      }
+      auto handles = value_store_->BatchAllocAndWrite(missing_keys, specs);
+      if (handles.size() != missing_keys.size()) {
+        LOG(FATAL) << "KVEngine missing-row allocation result size mismatch";
+      }
+      const auto alloc_end =
+          stats != nullptr ? clock::now() : clock::time_point{};
+      for (Value_t handle : handles) {
+        if (handle == kValueHandleNone) {
+          LOG(FATAL) << "KVEngine missing-row value allocation failed";
+        }
+      }
+      // Every key here missed the BatchGet above and the batch is deduplicated;
+      // the sparse commit path serializes applies per table, so the index can
+      // skip the per-key old-value probe.
+      index_->BatchInsertKnownAbsent(
+          base::ConstArray<uint64_t>(missing_keys), handles.data(), tid);
+      const auto index_end =
+          stats != nullptr ? clock::now() : clock::time_point{};
+      for (uint64_t key : missing_keys)
+        TrackKey(key, tid);
       if (stats != nullptr) {
+        const auto track_end = clock::now();
         stats->missing_write_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
-                clock::now() - miss_start)
+                track_end - miss_start)
                 .count());
-        stats->missing_alloc_ns += miss_stats.alloc_ns;
-        stats->missing_index_ns += miss_stats.index_ns;
-        stats->missing_track_ns += miss_stats.track_ns;
+        stats->missing_alloc_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                alloc_end - miss_start)
+                .count());
+        stats->missing_index_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                index_end - alloc_end)
+                .count());
+        stats->missing_track_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                track_end - index_end)
+                .count());
+      }
+    } else {
+      for (size_t i = 0; i < missing_keys.size(); ++i) {
+        const auto miss_start =
+            stats != nullptr ? clock::now() : clock::time_point{};
+        PutInternalStats miss_stats;
+        PutInternal(missing_keys[i],
+                    missing_values.data() + i * row_dim,
+                    row_bytes,
+                    tid,
+                    false,
+                    stats != nullptr ? &miss_stats : nullptr);
+        if (stats != nullptr) {
+          stats->missing_write_ns += static_cast<std::uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  clock::now() - miss_start)
+                  .count());
+          stats->missing_alloc_ns += miss_stats.alloc_ns;
+          stats->missing_index_ns += miss_stats.index_ns;
+          stats->missing_track_ns += miss_stats.track_ns;
+        }
       }
     }
     return true;
@@ -955,6 +1015,9 @@ public:
       return false;
     }
 
+    WaitForRetirementBudget();
+    auto online_lock = LockOnlineWrite();
+    BumpOnlineGeneration();
     std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     std::vector<uint64_t> handles(
         static_cast<size_t>(num_rows), kValueHandleNone);
@@ -1045,6 +1108,11 @@ public:
       LOG(ERROR) << "KVEngine checkpoint tracked a key with no value handle";
       return false;
     }
+    // The dump no longer needs the write lock: deferred retention keeps the
+    // snapshotted handles readable, and the non-deferred path still holds
+    // checkpoint_mu_ exclusively, so no writer can replace bytes in place.
+    if (online_lock.owns_lock())
+      online_lock.unlock();
     return WriteCheckpointFile(
         file, metadata, keys, deferred ? &handles : nullptr);
   }
@@ -1789,12 +1857,12 @@ private:
   }
 
   std::unique_lock<folly::SharedMutex> LockOnlineWrite() const {
-    std::unique_lock<folly::SharedMutex> lock(online_mu_, std::defer_lock);
-    if (online_store_ != nullptr) {
-      RethrowBackgroundError();
-      lock.lock();
-    }
-    return lock;
+    // Writers must serialize even when there is no online store: several
+    // index paths (notably BatchInsertKnownAbsent) are only correct for a
+    // single writer, and the engine has no other engine-level write lock.
+    // Readers keep using the lock-free/RCU paths.
+    RethrowBackgroundError();
+    return std::unique_lock<folly::SharedMutex>(online_mu_);
   }
 
   void RethrowBackgroundError() const {

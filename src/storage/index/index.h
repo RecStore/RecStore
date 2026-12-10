@@ -58,6 +58,14 @@ public:
     for (int i = 0; i < keys.Size(); ++i)
       old_pointers[i] = Put(keys[i], pointers[i], tid);
   }
+  // Inserts rows whose keys are known to be absent. The caller must hold the
+  // engine's write serialization and must have deduplicated the batch; a key
+  // that does appear in the index would get a second entry. Engines without a
+  // dedicated path fall back to the probing BatchPut.
+  virtual void BatchInsertKnownAbsent(
+      base::ConstArray<Key_t> keys, Value_t* pointers, unsigned tid) {
+    BatchPut(keys, pointers, tid);
+  }
   virtual void BatchGet(base::ConstArray<Key_t> keys, Value_t* pointers) {
     BatchGet(keys, pointers, CurrentTid());
   }
