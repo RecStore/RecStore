@@ -1015,6 +1015,9 @@ public:
       return false;
     }
 
+    WaitForRetirementBudget();
+    auto online_lock = LockOnlineWrite();
+    BumpOnlineGeneration();
     std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     std::vector<uint64_t> handles(
         static_cast<size_t>(num_rows), kValueHandleNone);

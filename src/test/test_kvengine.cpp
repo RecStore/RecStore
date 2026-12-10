@@ -903,6 +903,85 @@ TEST_P(KVEngineCartesianTest,
   }
 }
 
+TEST_P(KVEngineCartesianTest, IndexedBulkLoadSerializesWithMissInsert) {
+  if (value_type_ != "DRAM_VALUE_STORE") {
+    GTEST_SKIP() << "Direct flat SGD update requires DRAM_VALUE_STORE";
+  }
+
+  // Indexed bulk load writes an 8-byte row index followed by the embedding, so
+  // 30 floats fill the configured 128-byte row exactly.
+  constexpr int64_t kDim = 30;
+  constexpr int kKeys    = 16;
+  constexpr int kRounds  = 50;
+  constexpr float kLr    = 0.01f;
+  std::vector<uint64_t> all_keys;
+  all_keys.reserve(static_cast<size_t>(kKeys * kRounds));
+  std::atomic<int> failures{0};
+
+  for (int round = 0; round < kRounds; ++round) {
+    std::vector<uint64_t> keys(static_cast<size_t>(kKeys));
+    for (int i = 0; i < kKeys; ++i) {
+      keys[static_cast<size_t>(i)] =
+          20000 + static_cast<uint64_t>(round * kKeys + i);
+    }
+    all_keys.insert(all_keys.end(), keys.begin(), keys.end());
+
+    std::vector<int64_t> row_indices(static_cast<size_t>(kKeys));
+    for (int i = 0; i < kKeys; ++i) {
+      row_indices[static_cast<size_t>(i)] = i;
+    }
+    std::vector<float> values(static_cast<size_t>(kKeys * kDim), 3.0f);
+    std::vector<float> grads(static_cast<size_t>(kKeys * kDim), 1.0f);
+    std::atomic<bool> start{false};
+
+    // The SGD path checks for a missing key and then publishes it. If the bulk
+    // load lands the same key in that window, the known-absent insert would
+    // claim a second index entry; both writers must take the engine write lock.
+    std::thread bulk([&]() {
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      if (!kv_engine_->BulkLoadIndexedFloatRange(
+              base::ConstArray<uint64_t>(keys),
+              row_indices.data(),
+              values.data(),
+              kKeys,
+              kDim,
+              0)) {
+        ++failures;
+      }
+    });
+    std::thread sgd([&]() {
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      if (!kv_engine_->ApplySgdUpdateFlat(
+              base::ConstArray<uint64_t>(keys),
+              grads.data(),
+              kKeys,
+              kDim,
+              kLr,
+              0,
+              0)) {
+        ++failures;
+      }
+    });
+    start.store(true, std::memory_order_release);
+    bulk.join();
+    sgd.join();
+    ASSERT_EQ(failures.load(), 0) << "round " << round;
+  }
+
+  for (uint64_t key : all_keys) {
+    EXPECT_TRUE(kv_engine_->Exists(key, 0)) << "key " << key;
+  }
+  // A duplicated index entry would survive clear() and keep the key present.
+  kv_engine_->clear();
+  for (uint64_t key : all_keys) {
+    EXPECT_FALSE(kv_engine_->Exists(key, 0)) << "key " << key;
+  }
+}
+
 TEST_P(KVEngineCartesianTest, BatchPutMixedOverwriteAndRealloc) {
   const std::vector<uint64_t> keys = {7001, 7002, 7003, 7004};
   std::vector<std::vector<float>> initial_values(
