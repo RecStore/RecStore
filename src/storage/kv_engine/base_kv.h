@@ -187,7 +187,10 @@ public:
       int64_t value_dim,
       unsigned tid,
       BatchGetFlatStats* stats = nullptr,
-      bool collect_profile     = true) {
+      bool collect_profile     = true,
+      // When non-null, the first stats->missing_rows entries contain compact,
+      // ascending positions of missing keys. Remaining entries are unspecified.
+      int64_t* missing_positions = nullptr) {
     return false;
   }
 
@@ -208,6 +211,23 @@ public:
   virtual bool BatchGetIndexOnly(base::ConstArray<uint64_t> keys,
                                  unsigned tid,
                                  BatchGetFlatStats* stats = nullptr) {
+    return false;
+  }
+
+  // Fixed indexed rows contain an int64 row index followed by value_dim
+  // floats. Misses write index=-1, zero values, and found=false. This read
+  // does not allocate row indices or insert keys. Unsupported stores return
+  // false; callers must not consume partially written output on failure.
+  virtual bool BatchGetIndexedFlat(
+      base::ConstArray<uint64_t> keys,
+      int64_t* indices,
+      float* values,
+      bool* found,
+      int64_t num_rows,
+      int64_t value_dim,
+      unsigned tid,
+      BatchGetFlatStats* stats = nullptr,
+      bool collect_profile     = true) {
     return false;
   }
 
@@ -276,7 +296,9 @@ public:
       int64_t num_rows,
       int64_t value_dim,
       unsigned tid,
-      BulkLoadStats* stats = nullptr) {
+      BulkLoadStats* stats          = nullptr,
+      DirectFixedRow* inserted_rows = nullptr,
+      int64_t* replaced_row_indices = nullptr) {
     return false;
   }
 

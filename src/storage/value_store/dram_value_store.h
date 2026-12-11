@@ -1,7 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <cstring>
 #include <memory>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -78,6 +80,22 @@ public:
     char* data = allocator_->New(static_cast<int>(size));
     if (data == nullptr) {
       return kValueHandleNone;
+    }
+    // Bulk insertion allocates rows from several OpenMP workers. The state is
+    // monotonic: the first successful size initializes the baseline, and any
+    // later mismatch permanently disables the uniform-capacity fast path.
+    size_t expected = 0;
+    if (uniform_row_bytes_.load(std::memory_order_relaxed) == 0) {
+      if (!uniform_row_bytes_.compare_exchange_strong(
+              expected,
+              size,
+              std::memory_order_release,
+              std::memory_order_relaxed) &&
+          expected != size) {
+        uniform_row_size_.store(false, std::memory_order_release);
+      }
+    } else if (uniform_row_bytes_.load(std::memory_order_acquire) != size) {
+      uniform_row_size_.store(false, std::memory_order_release);
     }
     return EncodeOffset(allocator_->GetMallocOffset(data));
   }
@@ -200,7 +218,8 @@ public:
       size_t stored_row_bytes,
       size_t source_offset_bytes,
       size_t output_row_bytes,
-      uint64_t* missing_rows) const override {
+      uint64_t* missing_rows,
+      int64_t* missing_positions = nullptr) const override {
     if (handles == nullptr || out_buf == nullptr || output_row_bytes == 0 ||
         source_offset_bytes > stored_row_bytes ||
         output_row_bytes > stored_row_bytes - source_offset_bytes) {
@@ -213,7 +232,8 @@ public:
           out_buf,
           source_offset_bytes,
           output_row_bytes,
-          missing_rows);
+          missing_rows,
+          missing_positions);
     }
     uint64_t local_missing   = 0;
     char* dst                = static_cast<char*>(out_buf);
@@ -222,6 +242,9 @@ public:
       char* row_dst = dst + (row << row_shift);
       if (handles[row] == kValueHandleNone) {
         std::memset(row_dst, 0, output_row_bytes);
+        if (missing_positions != nullptr) {
+          missing_positions[local_missing] = static_cast<int64_t>(row);
+        }
         ++local_missing;
         continue;
       }
@@ -237,6 +260,64 @@ public:
     if (missing_rows != nullptr) {
       *missing_rows = local_missing;
     }
+    return true;
+  }
+
+  bool ReadIndexedFixedRows(
+      const uint64_t* handles,
+      size_t num_rows,
+      int64_t* indices,
+      void* values,
+      bool* found,
+      size_t value_bytes,
+      uint64_t* missing_rows) const override {
+    if (missing_rows != nullptr)
+      *missing_rows = 0;
+    if (value_bytes == 0 ||
+        value_bytes > (std::numeric_limits<size_t>::max)() - sizeof(int64_t) ||
+        num_rows > (std::numeric_limits<size_t>::max)() / value_bytes ||
+        num_rows > (std::numeric_limits<size_t>::max)() / sizeof(int64_t) ||
+        (num_rows != 0 && (handles == nullptr || indices == nullptr ||
+                           values == nullptr || found == nullptr))) {
+      return false;
+    }
+    const size_t row_bytes = sizeof(int64_t) + value_bytes;
+    uint64_t missing       = 0;
+    auto* dst              = static_cast<char*>(values);
+    const bool uniform_capacity =
+        uniform_row_size_.load(std::memory_order_acquire) &&
+        uniform_row_bytes_.load(std::memory_order_acquire) == row_bytes;
+    if (num_rows != 0) {
+      std::memset(found, 1, num_rows * sizeof(bool));
+    }
+    for (size_t row = 0; row < num_rows; ++row) {
+      char* row_dst = dst + row * value_bytes;
+      if (handles[row] == kValueHandleNone) {
+        indices[row] = -1;
+        found[row]   = false;
+        std::memset(row_dst, 0, value_bytes);
+        ++missing;
+        continue;
+      }
+      const char* src = Ptr(handles[row]);
+      if (src == nullptr) {
+        return false;
+      }
+      if (!uniform_capacity) {
+        // Reuse the resolved pointer. The offset overload would resolve the
+        // same handle again before reading exactly this allocation's metadata.
+        const int capacity = allocator_->GetMallocSize(src);
+        if (capacity < 0 || static_cast<size_t>(capacity) < row_bytes) {
+          return false;
+        }
+      }
+      // A fixed-size memcpy compiles to a load/store without imposing extra
+      // alignment or aliasing requirements on allocator-owned row storage.
+      std::memcpy(indices + row, src, sizeof(int64_t));
+      std::memcpy(row_dst, src + sizeof(int64_t), value_bytes);
+    }
+    if (missing_rows != nullptr)
+      *missing_rows = missing;
     return true;
   }
 
@@ -310,13 +391,17 @@ private:
       void* out_buf,
       size_t source_offset_bytes,
       size_t output_row_bytes,
-      uint64_t* missing_rows) const {
+      uint64_t* missing_rows,
+      int64_t* missing_positions) const {
     uint64_t local_missing = 0;
     char* dst              = static_cast<char*>(out_buf);
     for (size_t row = 0; row < num_rows; ++row) {
       char* row_dst = dst + row * output_row_bytes;
       if (handles[row] == kValueHandleNone) {
         std::memset(row_dst, 0, output_row_bytes);
+        if (missing_positions != nullptr) {
+          missing_positions[local_missing] = static_cast<int64_t>(row);
+        }
         ++local_missing;
         continue;
       }
@@ -361,6 +446,8 @@ private:
 
   std::unique_ptr<base::MallocApi> allocator_;
   std::unique_ptr<base::ThreadSafeDelayedRecycle> recycler_;
+  std::atomic<size_t> uniform_row_bytes_{0};
+  std::atomic<bool> uniform_row_size_{true};
   static constexpr int64 kRecycleDelayUs = 1000;
 };
 

@@ -526,10 +526,15 @@ public:
 
   void BatchSet(base::ConstArray<KeyT> keys,
                 const ValueT* values,
-                ValueT* old_values = nullptr) {
+                ValueT* old_values    = nullptr,
+                int prefetch_distance = 1) {
+    const int distance = std::max(0, prefetch_distance);
+    for (int i = 0; i < keys.Size() && i < distance; ++i) {
+      HintPrefetch(keys[i]);
+    }
     for (int i = 0; i < keys.Size(); ++i) {
-      if (i + 1 < keys.Size()) {
-        HintPrefetch(keys[i + 1]);
+      if (distance != 0 && i + distance < keys.Size()) {
+        HintPrefetch(keys[i + distance]);
       }
       Insert(keys[i],
              values[i],

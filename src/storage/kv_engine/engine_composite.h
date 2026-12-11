@@ -504,8 +504,16 @@ public:
       int64_t value_offset,
       int64_t value_dim,
       unsigned tid,
-      BatchGetFlatStats* stats = nullptr,
-      bool collect_profile     = true) override {
+      BatchGetFlatStats* stats   = nullptr,
+      bool collect_profile       = true,
+      int64_t* missing_positions = nullptr) override {
+    MissingPositionsOutput missing;
+    MissingPositionsOutput* missing_output = nullptr;
+    if (missing_positions != nullptr) {
+      missing.positions = reinterpret_cast<uint64_t*>(missing_positions);
+      missing.capacity  = static_cast<size_t>(num_rows);
+      missing_output    = &missing;
+    }
     return BatchGetFlatRangeImpl(
         keys,
         values,
@@ -514,7 +522,7 @@ public:
         value_offset,
         value_dim,
         tid,
-        nullptr,
+        missing_output,
         stats,
         collect_profile);
   }
@@ -541,6 +549,70 @@ public:
         missing,
         stats,
         collect_profile);
+  }
+
+  bool BatchGetIndexedFlat(
+      base::ConstArray<uint64_t> keys,
+      int64_t* indices,
+      float* values,
+      bool* found,
+      int64_t num_rows,
+      int64_t value_dim,
+      unsigned tid,
+      BatchGetFlatStats* stats = nullptr,
+      bool collect_profile     = true) override {
+    if (stats != nullptr)
+      *stats = BatchGetFlatStats{};
+    if (num_rows < 0 || value_dim <= 0 ||
+        keys.Size() != static_cast<size_t>(num_rows) ||
+        static_cast<uint64_t>(value_dim) >
+            ((std::numeric_limits<size_t>::max)() - sizeof(int64_t)) /
+                sizeof(float) ||
+        (num_rows != 0 && (keys.Data() == nullptr || indices == nullptr ||
+                           values == nullptr || found == nullptr))) {
+      return false;
+    }
+    const size_t value_bytes = static_cast<size_t>(value_dim) * sizeof(float);
+    if (default_value_size_hint_ != sizeof(int64_t) + value_bytes ||
+        static_cast<uint64_t>(num_rows) >
+            (std::numeric_limits<size_t>::max)() / value_bytes) {
+      return false;
+    }
+    if (num_rows == 0)
+      return true;
+
+    thread_local std::vector<Value_t> handles;
+    handles.assign(keys.Size(), kValueHandleNone);
+    const bool profile = stats != nullptr && collect_profile;
+    using Clock        = std::chrono::steady_clock;
+    const auto start   = profile ? Clock::now() : Clock::time_point{};
+    index_->BatchGet(keys, handles.data(), tid);
+    const auto after_index = profile ? Clock::now() : Clock::time_point{};
+    uint64_t missing       = 0;
+    if (!value_store_->ReadIndexedFixedRows(
+            handles.data(),
+            static_cast<size_t>(num_rows),
+            indices,
+            values,
+            found,
+            value_bytes,
+            &missing)) {
+      return false;
+    }
+    if (stats != nullptr) {
+      stats->missing_rows = missing;
+      if (profile) {
+        stats->index_lookup_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                after_index - start)
+                .count());
+        stats->row_copy_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                Clock::now() - after_index)
+                .count());
+      }
+    }
+    return true;
   }
 
   bool BatchGetIndexOnly(base::ConstArray<uint64_t> keys,
@@ -938,7 +1010,9 @@ public:
       int64_t num_rows,
       int64_t value_dim,
       unsigned tid,
-      BulkLoadStats* stats = nullptr) override {
+      BulkLoadStats* stats          = nullptr,
+      DirectFixedRow* inserted_rows = nullptr,
+      int64_t* replaced_row_indices = nullptr) override {
     if (online_store_ != nullptr) {
       return false;
     }
@@ -980,13 +1054,63 @@ public:
                   values + row_index * value_dim,
                   static_cast<size_t>(value_dim) * sizeof(float));
       handles[static_cast<size_t>(row_index)] = handle;
+      if (inserted_rows != nullptr) {
+        inserted_rows[static_cast<size_t>(row_index)] =
+            DirectFixedRow{row, row_bytes, false};
+      }
     }
     const auto alloc_end    = clock::now();
     const auto validate_end = alloc_end;
-    index_->BatchPut(keys, handles.data(), tid);
+    // The caller may insert keys that already exist (for example when it
+    // reuses an index or retries a batch). Publish the replacement and retire
+    // the old handle instead of leaking it; report the replaced stable row so
+    // the caller can drop stale direct-row metadata.
+    std::vector<uint64_t> old_handles(
+        static_cast<size_t>(num_rows), kValueHandleNone);
+    index_->BatchPutWithOld(keys, handles.data(), old_handles.data(), tid);
     const auto index_end = clock::now();
-    TrackKeys(keys, tid);
+    bool has_replaced    = false;
+    for (const uint64_t old_handle : old_handles) {
+      has_replaced = has_replaced || old_handle != kValueHandleNone;
+    }
+    // A repeated key inside one batch reports the first occurrence's handle as
+    // "old". Such a handle is still owned by this batch and must not be
+    // retired, or the earlier row would become dangling.
+    std::vector<uint64_t> batch_handles;
+    if (has_replaced) {
+      batch_handles = handles;
+      std::sort(batch_handles.begin(), batch_handles.end());
+    }
+    std::vector<uint64_t> retired;
+    retired.reserve(static_cast<size_t>(num_rows));
+    for (int64_t row_index = 0; row_index < num_rows; ++row_index) {
+      const size_t row          = static_cast<size_t>(row_index);
+      const uint64_t old_handle = old_handles[row];
+      const uint64_t new_handle = handles[row];
+      if (replaced_row_indices != nullptr)
+        replaced_row_indices[row] = -1;
+      if (old_handle == kValueHandleNone) {
+        TrackKey(keys[static_cast<int>(row_index)], tid);
+        continue;
+      }
+      if (replaced_row_indices != nullptr) {
+        const char* old_row = value_store_->DirectPtr(old_handle);
+        if (old_row != nullptr &&
+            value_store_->SlotCapacity(old_handle) >= sizeof(int64_t)) {
+          int64_t old_row_index = -1;
+          std::memcpy(&old_row_index, old_row, sizeof(int64_t));
+          replaced_row_indices[row] = old_row_index;
+        }
+      }
+      const bool owned_by_batch =
+          has_replaced &&
+          std::binary_search(
+              batch_handles.begin(), batch_handles.end(), old_handle);
+      if (!owned_by_batch && old_handle != new_handle)
+        retired.push_back(old_handle);
+    }
     const auto track_end = clock::now();
+    RetireHandles(std::move(retired));
     if (stats != nullptr) {
       auto ns = [](clock::duration duration) {
         return static_cast<std::uint64_t>(
@@ -1488,7 +1612,10 @@ private:
             stored_row_bytes,
             source_offset_bytes,
             output_row_bytes,
-            &missing_rows)) {
+            &missing_rows,
+            missing == nullptr
+                ? nullptr
+                : reinterpret_cast<int64_t*>(missing->positions))) {
       return false;
     }
     if (stats != nullptr) {
@@ -1501,15 +1628,8 @@ private:
       stats->missing_rows = missing_rows;
     }
 
-    if (missing != nullptr && missing_rows > 0) {
-      size_t count = 0;
-      for (size_t row = 0; row < handles.size(); ++row) {
-        if (handles[row] == kValueHandleNone) {
-          missing->positions[count] = row;
-          ++count;
-        }
-      }
-      missing->count = count;
+    if (missing != nullptr) {
+      missing->count = static_cast<size_t>(missing_rows);
     }
 
     return true;
@@ -2376,7 +2496,8 @@ private:
 
   void TrackKeys(base::ConstArray<uint64_t> keys, unsigned tid) {
     auto& thread_keys = CheckpointKeysForThread(tid);
-    thread_keys.reserve(thread_keys.size() + static_cast<size_t>(keys.Size()));
+    // Let push_back grow geometrically; reserving exactly each batch's total
+    // repeatedly copies all previously tracked keys during incremental inserts.
     for (int i = 0; i < keys.Size(); ++i) {
       thread_keys.push_back(keys[i]);
     }
