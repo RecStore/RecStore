@@ -419,3 +419,30 @@ def test_invalid_execution_settings(tmp_path, distance):
     engine = _engine(tmp_path / "engine", 4)
     with pytest.raises(ValueError, match="prefetch_distance"):
         engine.set_adam_execution(True, distance)
+
+
+def test_reinsert_retires_old_row_and_drops_stale_mapping(tmp_path):
+    dim = 2
+    engine = _engine(tmp_path / "engine", dim)
+    ids = np.array([11], dtype=np.int64)
+    engine.bulk_insert_indexed(
+        ids, np.array([0], dtype=np.int64), np.array([[1.0, 1.0]], dtype=np.float32)
+    )
+    # Re-inserting the same key at a new stable row retires the old value and
+    # replaces the direct-row mapping; a stale row id must not update it.
+    engine.bulk_insert_indexed(
+        ids, np.array([5], dtype=np.int64), np.array([[2.0, 2.0]], dtype=np.float32)
+    )
+    profile = engine.adamw_tf_update_rows(
+        ids,
+        np.array([0], dtype=np.int64),
+        np.array([[10.0, 10.0]], dtype=np.float32),
+        0.1, 0.9, 0.999, 1e-8, 0.0,
+    )
+    assert profile["direct_row_update"] is False
+    assert profile["direct_row_fallback"] is True
+    live = np.empty((1, dim), dtype=np.float32)
+    engine.lookup_values_into_raw(ids.ctypes.data, 1, live.ctypes.data)
+    np.testing.assert_allclose(
+        live, np.full((1, dim), 1.9, dtype=np.float32), rtol=1e-6
+    )
