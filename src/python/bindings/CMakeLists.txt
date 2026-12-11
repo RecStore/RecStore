@@ -27,6 +27,7 @@ ExternalProject_Add(recstore_python_glog_noflags_build
     "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
     "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
     "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+    "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON
     -DBUILD_SHARED_LIBS=OFF
     -DBUILD_TESTING=OFF
@@ -90,3 +91,28 @@ add_test(NAME recstore_kv_binding_functional
     "${PYTHON_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_recstore_kv_functional.py"
 )
+
+# The remaining suites are pytest modules. Register them only when pytest is
+# importable so C++-only or minimal images do not gain a hard test dependency.
+execute_process(
+  COMMAND "${PYTHON_EXECUTABLE}" -c "import pytest"
+  RESULT_VARIABLE _recstore_kv_pytest_status
+  OUTPUT_QUIET ERROR_QUIET
+)
+if(_recstore_kv_pytest_status EQUAL 0)
+  foreach(_recstore_kv_pytest_test
+      fused_miss
+      missing_allocation
+      adam_exact)
+    add_test(NAME recstore_kv_binding_${_recstore_kv_pytest_test}
+      COMMAND ${CMAKE_COMMAND} -E env
+        "LD_PRELOAD=$<TARGET_FILE:_recstore_kv>"
+        "PYTHONPATH=$<TARGET_FILE_DIR:_recstore_kv>"
+        "${PYTHON_EXECUTABLE}" -m pytest -q
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_recstore_kv_${_recstore_kv_pytest_test}.py"
+    )
+  endforeach()
+else()
+  message(STATUS
+    "pytest not found; skipping recstore_kv fused/missing/adam suites")
+endif()

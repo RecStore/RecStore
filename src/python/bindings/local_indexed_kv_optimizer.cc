@@ -893,15 +893,19 @@ py::dict LocalIndexedKV::SgdUpdateIndexed(
 
   const auto engine_start = clock::now();
   bool ok                 = true;
-  {
+  auto execute            = [&]() {
     std::lock_guard<std::mutex> lock(mu);
-    if (release_gil) {
-      py::gil_scoped_release nogil;
-      if (!keys.empty())
-        ok = ApplySgdUpdateParallel(keys, g.data(0, 0), static_cast<float>(lr));
-    } else if (!keys.empty()) {
+    if (!keys.empty())
       ok = ApplySgdUpdateParallel(keys, g.data(0, 0), static_cast<float>(lr));
-    }
+  };
+  // Release the GIL before mu and keep the lock scope inside the release:
+  // reacquiring the GIL while holding mu deadlocks against readers that wait
+  // on mu with the GIL held (e.g. lookup_indexed).
+  if (release_gil) {
+    py::gil_scoped_release nogil;
+    execute();
+  } else {
+    execute();
   }
   const auto engine_end = clock::now();
   if (!ok) {
@@ -949,23 +953,15 @@ py::dict LocalIndexedKV::AdamWTFUpdateIndexed(
   const auto lock_start = clock::now();
   bool ok               = true;
   AdamUpdateStats update_stats;
-  {
+  clock::time_point lock_end;
+  clock::time_point engine_end;
+  uint64_t profile_step         = 0;
+  bool profile_vectorized       = false;
+  int profile_prefetch_distance = 0;
+  auto execute                  = [&]() {
     std::lock_guard<std::mutex> lock(mu);
-    const auto lock_end = clock::now();
-    if (release_gil) {
-      py::gil_scoped_release nogil;
-      if (!keys.empty()) {
-        ok = ApplyAdamWTFUpdateParallel(
-            keys,
-            g.data(0, 0),
-            lr,
-            beta1,
-            beta2,
-            eps,
-            weight_decay,
-            &update_stats);
-      }
-    } else if (!keys.empty()) {
+    lock_end = clock::now();
+    if (!keys.empty()) {
       ok = ApplyAdamWTFUpdateParallel(
           keys,
           g.data(0, 0),
@@ -976,36 +972,47 @@ py::dict LocalIndexedKV::AdamWTFUpdateIndexed(
           weight_decay,
           &update_stats);
     }
-    if (!ok) {
-      throw std::runtime_error(
-          "AdamWTF update failed (keys must exist and stable indices must "
-          "be valid)");
-    }
-    const auto engine_end = clock::now();
-    auto ns               = [](clock::duration d) {
-      return static_cast<double>(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
-    };
-    py::dict profile;
-    profile["arg_convert_ns"]   = ns(convert_end - total_start);
-    profile["lock_wait_ns"]     = ns(lock_end - lock_start);
-    profile["engine_update_ns"] = ns(engine_end - lock_end);
-    profile["engine_get_ns"] = static_cast<double>(update_stats.engine_get_ns);
-    profile["engine_index_lookup_ns"] =
-        static_cast<double>(update_stats.index_lookup_ns);
-    profile["engine_index_lookup_max_ns"] =
-        static_cast<double>(update_stats.index_lookup_max_ns);
-    profile["slot_alloc_ns"] = static_cast<double>(update_stats.slot_alloc_ns);
-    profile["adam_math_ns"]  = static_cast<double>(update_stats.math_ns);
-    profile["adam_vectorized"] =
-        adam_vectorized && dim >= 4 && AdamAvx2Available();
-    profile["adam_prefetch_distance"] = adam_prefetch_distance;
-    profile["total_ns"]               = ns(engine_end - total_start);
-    profile["rows"]                   = static_cast<double>(keys.size());
-    profile["workers"] = static_cast<double>(EffectiveWorkers(keys.size()));
-    profile["step"]    = static_cast<double>(adam_step);
-    return profile;
+    profile_step       = adam_step;
+    profile_vectorized = adam_vectorized && dim >= 4 && AdamAvx2Available();
+    profile_prefetch_distance = adam_prefetch_distance;
+    engine_end                = clock::now();
+  };
+  // Release the GIL before mu so the lock is dropped before the GIL is
+  // reacquired; holding mu across a GIL acquisition deadlocks with readers
+  // that wait on mu with the GIL held.
+  if (release_gil) {
+    py::gil_scoped_release nogil;
+    execute();
+  } else {
+    execute();
   }
+  if (!ok) {
+    throw std::runtime_error(
+        "AdamWTF update failed (keys must exist and stable indices must "
+        "be valid)");
+  }
+  auto ns = [](clock::duration d) {
+    return static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+  };
+  py::dict profile;
+  profile["arg_convert_ns"]   = ns(convert_end - total_start);
+  profile["lock_wait_ns"]     = ns(lock_end - lock_start);
+  profile["engine_update_ns"] = ns(engine_end - lock_end);
+  profile["engine_get_ns"]    = static_cast<double>(update_stats.engine_get_ns);
+  profile["engine_index_lookup_ns"] =
+      static_cast<double>(update_stats.index_lookup_ns);
+  profile["engine_index_lookup_max_ns"] =
+      static_cast<double>(update_stats.index_lookup_max_ns);
+  profile["slot_alloc_ns"]   = static_cast<double>(update_stats.slot_alloc_ns);
+  profile["adam_math_ns"]    = static_cast<double>(update_stats.math_ns);
+  profile["adam_vectorized"] = profile_vectorized;
+  profile["adam_prefetch_distance"] = profile_prefetch_distance;
+  profile["total_ns"]               = ns(engine_end - total_start);
+  profile["rows"]                   = static_cast<double>(keys.size());
+  profile["workers"] = static_cast<double>(EffectiveWorkers(keys.size()));
+  profile["step"]    = static_cast<double>(profile_step);
+  return profile;
 }
 
 py::dict LocalIndexedKV::AdamWTFUpdateIndexedTwoBatches(
@@ -1044,14 +1051,19 @@ py::dict LocalIndexedKV::AdamWTFUpdateIndexedTwoBatches(
   const auto convert_end = clock::now();
 
   const auto lock_start = clock::now();
-  std::lock_guard<std::mutex> lock(mu);
-  const auto lock_end = clock::now();
-  bool ordered_merge  = false;
-  bool ok             = true;
+  bool ordered_merge    = false;
+  bool ok               = true;
   AdamUpdateStats update_stats;
+  clock::time_point lock_end;
   clock::time_point merge_end;
   clock::time_point engine_end;
-  auto execute = [&]() {
+  size_t profile_rows           = 0;
+  uint64_t profile_step         = 0;
+  bool profile_vectorized       = false;
+  int profile_prefetch_distance = 0;
+  auto execute                  = [&]() {
+    std::lock_guard<std::mutex> lock(mu);
+    lock_end      = clock::now();
     ordered_merge = MergeTwoGradientBatches(
         keys_a,
         grads_a.data(),
@@ -1072,7 +1084,11 @@ py::dict LocalIndexedKV::AdamWTFUpdateIndexedTwoBatches(
           weight_decay,
           &update_stats);
     }
-    engine_end = clock::now();
+    profile_rows       = merged_keys_scratch.size();
+    profile_step       = adam_step;
+    profile_vectorized = adam_vectorized && dim >= 4 && AdamAvx2Available();
+    profile_prefetch_distance = adam_prefetch_distance;
+    engine_end                = clock::now();
   };
   if (release_gil) {
     py::gil_scoped_release nogil;
@@ -1104,16 +1120,14 @@ py::dict LocalIndexedKV::AdamWTFUpdateIndexedTwoBatches(
   profile["adam_math_ns"]  = static_cast<double>(update_stats.math_ns);
   profile["total_ns"]      = ns(engine_end - total_start);
   profile["input_rows"]    = static_cast<double>(keys_a.size() + keys_b.size());
-  profile["rows"]          = static_cast<double>(merged_keys_scratch.size());
-  profile["duplicate_rows"] = static_cast<double>(
-      keys_a.size() + keys_b.size() - merged_keys_scratch.size());
-  profile["ordered_merge"] = ordered_merge;
-  profile["adam_vectorized"] =
-      adam_vectorized && dim >= 4 && AdamAvx2Available();
-  profile["adam_prefetch_distance"] = adam_prefetch_distance;
-  profile["workers"] =
-      static_cast<double>(EffectiveWorkers(merged_keys_scratch.size()));
-  profile["step"] = static_cast<double>(adam_step);
+  profile["rows"]          = static_cast<double>(profile_rows);
+  profile["duplicate_rows"] =
+      static_cast<double>(keys_a.size() + keys_b.size() - profile_rows);
+  profile["ordered_merge"]          = ordered_merge;
+  profile["adam_vectorized"]        = profile_vectorized;
+  profile["adam_prefetch_distance"] = profile_prefetch_distance;
+  profile["workers"] = static_cast<double>(EffectiveWorkers(profile_rows));
+  profile["step"]    = static_cast<double>(profile_step);
   return profile;
 }
 
@@ -1145,11 +1159,14 @@ py::dict LocalIndexedKV::AdamWTFUpdateRows(
   }
   const auto convert_end = clock::now();
   const auto lock_start  = clock::now();
-  std::lock_guard<std::mutex> lock(mu);
-  const auto lock_end = clock::now();
-  bool ok             = true;
+  bool ok                = true;
   AdamUpdateStats update_stats;
-  auto execute = [&]() {
+  clock::time_point lock_end;
+  uint64_t profile_step = 0;
+  auto execute          = [&]() {
+    std::lock_guard<std::mutex> lock(mu);
+    lock_end     = clock::now();
+    profile_step = adam_step;
     if (keys.empty())
       return;
     ok = ApplyAdamWTFUpdateRowsParallel(
@@ -1208,7 +1225,7 @@ py::dict LocalIndexedKV::AdamWTFUpdateRows(
   profile["total_ns"]            = ns(engine_end - total_start);
   profile["rows"]                = static_cast<double>(keys.size());
   profile["workers"] = static_cast<double>(EffectiveWorkers(keys.size()));
-  profile["step"]    = static_cast<double>(adam_step);
+  profile["step"]    = static_cast<double>(profile_step);
   return profile;
 }
 
@@ -1254,15 +1271,18 @@ py::dict LocalIndexedKV::AdamWTFUpdateRowsTwoBatches(
   }
   const auto convert_end = clock::now();
   const auto lock_start  = clock::now();
-  std::lock_guard<std::mutex> lock(mu);
-  const auto lock_end   = clock::now();
-  bool ordered_merge    = false;
-  bool disjoint_batches = false;
-  bool ok               = true;
+  bool ordered_merge     = false;
+  bool disjoint_batches  = false;
+  bool ok                = true;
   AdamUpdateStats update_stats;
+  clock::time_point lock_end;
   clock::time_point merge_end;
   clock::time_point engine_end;
-  auto execute = [&]() {
+  size_t profile_rows   = 0;
+  uint64_t profile_step = 0;
+  auto execute          = [&]() {
+    std::lock_guard<std::mutex> lock(mu);
+    lock_end         = clock::now();
     disjoint_batches = AreDisjointPartitionOrdered(keys_a, keys_b);
     if (disjoint_batches) {
       ordered_merge = true;
@@ -1305,7 +1325,9 @@ py::dict LocalIndexedKV::AdamWTFUpdateRowsTwoBatches(
             weight_decay,
             &update_stats);
       }
-      engine_end = clock::now();
+      profile_rows = keys_a.size() + keys_b.size();
+      profile_step = adam_step;
+      engine_end   = clock::now();
       return;
     } else {
       ordered_merge = MergeTwoGradientBatches(
@@ -1347,7 +1369,9 @@ py::dict LocalIndexedKV::AdamWTFUpdateRowsTwoBatches(
             &update_stats);
       }
     }
-    engine_end = clock::now();
+    profile_rows = merged_keys_scratch.size();
+    profile_step = adam_step;
+    engine_end   = clock::now();
   };
   if (release_gil) {
     py::gil_scoped_release nogil;
@@ -1381,21 +1405,18 @@ py::dict LocalIndexedKV::AdamWTFUpdateRowsTwoBatches(
   profile["direct_row_fallback"] = update_stats.direct_row_fallback;
   profile["total_ns"]            = ns(engine_end - total_start);
   profile["input_rows"] = static_cast<double>(keys_a.size() + keys_b.size());
-  const size_t result_rows =
-      disjoint_batches ? keys_a.size() + keys_b.size()
-                       : merged_keys_scratch.size();
-  profile["rows"] = static_cast<double>(result_rows);
+  profile["rows"]       = static_cast<double>(profile_rows);
   profile["duplicate_rows"] =
-      static_cast<double>(keys_a.size() + keys_b.size() - result_rows);
+      static_cast<double>(keys_a.size() + keys_b.size() - profile_rows);
   profile["ordered_merge"]    = ordered_merge;
   profile["disjoint_batches"] = disjoint_batches;
-  profile["workers"] =
-      static_cast<double>(EffectiveWorkers(merged_keys_scratch.size()));
-  profile["step"] = static_cast<double>(adam_step);
+  profile["workers"] = static_cast<double>(EffectiveWorkers(profile_rows));
+  profile["step"]    = static_cast<double>(profile_step);
   return profile;
 }
 
 py::dict LocalIndexedKV::OptimizerStateStats() const {
+  std::lock_guard<std::mutex> lock(mu);
   py::dict stats;
   stats["adam_step"]        = static_cast<double>(adam_step);
   stats["adam_beta1_t"]     = static_cast<double>(adam_beta1_t);

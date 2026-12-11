@@ -64,7 +64,9 @@ py::dict LocalIndexedKV::SetMinRowsPerWorker(int rows) {
   if (rows <= 0) {
     throw std::invalid_argument("min_rows_per_worker must be positive");
   }
-  std::lock_guard<std::mutex> lock(mu);
+  // The policy counter is atomic and all other WorkerPolicy fields are fixed
+  // after construction, so this does not need mu (and must not take it while
+  // holding the GIL, which could deadlock with an in-flight update).
   min_rows_per_worker.store(rows, std::memory_order_relaxed);
   return WorkerPolicy();
 }
@@ -118,8 +120,8 @@ py::tuple LocalIndexedKV::SnapshotIndexed() {
   }
 
   const auto n = static_cast<py::ssize_t>(keys.size());
-  py::array_t<int64_t> ids(n);
-  py::array_t<int64_t> indices(n);
+  py::array_t<int64_t> ids(OneDimShape(n));
+  py::array_t<int64_t> indices(OneDimShape(n));
   py::array_t<float> values({n, static_cast<py::ssize_t>(dim)});
   if (keys.empty()) {
     return py::make_tuple(
@@ -398,13 +400,12 @@ void LocalIndexedKV::PutIndexed(
       throw std::runtime_error("put_indexed: inserted-row lookup failed");
     }
     EnsureDirectRows(next_row_index);
+    std::unordered_set<int64_t> new_row_indices;
+    new_row_indices.reserve(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
-      const int64_t old_index = old_indices[i];
-      if (old_index >= 0 &&
-          static_cast<size_t>(old_index) < direct_rows.size() &&
-          direct_rows[static_cast<size_t>(old_index)].key == keys[i]) {
-        direct_rows[static_cast<size_t>(old_index)] = {};
-      }
+      new_row_indices.insert(index_view(static_cast<py::ssize_t>(i)));
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
       const auto& row = new_rows[i];
       if (row.missing || row.data == nullptr || row.size != row_bytes) {
         throw std::runtime_error("put_indexed: inserted row is invalid");
@@ -414,6 +415,18 @@ void LocalIndexedKV::PutIndexed(
       if (row_index < 0 || row_index >= next_row_index) {
         throw std::runtime_error(
             "put_indexed: inserted stable index is invalid");
+      }
+      const int64_t old_index = old_indices[i];
+      if (old_index >= 0 &&
+          static_cast<size_t>(old_index) < direct_rows.size() &&
+          direct_rows[static_cast<size_t>(old_index)].key == keys[i]) {
+        direct_rows[static_cast<size_t>(old_index)] = {};
+        // The old row is no longer referenced by any key; reuse it instead of
+        // leaving it stranded until the next checkpoint normalizes the list.
+        if (old_index != row_index && new_row_indices.count(old_index) == 0) {
+          ClearAdamSlotRow(old_index);
+          free_row_indices.push_back(old_index);
+        }
       }
       direct_rows[static_cast<size_t>(row_index)] =
           DirectRowRef{keys[i], row.data};
@@ -457,9 +470,10 @@ LocalIndexedKV::BulkInsertStats LocalIndexedKV::BulkInsertIndexedLocked(
             clock::now() - slot_start)
             .count());
   }
-  // Unique keys are reserved by the lookup above. Each worker owns a
-  // disjoint range, so the engine can allocate values and publish index
-  // entries without generic overwrite/retire bookkeeping.
+  // Re-inserting an existing key retires its old value and replaces its stable
+  // row. Keys must still be unique inside one batch: duplicates would leave
+  // one of the two rows unreferenced.
+  std::vector<int64_t> replaced_rows(keys.size(), -1);
 #pragma omp parallel for num_threads(workers) schedule(static)
   for (int worker = 0; worker < workers; ++worker) {
     const size_t begin = keys.size() * static_cast<size_t>(worker) /
@@ -478,7 +492,8 @@ LocalIndexedKV::BulkInsertStats LocalIndexedKV::BulkInsertIndexedLocked(
             dim,
             static_cast<unsigned>(worker),
             &worker_stats[static_cast<size_t>(worker)],
-            inserted_rows_scratch.data() + begin)
+            inserted_rows_scratch.data() + begin,
+            replaced_rows.data() + begin)
             ? 1
             : 0;
   }
@@ -498,6 +513,33 @@ LocalIndexedKV::BulkInsertStats LocalIndexedKV::BulkInsertIndexedLocked(
     }
     direct_rows[static_cast<size_t>(row_index)] =
         DirectRowRef{keys[i], row.data};
+  }
+  // A re-inserted key can move to a new stable row; the old mapping must not
+  // stay behind, otherwise adamw_tf_update_rows would validate it and update
+  // the orphaned copy instead of the published value. Rows that are reused by
+  // another key in this same batch keep their freshly written mapping.
+  bool any_replaced = false;
+  for (const int64_t replaced : replaced_rows) {
+    any_replaced = any_replaced || replaced >= 0;
+  }
+  if (any_replaced) {
+    std::unordered_set<int64_t> new_row_indices;
+    new_row_indices.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i)
+      new_row_indices.insert(indices[i]);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const int64_t old_index = replaced_rows[i];
+      if (old_index < 0 || old_index == indices[i] ||
+          new_row_indices.count(old_index) != 0 ||
+          static_cast<size_t>(old_index) >= direct_rows.size()) {
+        continue;
+      }
+      if (direct_rows[static_cast<size_t>(old_index)].key != keys[i])
+        continue;
+      direct_rows[static_cast<size_t>(old_index)] = {};
+      ClearAdamSlotRow(old_index);
+      free_row_indices.push_back(old_index);
+    }
   }
   next_row_index        = std::max(next_row_index, max_row_index + 1);
   const auto insert_end = clock::now();
@@ -567,16 +609,20 @@ py::dict LocalIndexedKV::BulkInsertIndexed(
   }
   const auto convert_end = clock::now();
   BulkInsertStats stats;
-  {
+  auto execute = [&]() {
     std::lock_guard<std::mutex> lock(mu);
-    if (release_gil) {
-      py::gil_scoped_release nogil;
-      stats = BulkInsertIndexedLocked(
-          keys, index_view.data(0), value_view.data(0, 0));
-    } else {
-      stats = BulkInsertIndexedLocked(
-          keys, index_view.data(0), value_view.data(0, 0));
-    }
+    stats = BulkInsertIndexedLocked(
+        keys, index_view.data(0), value_view.data(0, 0));
+  };
+  // The GIL must be released before mu is taken: other entry points wait on
+  // mu while holding the GIL, so acquiring the GIL again while mu is held can
+  // deadlock. Declaring the release first also makes mu unlock before the GIL
+  // is reacquired.
+  if (release_gil) {
+    py::gil_scoped_release nogil;
+    execute();
+  } else {
+    execute();
   }
   const auto total_end = clock::now();
   py::dict profile;

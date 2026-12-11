@@ -102,9 +102,9 @@ py::tuple LocalIndexedKV::LookupIndexedImpl(
   const auto keys        = CheckIdsView(ids);
   const auto convert_end = clock::now();
   const auto n           = static_cast<py::ssize_t>(keys.size());
-  py::array_t<int64_t> indices(n);
+  py::array_t<int64_t> indices(OneDimShape(n));
   py::array_t<float> values({n, static_cast<py::ssize_t>(dim)});
-  py::array_t<bool> found(n);
+  py::array_t<bool> found(OneDimShape(n));
   auto* index_ptr      = indices.mutable_data();
   auto* value_ptr      = values.mutable_data();
   auto* found_ptr      = found.mutable_data();
@@ -866,12 +866,21 @@ py::dict LocalIndexedKV::LookupValuesRowsInitMissingIntoRaw(
   }
 
   // This fast path is for the training contract where the lookup input is
-  // unique. Duplicate missing keys need a separate dedup/scatter policy.
+  // unique. AllocateMissingRowIndices dedups duplicate misses onto one row,
+  // but BulkLoadIndexedFloatRange would then insert the same key twice while
+  // the caller copies two different initialized rows back. Reject duplicates
+  // instead of silently returning values that a later lookup does not match.
+  std::unordered_set<uint64_t> unique_missing;
+  unique_missing.reserve(static_cast<size_t>(missing_count));
   for (uint64_t i = 0; i < missing_count; ++i) {
     const int64_t position = missing_positions[i];
     if (position < 0 || position >= num_rows) {
       throw std::runtime_error(
           "lookup_values_rows_init_missing_into_raw: invalid missing position");
+    }
+    if (!unique_missing.insert(keys[static_cast<size_t>(position)]).second) {
+      throw std::invalid_argument(
+          "lookup_values_rows_init_missing_into_raw: duplicate missing key");
     }
   }
 
@@ -909,20 +918,19 @@ py::dict LocalIndexedKV::LookupValuesRowsInitMissingIntoRaw(
   const auto init_end = clock::now();
 
   BulkInsertStats insert_stats;
-  {
+  auto insert = [&]() {
     std::lock_guard<std::mutex> lock(mu);
-    if (release_gil) {
-      py::gil_scoped_release nogil;
-      insert_stats = BulkInsertIndexedLocked(
-          Int64KeyView{missing_keys.data(), missing_keys.size()},
-          missing_rows.data(),
-          initialized.data());
-    } else {
-      insert_stats = BulkInsertIndexedLocked(
-          Int64KeyView{missing_keys.data(), missing_keys.size()},
-          missing_rows.data(),
-          initialized.data());
-    }
+    insert_stats = BulkInsertIndexedLocked(
+        Int64KeyView{missing_keys.data(), missing_keys.size()},
+        missing_rows.data(),
+        initialized.data());
+  };
+  // Drop the GIL before mu so mu is released before the GIL is reacquired.
+  if (release_gil) {
+    py::gil_scoped_release nogil;
+    insert();
+  } else {
+    insert();
   }
   const auto insert_end = clock::now();
 

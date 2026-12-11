@@ -33,6 +33,14 @@ struct Int64KeyView {
 Int64KeyView CheckIdsView(
     const py::array_t<int64_t, py::array::c_style | py::array::forcecast>& ids);
 
+// py::array_t<T>(count) derives its strides from dtype::of<T>().itemsize().
+// pybind11 < 2.12 misreads that field against NumPy 2.x and produces
+// zero-stride broadcast arrays, so pass an explicit shape container instead;
+// that path sizes strides from sizeof(T) on both NumPy releases.
+inline std::vector<py::ssize_t> OneDimShape(py::ssize_t count) {
+  return {count};
+}
+
 std::unique_ptr<BaseKV> MakeLocalKV(
     int64_t capacity,
     int64_t row_bytes,

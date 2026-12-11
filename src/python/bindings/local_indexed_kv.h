@@ -88,7 +88,7 @@ struct LocalIndexedKV {
   std::vector<uint64_t> merged_keys_scratch;
   std::vector<int64_t> merged_row_indices_scratch;
   std::vector<float> merged_grads_scratch;
-  std::mutex mu;
+  mutable std::mutex mu;
   LocalIndexedKV(int64_t capacity_arg,
                  int64_t embedding_dim,
                  const std::string& index_type,

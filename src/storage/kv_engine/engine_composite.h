@@ -1011,7 +1011,8 @@ public:
       int64_t value_dim,
       unsigned tid,
       BulkLoadStats* stats          = nullptr,
-      DirectFixedRow* inserted_rows = nullptr) override {
+      DirectFixedRow* inserted_rows = nullptr,
+      int64_t* replaced_row_indices = nullptr) override {
     if (online_store_ != nullptr) {
       return false;
     }
@@ -1060,10 +1061,56 @@ public:
     }
     const auto alloc_end    = clock::now();
     const auto validate_end = alloc_end;
-    index_->BatchPut(keys, handles.data(), tid);
+    // The caller may insert keys that already exist (for example when it
+    // reuses an index or retries a batch). Publish the replacement and retire
+    // the old handle instead of leaking it; report the replaced stable row so
+    // the caller can drop stale direct-row metadata.
+    std::vector<uint64_t> old_handles(
+        static_cast<size_t>(num_rows), kValueHandleNone);
+    index_->BatchPutWithOld(keys, handles.data(), old_handles.data(), tid);
     const auto index_end = clock::now();
-    TrackKeys(keys, tid);
+    bool has_replaced    = false;
+    for (const uint64_t old_handle : old_handles) {
+      has_replaced = has_replaced || old_handle != kValueHandleNone;
+    }
+    // A repeated key inside one batch reports the first occurrence's handle as
+    // "old". Such a handle is still owned by this batch and must not be
+    // retired, or the earlier row would become dangling.
+    std::vector<uint64_t> batch_handles;
+    if (has_replaced) {
+      batch_handles = handles;
+      std::sort(batch_handles.begin(), batch_handles.end());
+    }
+    std::vector<uint64_t> retired;
+    retired.reserve(static_cast<size_t>(num_rows));
+    for (int64_t row_index = 0; row_index < num_rows; ++row_index) {
+      const size_t row          = static_cast<size_t>(row_index);
+      const uint64_t old_handle = old_handles[row];
+      const uint64_t new_handle = handles[row];
+      if (replaced_row_indices != nullptr)
+        replaced_row_indices[row] = -1;
+      if (old_handle == kValueHandleNone) {
+        TrackKey(keys[static_cast<int>(row_index)], tid);
+        continue;
+      }
+      if (replaced_row_indices != nullptr) {
+        const char* old_row = value_store_->DirectPtr(old_handle);
+        if (old_row != nullptr &&
+            value_store_->SlotCapacity(old_handle) >= sizeof(int64_t)) {
+          int64_t old_row_index = -1;
+          std::memcpy(&old_row_index, old_row, sizeof(int64_t));
+          replaced_row_indices[row] = old_row_index;
+        }
+      }
+      const bool owned_by_batch =
+          has_replaced &&
+          std::binary_search(
+              batch_handles.begin(), batch_handles.end(), old_handle);
+      if (!owned_by_batch && old_handle != new_handle)
+        retired.push_back(old_handle);
+    }
     const auto track_end = clock::now();
+    RetireHandles(std::move(retired));
     if (stats != nullptr) {
       auto ns = [](clock::duration duration) {
         return static_cast<std::uint64_t>(
