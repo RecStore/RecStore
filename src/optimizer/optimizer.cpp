@@ -1057,9 +1057,7 @@ void AdamW::UpdateRows(
                   dim * sizeof(float));
   }
 
-  const float decay       = 1.0f - learning_rate_ * weight_decay_;
-  const float correction1 = 1.0f / bias1;
-  const float correction2 = 1.0f / bias2;
+  const float decay = 1.0f - learning_rate_ * weight_decay_;
   const AdamWRowParams row_params{
       beta1_,
       1.0f - beta1_,
