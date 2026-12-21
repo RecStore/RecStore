@@ -265,7 +265,9 @@ target_link_libraries(test_kvengine PUBLIC
     base
     base_memory
     ps_common
+    ps_base
     kv_engine
+    sparse_tensor
     gtest
     gtest_main
     pthread

@@ -103,9 +103,26 @@ public:
     return 0;
   }
 
+  // Fills exactly keys.Size() entries in input order; by contract a miss is an
+  // empty ConstArray (KVEnginePetKV still CHECK-fails on a miss). The callee
+  // owns the element storage: it may alias a per-thread scratch buffer (which
+  // the next BatchGet on that thread reuses) or a value-store slot (which a
+  // concurrent Put/UPDATE or an eviction can overwrite). No view outlives the
+  // call; copy the rows first if they must be kept.
   virtual void BatchGet(base::ConstArray<uint64_t> keys,
                         std::vector<base::ConstArray<float>>* values,
                         unsigned tid) = 0;
+
+  // Optional table-layer contract: the owner of the key space (the optimizer)
+  // registers the fixed byte length of every value under an 8-bit key tag.
+  // Engines whose allocator reports rounded slot capacities (jemalloc size
+  // classes) use the registered length for reads instead of treating the
+  // capacity as the value length, and reject writes whose size disagrees.
+  // Engines without table metadata keep the default no-op.
+  virtual void RegisterTableValueSize(uint8_t tag, size_t value_bytes) {
+    (void)tag;
+    (void)value_bytes;
+  }
 
   struct BatchGetFlatStats {
     std::uint64_t index_lookup_ns = 0;

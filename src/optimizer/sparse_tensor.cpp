@@ -17,6 +17,12 @@ void SparseTensor::init(std::string& name,
   this->tag   = tag;
   this->shape = shape;
   this->kv    = kv;
+  if (kv != nullptr && shape.size() >= 2 && shape[1] > 0) {
+    // Values under this tensor tag are fixed-width rows; tell the engine so a
+    // rounded slot capacity is not mistaken for the stored length (#449).
+    kv->RegisterTableValueSize(
+        tag, static_cast<size_t>(shape[1]) * sizeof(float));
+  }
 }
 
 void SparseTensor::Get(const uint64_t key, std::string& value, unsigned tid) {

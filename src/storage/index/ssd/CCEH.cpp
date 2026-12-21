@@ -268,6 +268,14 @@ CCEH::CCEH(const BaseKVConfig& config) : Index(config) {
       config.json_config_.at("io_backend_type").get<std::string>();
   io_backend.reset(IOF::NewInstance(io_backend_type, config));
   io_backend->init();
+  if (const char* raw = std::getenv("RECSTORE_CCEH_MAX_DEPTH")) {
+    char* end         = nullptr;
+    const long parsed = std::strtol(raw, &end, 10);
+    if (end != raw && parsed > 0) {
+      max_depth_ = std::min<size_t>(
+          static_cast<size_t>(parsed), DirectoryHeader::kMaxDepth);
+    }
+  }
   initCCEH(2);
   crashed = false;
 }
@@ -442,22 +450,42 @@ Value_t CCEH::Put(coroutine<void>::push_type& sink,
       backoff.wait();
       continue; // Another thread already split this segment
     }
+    // Refuse an over-cap insert before Split(): the split allocates a segment
+    // page and the SSD backend has no page-free path, so a refused write must
+    // not leave one behind. Returning kValueHandleNone here would look like a
+    // fresh insert to the caller and quietly drop the row.
+    {
+      auto dir_header_ptr = (DirectoryHeader*)io_backend->GetPage(
+          sink, index, dir_header_page_id);
+      const bool directory_full =
+          target_ptr->local_depth == dir_header_ptr->depth &&
+          !DirectoryHeader::CanExpand(dir_header_ptr->depth, max_depth_);
+      const size_t dir_depth    = dir_header_ptr->depth;
+      const size_t dir_capacity = dir_header_ptr->capacity;
+      io_backend->Unpin(sink, index, dir_header_page_id, dir_header_ptr, false);
+      if (directory_full) {
+        io_backend->Unpin(sink, index, target_page_id, target_ptr, false);
+        seg_lock.unlock();
+        expansion_limit_hits_.fetch_add(1, std::memory_order_relaxed);
+        RECSTORE_LOG_EVERY_MS(ERROR, 60000)
+            << "CCEH directory expansion limit reached: depth=" << dir_depth
+            << " capacity=" << dir_capacity << " key=" << key
+            << "; refusing the write instead of dropping it";
+        throw std::runtime_error("CCEH directory expansion limit reached");
+      }
+    }
     PageID_t* s = target_ptr->Split(sink, index, io_backend.get());
     auto dir_header_ptr =
         (DirectoryHeader*)io_backend->GetPage(sink, index, dir_header_page_id);
     auto x = (f_hash >> (8 * sizeof(f_hash) - dir_header_ptr->depth));
     if (target_ptr->local_depth == dir_header_ptr->depth) {
-      // Directory expansion
+      // Directory expansion. The pre-split check above refuses this depth when
+      // the directory is already at DirectoryHeader::kMaxDepth.
       size_t new_capacity = dir_header_ptr->capacity * 2;
-      if ((new_capacity / DirectoryPage::kNumPointers) >
-          DirectoryHeader::kMaxDirectoryPages) {
-        io_backend->Unpin(sink, index, target_page_id, target_ptr, true);
-        io_backend->Unpin(
-            sink, index, dir_header_page_id, dir_header_ptr, false);
-        delete[] s;
-        std::cerr << "Expansion limit reached" << std::endl;
-        return kValueHandleNone; // Expansion limit reached
-      }
+      CHECK_LE(new_capacity / DirectoryPage::kNumPointers,
+               DirectoryHeader::kMaxDirectoryPages)
+          << "CCEH expanded past the directory cap at depth "
+          << dir_header_ptr->depth;
       auto old_dir_header_page_id     = this->dir_header_page_id;
       auto old_dir_header_ptr         = dir_header_ptr;
       PageID_t new_dir_header_page_id = io_backend->AllocatePage(sink, index);
@@ -701,21 +729,39 @@ Value_t CCEH::Put(Key_t key, Value_t value, unsigned tid) {
       backoff.wait();
       continue; // Another thread already split this segment
     }
+    // Refuse an over-cap insert before Split(); see the coroutine Put path.
+    {
+      auto dir_header_ptr =
+          (DirectoryHeader*)io_backend->GetPage(dir_header_page_id);
+      const bool directory_full =
+          target_ptr->local_depth == dir_header_ptr->depth &&
+          !DirectoryHeader::CanExpand(dir_header_ptr->depth, max_depth_);
+      const size_t dir_depth    = dir_header_ptr->depth;
+      const size_t dir_capacity = dir_header_ptr->capacity;
+      io_backend->Unpin(dir_header_page_id, dir_header_ptr, false);
+      if (directory_full) {
+        io_backend->Unpin(target_page_id, target_ptr, false);
+        seg_lock.unlock();
+        expansion_limit_hits_.fetch_add(1, std::memory_order_relaxed);
+        RECSTORE_LOG_EVERY_MS(ERROR, 60000)
+            << "CCEH directory expansion limit reached: depth=" << dir_depth
+            << " capacity=" << dir_capacity << " key=" << key
+            << "; refusing the write instead of dropping it";
+        throw std::runtime_error("CCEH directory expansion limit reached");
+      }
+    }
     PageID_t* s = target_ptr->Split(io_backend.get());
     auto dir_header_ptr =
         (DirectoryHeader*)io_backend->GetPage(dir_header_page_id);
     auto x = (f_hash >> (8 * sizeof(f_hash) - dir_header_ptr->depth));
     if (target_ptr->local_depth == dir_header_ptr->depth) {
-      // Directory expansion
+      // Directory expansion. The pre-split check above refuses this depth when
+      // the directory is already at DirectoryHeader::kMaxDepth.
       size_t new_capacity = dir_header_ptr->capacity * 2;
-      if ((new_capacity / DirectoryPage::kNumPointers) >
-          DirectoryHeader::kMaxDirectoryPages) {
-        io_backend->Unpin(target_page_id, target_ptr, true);
-        io_backend->Unpin(dir_header_page_id, dir_header_ptr, false);
-        delete[] s;
-        std::cerr << "Expansion limit reached" << std::endl;
-        return kValueHandleNone; // Expansion limit reached
-      }
+      CHECK_LE(new_capacity / DirectoryPage::kNumPointers,
+               DirectoryHeader::kMaxDirectoryPages)
+          << "CCEH expanded past the directory cap at depth "
+          << dir_header_ptr->depth;
       auto old_dir_header_page_id     = this->dir_header_page_id;
       auto old_dir_header_ptr         = dir_header_ptr;
       PageID_t new_dir_header_page_id = io_backend->AllocatePage();
@@ -813,13 +859,17 @@ Value_t CCEH::Put(Key_t key, Value_t value, unsigned tid) {
   }
 }
 
-bool CCEH::Delete(Key_t& key) {
-  // The SSD index has no page-free path yet, so report a miss: callers use the
-  // return value to decide whether to retire a value handle. Aborting here
-  // would kill the PS on every CLEAR_PS / BatchDelete round.
+DeleteStatus CCEH::Delete(Key_t& key) {
+  // The SSD index has no page-free path yet, so the row cannot be removed.
+  // Report "unsupported" instead of "not found": the caller must not retire a
+  // value handle, and must be able to tell that delete is unavailable rather
+  // than that the key was already missing. Aborting here would kill the PS on
+  // every CLEAR_PS / BatchDelete round.
+  (void)key;
+  delete_unsupported_calls_.fetch_add(1, std::memory_order_relaxed);
   RECSTORE_LOG_EVERY_MS(ERROR, 60000)
       << "CCEH::Delete is not implemented; the row is left in place";
-  return false;
+  return DeleteStatus::kUnsupported;
 }
 
 void CCEH::Get(coroutine<void>::push_type& sink,

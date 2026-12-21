@@ -3,6 +3,7 @@
 #include <tuple>
 #include <cmath>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <string>
@@ -21,7 +23,10 @@
 #include "base/json.h"
 #include "base/lock.h"
 #include "memory/shm_file.h"
+#include "optimizer/optimizer.h"
+#include "ps/base/parameters.h"
 
+#include "storage/kv_engine/engine_composite.h"
 #include "storage/kv_engine/engine_factory.h"
 #include "storage/kv_engine/engine_selector.h"
 #include "storage/kv_engine/load_db.h"
@@ -108,6 +113,199 @@ TEST(BaseKVDefaultBatchPutTest, SizeMismatchThrows) {
 
   EXPECT_EQ(kv.put_calls, 0);
   EXPECT_TRUE(kv.store_.empty());
+}
+
+namespace {
+
+// Index that refuses one key, so the engine's batch rollback can be observed
+// without relying on the CCEH depth limit.
+class RollbackTestIndex : public Index {
+public:
+  RollbackTestIndex() : Index(BaseKVConfig{}) {}
+
+  void Refuse(Key_t key) { refuse_key_ = key; }
+
+  void Get(Key_t key, Value_t& pointer, unsigned) override {
+    const auto it = entries_.find(key);
+    pointer       = it == entries_.end() ? NONE : it->second;
+  }
+
+  Value_t Put(Key_t key, Value_t pointer, unsigned) override {
+    if (key == refuse_key_) {
+      throw std::runtime_error("index refused key");
+    }
+    const auto it     = entries_.find(key);
+    const Value_t old = it == entries_.end() ? NONE : it->second;
+    entries_[key]     = pointer;
+    return old;
+  }
+
+  void BatchPut(base::ConstArray<Key_t> keys,
+                Value_t* pointers,
+                unsigned tid) override {
+    for (int i = 0; i < keys.Size(); ++i) {
+      Put(keys[i], pointers[i], tid);
+    }
+  }
+
+  void BatchGet(base::ConstArray<Key_t> keys,
+                Value_t* pointers,
+                unsigned tid) override {
+    for (int i = 0; i < keys.Size(); ++i) {
+      Get(keys[i], pointers[i], tid);
+    }
+  }
+
+  DeleteStatus Delete(Key_t& key) override {
+    const auto it = entries_.find(key);
+    if (it == entries_.end()) {
+      return DeleteStatus::kNotFound;
+    }
+    entries_.erase(it);
+    return DeleteStatus::kDeleted;
+  }
+
+  double Utilization() override { return 0; }
+  size_t Capacity() override { return 0; }
+
+private:
+  std::unordered_map<Key_t, Value_t> entries_;
+  Key_t refuse_key_ = std::numeric_limits<Key_t>::max();
+};
+
+// Minimal value store that records allocations and frees, so the rollback test
+// can tell a retired old handle from a leaked or wrongly retired new one.
+class CountingValueStore : public ValueStore {
+public:
+  uint64_t Alloc(size_t size) override {
+    const uint64_t handle = next_handle_++;
+    data_[handle]         = std::vector<char>(size, 0);
+    return handle;
+  }
+
+  void Write(uint64_t handle, const void* data, size_t size) override {
+    const auto it = data_.find(handle);
+    if (it == data_.end()) {
+      return;
+    }
+    const auto* bytes = static_cast<const char*>(data);
+    it->second.assign(bytes, bytes + size);
+  }
+
+  uint64_t AllocAndWrite(const void* data, size_t size) override {
+    const uint64_t handle = Alloc(size);
+    Write(handle, data, size);
+    allocated_.push_back(handle);
+    return handle;
+  }
+
+  size_t Read(uint64_t handle, void* out_buf, size_t buf_size) override {
+    const auto it = data_.find(handle);
+    if (it == data_.end()) {
+      return 0;
+    }
+    const size_t count = std::min(buf_size, it->second.size());
+    std::memcpy(out_buf, it->second.data(), count);
+    return count;
+  }
+
+  void Free(uint64_t handle) override {
+    if (data_.erase(handle) != 0) {
+      freed_.push_back(handle);
+    }
+  }
+
+  size_t SlotCapacity(uint64_t handle) const override {
+    const auto it = data_.find(handle);
+    return it == data_.end() ? 0 : it->second.size();
+  }
+
+  const std::vector<uint64_t>& allocated() const { return allocated_; }
+  const std::vector<uint64_t>& freed() const { return freed_; }
+
+private:
+  uint64_t next_handle_ = 1;
+  std::unordered_map<uint64_t, std::vector<char>> data_;
+  std::vector<uint64_t> allocated_;
+  std::vector<uint64_t> freed_;
+};
+
+std::vector<base::ConstArray<float>>
+MakeRows(std::vector<std::vector<float>>& storage, float value) {
+  for (auto& row : storage) {
+    std::fill(row.begin(), row.end(), value);
+  }
+  std::vector<base::ConstArray<float>> rows;
+  rows.reserve(storage.size());
+  for (const auto& row : storage) {
+    rows.emplace_back(row.data(), static_cast<int>(row.size()));
+  }
+  return rows;
+}
+
+} // namespace
+
+TEST(KVEngineCompositeRollbackTest, TracksLandedInsertOnRefusedBatch) {
+  auto index      = std::make_unique<RollbackTestIndex>();
+  auto* index_ptr = index.get();
+  auto store      = std::make_unique<CountingValueStore>();
+  auto* store_ptr = store.get();
+  KVEngineComposite engine(
+      std::move(index), std::move(store), 1, false, 65536, 128);
+  index_ptr->Refuse(2);
+
+  const std::vector<uint64_t> keys{1, 2};
+  std::vector<std::vector<float>> storage(keys.size(), std::vector<float>(32));
+  auto rows = MakeRows(storage, 0.5f);
+
+  EXPECT_THROW(engine.BatchPut(base::ConstArray<uint64_t>(keys), &rows, 0),
+               std::runtime_error);
+
+  EXPECT_TRUE(engine.Exists(1, 0));
+  EXPECT_FALSE(engine.Exists(2, 0));
+  // Key 1 landed before key 2 was refused, so the checkpoint must see it.
+  EXPECT_EQ(engine.CheckpointRecordCount(), 1u);
+  ASSERT_EQ(store_ptr->allocated().size(), 2u);
+  ASSERT_EQ(store_ptr->freed().size(), 1u);
+  EXPECT_EQ(store_ptr->freed()[0], store_ptr->allocated()[1]);
+}
+
+TEST(KVEngineCompositeRollbackTest, RetiresOverwrittenHandleAndUnlandedSlot) {
+  auto index      = std::make_unique<RollbackTestIndex>();
+  auto* index_ptr = index.get();
+  auto store      = std::make_unique<CountingValueStore>();
+  auto* store_ptr = store.get();
+  KVEngineComposite engine(
+      std::move(index), std::move(store), 1, false, 65536, 128);
+  index_ptr->Refuse(2);
+
+  const std::vector<uint64_t> initial_keys{1};
+  std::vector<std::vector<float>> initial_storage(1, std::vector<float>(32));
+  auto initial_rows = MakeRows(initial_storage, 1.0f);
+  engine.BatchPut(base::ConstArray<uint64_t>(initial_keys), &initial_rows, 0);
+  ASSERT_EQ(engine.CheckpointRecordCount(), 1u);
+  ASSERT_EQ(store_ptr->allocated().size(), 1u);
+  const uint64_t old_handle = store_ptr->allocated()[0];
+
+  const std::vector<uint64_t> keys{1, 2};
+  std::vector<std::vector<float>> storage(keys.size(), std::vector<float>(32));
+  auto rows = MakeRows(storage, 2.0f);
+
+  EXPECT_THROW(engine.BatchPut(base::ConstArray<uint64_t>(keys), &rows, 0),
+               std::runtime_error);
+
+  ASSERT_EQ(store_ptr->allocated().size(), 3u);
+  const uint64_t new_handle = store_ptr->allocated()[1];
+  const uint64_t refused    = store_ptr->allocated()[2];
+  EXPECT_TRUE(engine.Exists(1, 0));
+  EXPECT_FALSE(engine.Exists(2, 0));
+  // The overwrite keeps its key tracked exactly once; the old value and the
+  // slot that never reached the index are both released.
+  EXPECT_EQ(engine.CheckpointRecordCount(), 1u);
+  const auto& freed = store_ptr->freed();
+  EXPECT_NE(std::find(freed.begin(), freed.end(), old_handle), freed.end());
+  EXPECT_NE(std::find(freed.begin(), freed.end(), refused), freed.end());
+  EXPECT_EQ(std::find(freed.begin(), freed.end(), new_handle), freed.end());
 }
 
 TEST(LoadDBHelperTest, RejectsValuesLargerThanTheStagingBuffer) {
@@ -939,6 +1137,149 @@ TEST_P(KVEngineCartesianTest,
   const auto* floats = reinterpret_cast<const float*>(value.data());
   for (int64_t col = 0; col < kDim; ++col) {
     EXPECT_FLOAT_EQ(floats[col], -7.0f);
+  }
+}
+
+TEST_P(KVEngineCartesianTest,
+       ApplySgdUpdateFlatConcurrentMissesPublishOneEntry) {
+  if (value_type_ != "DRAM_VALUE_STORE") {
+    GTEST_SKIP() << "Direct flat SGD update requires DRAM_VALUE_STORE";
+  }
+
+  constexpr int64_t kDim = 32;
+  constexpr int kThreads = 8;
+  constexpr int kRounds  = 20;
+  constexpr float kLr    = 0.01f;
+  constexpr float kGrad  = 1.0f;
+  std::vector<uint64_t> keys;
+  for (uint64_t i = 0; i < 32; ++i) {
+    keys.push_back(9000 + i);
+  }
+  std::vector<float> grads(keys.size() * kDim, kGrad);
+  std::atomic<int> failures{0};
+
+  // All writers start from an empty index and race to publish the same rows.
+  // Two publishers would create a second index entry, leak a value row, and
+  // drop one batch of gradients.
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&]() {
+      for (int round = 0; round < kRounds; ++round) {
+        if (!kv_engine_->ApplySgdUpdateFlat(
+                base::ConstArray<uint64_t>(keys),
+                grads.data(),
+                static_cast<int64_t>(keys.size()),
+                kDim,
+                kLr,
+                0,
+                0)) {
+          ++failures;
+          return;
+        }
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  ASSERT_EQ(failures.load(), 0);
+
+  const float expected = -kLr * kGrad * static_cast<float>(kThreads * kRounds);
+  for (uint64_t key : keys) {
+    std::string value;
+    kv_engine_->Get(key, value, 0);
+    ASSERT_EQ(value.size(), sizeof(float) * kDim) << "key " << key;
+    const auto* floats = reinterpret_cast<const float*>(value.data());
+    for (int64_t col = 0; col < kDim; ++col) {
+      EXPECT_NEAR(floats[col], expected, 1e-4f) << "key " << key;
+    }
+  }
+
+  // clear() removes one entry per tracked key. A duplicated entry would
+  // survive and keep reporting the key as present.
+  kv_engine_->clear();
+  for (uint64_t key : keys) {
+    EXPECT_FALSE(kv_engine_->Exists(key, 0)) << "key " << key;
+  }
+}
+
+TEST_P(KVEngineCartesianTest, IndexedBulkLoadSerializesWithMissInsert) {
+  if (value_type_ != "DRAM_VALUE_STORE") {
+    GTEST_SKIP() << "Direct flat SGD update requires DRAM_VALUE_STORE";
+  }
+
+  // Indexed bulk load writes an 8-byte row index followed by the embedding, so
+  // 30 floats fill the configured 128-byte row exactly.
+  constexpr int64_t kDim = 30;
+  constexpr int kKeys    = 16;
+  constexpr int kRounds  = 50;
+  constexpr float kLr    = 0.01f;
+  std::vector<uint64_t> all_keys;
+  all_keys.reserve(static_cast<size_t>(kKeys * kRounds));
+  std::atomic<int> failures{0};
+
+  for (int round = 0; round < kRounds; ++round) {
+    std::vector<uint64_t> keys(static_cast<size_t>(kKeys));
+    for (int i = 0; i < kKeys; ++i) {
+      keys[static_cast<size_t>(i)] =
+          20000 + static_cast<uint64_t>(round * kKeys + i);
+    }
+    all_keys.insert(all_keys.end(), keys.begin(), keys.end());
+
+    std::vector<int64_t> row_indices(static_cast<size_t>(kKeys));
+    for (int i = 0; i < kKeys; ++i) {
+      row_indices[static_cast<size_t>(i)] = i;
+    }
+    std::vector<float> values(static_cast<size_t>(kKeys * kDim), 3.0f);
+    std::vector<float> grads(static_cast<size_t>(kKeys * kDim), 1.0f);
+    std::atomic<bool> start{false};
+
+    // The SGD path checks for a missing key and then publishes it. If the bulk
+    // load lands the same key in that window, the known-absent insert would
+    // claim a second index entry; both writers must take the engine write lock.
+    std::thread bulk([&]() {
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      if (!kv_engine_->BulkLoadIndexedFloatRange(
+              base::ConstArray<uint64_t>(keys),
+              row_indices.data(),
+              values.data(),
+              kKeys,
+              kDim,
+              0)) {
+        ++failures;
+      }
+    });
+    std::thread sgd([&]() {
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      if (!kv_engine_->ApplySgdUpdateFlat(
+              base::ConstArray<uint64_t>(keys),
+              grads.data(),
+              kKeys,
+              kDim,
+              kLr,
+              0,
+              0)) {
+        ++failures;
+      }
+    });
+    start.store(true, std::memory_order_release);
+    bulk.join();
+    sgd.join();
+    ASSERT_EQ(failures.load(), 0) << "round " << round;
+  }
+
+  for (uint64_t key : all_keys) {
+    EXPECT_TRUE(kv_engine_->Exists(key, 0)) << "key " << key;
+  }
+  // A duplicated index entry would survive clear() and keep the key present.
+  kv_engine_->clear();
+  for (uint64_t key : all_keys) {
+    EXPECT_FALSE(kv_engine_->Exists(key, 0)) << "key " << key;
   }
 }
 
@@ -1774,6 +2115,142 @@ TEST(KVEngineCompositeConfigTest, DramValueStoreAcceptsDevShmPath) {
          {{"type", "PERSIST_LOOP_SLAB"}, {"capacity_bytes", 1024 * 128}}}}}};
 
   EXPECT_NO_THROW(CreateCompositeEngine(cfg));
+}
+
+TEST(KVEngineTableValueSizeTest, RegisteredTagBoundsReadsAndWrites) {
+  const std::string test_dir =
+      "/dev/shm/test_kv_table_value_size_" + std::to_string(getpid());
+  std::filesystem::remove_all(test_dir);
+  std::filesystem::create_directories(test_dir);
+
+  BaseKVConfig config;
+  config.num_threads_ = 2;
+  config.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 1024},
+      {"index", {{"type", "DRAM_UNORDERED_MAP"}}},
+      {"value",
+       {{"type", "DRAM_VALUE_STORE"},
+        {"path", test_dir + "/value"},
+        {"dram_allocator",
+         {{"type", "R2_SLAB"}, {"capacity_bytes", 64ULL << 20}}}}}};
+  std::unique_ptr<BaseKV> engine = CreateCompositeEngine(config);
+  ASSERT_NE(engine, nullptr);
+
+  constexpr size_t kDim       = 10;
+  constexpr uint8_t kTableTag = 7;
+  constexpr uint8_t kShortTag = 9;
+  constexpr uint8_t kPlainTag = 11;
+  const auto tagged_key       = [](uint8_t tag, uint64_t key) {
+    return (static_cast<uint64_t>(tag) << 56) | key;
+  };
+
+  engine->RegisterTableValueSize(kTableTag, kDim * sizeof(float));
+  std::vector<float> row(kDim);
+  for (size_t i = 0; i < kDim; ++i) {
+    row[i] = static_cast<float>(i + 1);
+  }
+  const uint64_t key = tagged_key(kTableTag, 1);
+  engine->Put(key,
+              std::string_view(reinterpret_cast<const char*>(row.data()),
+                               row.size() * sizeof(float)),
+              0);
+
+  // A 40 B row lands in jemalloc's 48 B size class; reads must report the
+  // registered 40 B table length, not the slot capacity.
+  std::string stored;
+  engine->Get(key, stored, 0);
+  ASSERT_EQ(stored.size(), kDim * sizeof(float));
+  EXPECT_EQ(std::memcmp(stored.data(), row.data(), stored.size()), 0);
+
+  std::vector<uint64_t> keys{key};
+  std::vector<base::ConstArray<float>> slices;
+  engine->BatchGet(base::ConstArray<uint64_t>(keys), &slices, 0);
+  ASSERT_EQ(slices.size(), 1u);
+  ASSERT_EQ(slices[0].Size(), static_cast<int>(kDim));
+  EXPECT_EQ(std::memcmp(slices[0].Data(), row.data(), stored.size()), 0);
+
+  std::vector<float> flat(kDim, 0.0f);
+  ASSERT_TRUE(engine->BatchGetFlat(
+      base::ConstArray<uint64_t>(keys), flat.data(), 1, kDim, 0));
+  EXPECT_EQ(std::memcmp(flat.data(), row.data(), stored.size()), 0);
+
+  std::vector<float> wrong_dim(kDim + 2, 0.0f);
+  EXPECT_FALSE(engine->BatchGetFlat(
+      base::ConstArray<uint64_t>(keys), wrong_dim.data(), 1, kDim + 2, 0));
+
+  EXPECT_THROW(engine->Put(key, std::string(kDim * sizeof(float) - 4, '\0'), 0),
+               std::invalid_argument);
+  EXPECT_THROW(engine->RegisterTableValueSize(12, 41), std::invalid_argument);
+
+  // A slot smaller than the registered table length is a contract violation.
+  const uint64_t short_key = tagged_key(kShortTag, 2);
+  engine->Put(short_key, std::string(40, '\x1'), 0);
+  engine->RegisterTableValueSize(kShortTag, 96);
+  EXPECT_THROW(engine->Get(short_key, stored, 0), std::runtime_error);
+
+  engine->RegisterTableValueSize(13, 40);
+  EXPECT_THROW(engine->RegisterTableValueSize(13, 44), std::invalid_argument);
+
+  // Tags without a registered length keep the previous capacity semantics.
+  const uint64_t plain_key = tagged_key(kPlainTag, 3);
+  engine->Put(plain_key, std::string(40, '\0'), 0);
+  engine->Get(plain_key, stored, 0);
+  EXPECT_EQ(stored.size(), 48u);
+
+  engine.reset();
+  std::filesystem::remove_all(test_dir);
+}
+
+TEST(KVEngineTableValueSizeTest,
+     RowWiseAdaGradUpdatesNonSizeClassRowsOnR2Slab) {
+  const std::string test_dir =
+      "/dev/shm/test_kv_table_rowwise_" + std::to_string(getpid());
+  std::filesystem::remove_all(test_dir);
+  std::filesystem::create_directories(test_dir);
+
+  BaseKVConfig config;
+  config.num_threads_ = 2;
+  config.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 1024},
+      {"index", {{"type", "DRAM_UNORDERED_MAP"}}},
+      {"value",
+       {{"type", "DRAM_VALUE_STORE"},
+        {"path", test_dir + "/value"},
+        {"dram_allocator",
+         {{"type", "R2_SLAB"}, {"capacity_bytes", 64ULL << 20}}}}}};
+  std::unique_ptr<BaseKV> engine = CreateCompositeEngine(config);
+  ASSERT_NE(engine, nullptr);
+
+  // dim 10 stores 40 B rows, which jemalloc rounds to a 48 B slot; the scalar
+  // row-wise accumulator lands in a 16 B slot for its 4 B value. Before the
+  // table-length contract both reads came back wider than the table width.
+  RowWiseAdaGrad optimizer(0.1f, 1e-8f);
+  const int tag =
+      optimizer.Init({"table"}, EmbeddingTableConfig{8, 10, 3}, engine.get());
+  ASSERT_EQ(tag, 6); // RowWise keeps parameter and accumulator per table.
+
+  const uint64_t key = (static_cast<uint64_t>(tag) << 56) | 1;
+  std::vector<float> grads(10, 0.5f);
+  ParameterCompressor compressor;
+  ParameterPack pack(key, 10, grads.data());
+  compressor.AddItem(pack, nullptr);
+  std::string block;
+  compressor.ToBlock(&block);
+  const auto* reader =
+      reinterpret_cast<const ParameterCompressReader*>(block.data());
+  ASSERT_TRUE(reader->Valid(static_cast<int>(block.size())));
+
+  EXPECT_NO_THROW(optimizer.Update("table", reader, 0));
+  EXPECT_NO_THROW(optimizer.Update("table", reader, 0));
+
+  std::string value;
+  engine->Get(key, value, 0);
+  EXPECT_EQ(value.size(), 10 * sizeof(float));
+
+  engine.reset();
+  std::filesystem::remove_all(test_dir);
 }
 
 TEST(KVEngineFlatReadTest, DramRowsReportMissingPositions) {

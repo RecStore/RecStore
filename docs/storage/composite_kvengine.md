@@ -31,7 +31,7 @@ graph TD
 
 **写路径**：`ValueStore::AllocAndWrite` → `Index::Put`（得到旧 handle）→ 退休旧版本。默认沿用 `ValueStore::Retire`；启用顶层 `read_epochs=true` 后，复制读取持有 epoch，后台线程等待读者退出后释放旧槽位。`read_epoch_retire_limit_rows` 限制待回收行数，写入在获取发布锁前等待回收；`DrainBackgroundWork` 排空并传播后台异常。此模式不提供借用行指针、RDMA backing 或静态原地 SGD，调用方须使用复制读取和 COW 更新。HPS 默认启用该模式，也可通过 `HpsRecStoreBackendParams::read_epochs` 关闭。
 
-**读路径**：`Index::Get` / `BatchGet` → `DirectPtr` 或 `Read` / `BatchRead`。
+**读路径**：`Index::Get` / `BatchGet` → `DirectPtr` 或 `Read` / `BatchRead`。`BatchGet` 的返回视图要么是调用线程 `thread_local` 的复制缓冲，要么是槽位上的零拷贝视图，两者都不能跨调用保留；契约见 [basekv.md](./basekv.md) 的 `BatchGet` 输出缓冲生命周期一节。
 
 `BatchPut` 合并同一批次内的重复 key，以最后一次赋值为准，仍通过批量分配与写入路径发布。`BatchGetFlat` 可通过调用者提供的 `found` 数组区分缺失 key 与全零值；HPS 在行宽、步长和对齐匹配时直接写入平坦输出，其余情况保留逐行复制路径。缺失回调在释放内部读锁后执行，允许回调重新进入后端。
 
@@ -92,6 +92,15 @@ SSD 索引创建 `IOBackend` 前的配置映射：
 | `index.io.base_offset_bytes / PAGE_SIZE` | `page_id_offset` |
 
 实践上 SSD 索引常与 `SSD_VALUE_STORE` 联调（见 `test_kvengine` 笛卡尔用例对 SSD 组合的 skip 规则）；DRAM 索引与三种 value store 均可组合。
+
+### CCEH 的两个硬限制
+
+`SsdExtendibleHashIndex`（CCEH）目前没有页回收路径，于是两件事与 DRAM 索引不同：
+
+- **删除永远不可用。** `Index::Delete` 返回 `DeleteStatus::kUnsupported`（不是 `kNotFound`），`KVEngineComposite` 据此跳过逐 key 扫描、记一条 `event=delete_unsupported` 日志并让 row 留在原地；`BatchDelete` 返回 0，`clear()` 不会清空表，value slot 也不会回收。`Index::SupportsDelete()` 是给调用方的前置查询。
+- **目录有容量上限。** 目录每翻倍一次才扩容：`kMaxDirectoryPages = 510` 允许 510 个目录页，depth 17 用 256 页，再翻倍到 depth 18 需要 512 页，超限。所以最后一个可用深度是 17：131072 个 segment × 255 slot ≈ **33.4M keys**（`510 × 512 = 261120` 的数组名义上限靠翻倍到不了）。超过上限的 `Put` 会抛 `std::runtime_error` 并把 `CCEH::ExpansionLimitHits()` 加一；`KVEngineComposite` 捕获后释放为这次写分配的 value slot 再抛出，调用方看到失败，不会出现"写成功但行丢了"。
+
+测试可以用 `RECSTORE_CCEH_MAX_DEPTH`（只在 CCEH 构造时读取一次，上限仍是 17）把目录压到浅层，在几千次插入内触到上限。
 
 ---
 
@@ -163,6 +172,19 @@ SSD 索引创建 `IOBackend` 前的配置映射：
 `[8+32, 8+64, 8+80, 8+128, 8+272, 8+512, 8+1024]`，其中 `8 + dim*4` 两档服务 dim 20 / dim 68 的行，
 避免被抬到 136 / 520。类表最大档决定可支持的 value 尺寸上限（默认 1024 字节），更宽的行需要显式列进
 `size_classes`。其他 DRAM 分配器没有注册带 `size_classes` 的工厂，配置该字段会抛 `std::invalid_argument`。
+
+### Value 长度按表固定
+
+`ValueStore::SlotCapacity` 是槽容量，不是写入长度：`R2_SLAB` 直接返回 jemalloc 的可用尺寸档，
+40 字节的行会读到 48 字节（#449）。
+
+表的所有者让引擎知道真实长度：`SparseTensor::init` 为每个 tensor tag 调用
+`BaseKV::RegisterTableValueSize(tag, shape[1] * sizeof(float))`，`tag` 即键高 8 位。
+`KVEngineComposite` 据此在 `Get`、`BatchGet`、`BatchGetFlat` 与 `ReadValueByHandle` 中只返回注册长度；
+槽容量小于注册长度、或写入字节数与注册长度不一致时抛错（`std::runtime_error` /
+`std::invalid_argument`）。没有注册的 tag（独立 KV 用法、基准测试）保持旧行为，长度仍取槽容量。
+
+因此默认 DRAM 分配器不需要在 value 前存长度头，也不会因 `+8` 字节头把 2 的幂次维度抬进下一个 jemalloc 档。
 
 ---
 
