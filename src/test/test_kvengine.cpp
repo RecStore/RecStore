@@ -1368,6 +1368,105 @@ TEST_P(KVEngineCartesianTest, BatchGetRepeatedKeysKeepsConsistentValues) {
   }
 }
 
+// #401: a BatchGet view is only guaranteed until the next BatchGet on the
+// same thread. Another thread's call must not disturb views this thread
+// already holds, and callers must copy before reusing the outer vector.
+TEST_P(KVEngineCartesianTest, BatchGetViewsAreThreadLocalPerCall) {
+  constexpr int kFloatsPerRow = 32;
+  const std::vector<uint64_t> held_keys  = {8201, 8202};
+  const std::vector<uint64_t> other_keys = {8203, 8204};
+  const std::vector<uint64_t> all_keys   = {8201, 8202, 8203, 8204};
+
+  auto make_row = [](int seed) {
+    std::vector<float> row(kFloatsPerRow);
+    for (int col = 0; col < kFloatsPerRow; ++col) {
+      row[static_cast<size_t>(col)] =
+          static_cast<float>(seed * 100 + col);
+    }
+    return row;
+  };
+  auto put_rows = [&](const std::vector<uint64_t>& keys,
+                      const std::vector<std::vector<float>>& rows) {
+    std::vector<base::ConstArray<float>> slices;
+    slices.reserve(rows.size());
+    for (const auto& row : rows) {
+      slices.emplace_back(row.data(), static_cast<int>(row.size()));
+    }
+    kv_engine_->BatchPut(
+        base::ConstArray<uint64_t>(keys.data(), keys.size()), &slices, 0);
+  };
+
+  const std::vector<std::vector<float>> initial_rows = {
+      make_row(1), make_row(2), make_row(3), make_row(4)};
+  put_rows(all_keys, initial_rows);
+
+  std::vector<base::ConstArray<float>> held;
+  kv_engine_->BatchGet(
+      base::ConstArray<uint64_t>(held_keys.data(), held_keys.size()),
+      &held,
+      0);
+  ASSERT_EQ(held.size(), held_keys.size());
+
+  // Copy before the next same-thread call; these copies must stay intact.
+  std::vector<std::vector<float>> owned_first;
+  owned_first.reserve(held.size());
+  for (const auto& view : held) {
+    owned_first.emplace_back(view.Data(), view.Data() + view.Size());
+  }
+
+  std::vector<std::vector<float>> worker_rows;
+  std::thread worker([&]() {
+    std::vector<base::ConstArray<float>> other;
+    kv_engine_->BatchGet(
+        base::ConstArray<uint64_t>(other_keys.data(), other_keys.size()),
+        &other,
+        0);
+    EXPECT_EQ(other.size(), other_keys.size());
+    for (const auto& view : other) {
+      worker_rows.emplace_back(view.Data(), view.Data() + view.Size());
+    }
+  });
+  worker.join();
+  ASSERT_EQ(worker_rows.size(), other_keys.size());
+
+  // Another thread's BatchGet must not invalidate views held on this thread.
+  for (size_t i = 0; i < held_keys.size(); ++i) {
+    const auto& expected = initial_rows[i];
+    ASSERT_EQ(held[i].Size(), static_cast<int>(expected.size()));
+    for (int col = 0; col < held[i].Size(); ++col) {
+      EXPECT_FLOAT_EQ(held[i][col], expected[static_cast<size_t>(col)])
+          << "key=" << held_keys[i] << " col=" << col;
+    }
+  }
+
+  // A same-thread BatchGet reusing the outer vector returns the new values.
+  const std::vector<std::vector<float>> updated_rows = {make_row(5),
+                                                        make_row(6)};
+  put_rows(held_keys, updated_rows);
+  kv_engine_->BatchGet(
+      base::ConstArray<uint64_t>(held_keys.data(), held_keys.size()),
+      &held,
+      0);
+  ASSERT_EQ(held.size(), held_keys.size());
+  for (size_t i = 0; i < held_keys.size(); ++i) {
+    const auto& expected = updated_rows[i];
+    ASSERT_EQ(held[i].Size(), static_cast<int>(expected.size()));
+    for (int col = 0; col < held[i].Size(); ++col) {
+      EXPECT_FLOAT_EQ(held[i][col], expected[static_cast<size_t>(col)])
+          << "key=" << held_keys[i] << " col=" << col;
+    }
+  }
+
+  // The snapshot copied before the second call still holds the old rows.
+  for (size_t i = 0; i < owned_first.size(); ++i) {
+    ASSERT_EQ(owned_first[i].size(), initial_rows[i].size());
+    for (size_t col = 0; col < owned_first[i].size(); ++col) {
+      EXPECT_FLOAT_EQ(owned_first[i][col], initial_rows[i][col])
+          << "key=" << held_keys[i] << " col=" << col;
+    }
+  }
+}
+
 TEST_P(KVEngineCartesianTest, BulkLoadThenGetAndBatchGet) {
   constexpr int kRows         = 8;
   constexpr int kFloatsPerRow = 32;
