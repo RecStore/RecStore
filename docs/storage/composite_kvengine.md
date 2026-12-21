@@ -164,6 +164,19 @@ SSD 索引创建 `IOBackend` 前的配置映射：
 避免被抬到 136 / 520。类表最大档决定可支持的 value 尺寸上限（默认 1024 字节），更宽的行需要显式列进
 `size_classes`。其他 DRAM 分配器没有注册带 `size_classes` 的工厂，配置该字段会抛 `std::invalid_argument`。
 
+### Value 长度按表固定
+
+`ValueStore::SlotCapacity` 是槽容量，不是写入长度：`R2_SLAB` 直接返回 jemalloc 的可用尺寸档，
+40 字节的行会读到 48 字节（#449）。
+
+表的所有者让引擎知道真实长度：`SparseTensor::init` 为每个 tensor tag 调用
+`BaseKV::RegisterTableValueSize(tag, shape[1] * sizeof(float))`，`tag` 即键高 8 位。
+`KVEngineComposite` 据此在 `Get`、`BatchGet`、`BatchGetFlat` 与 `ReadValueByHandle` 中只返回注册长度；
+槽容量小于注册长度、或写入字节数与注册长度不一致时抛错（`std::runtime_error` /
+`std::invalid_argument`）。没有注册的 tag（独立 KV 用法、基准测试）保持旧行为，长度仍取槽容量。
+
+因此默认 DRAM 分配器不需要在 value 前存长度头，也不会因 `+8` 字节头把 2 的幂次维度抬进下一个 jemalloc 档。
+
 ---
 
 ## SSD Allocator（`value.ssd_allocator.type`）
