@@ -1372,7 +1372,7 @@ TEST_P(KVEngineCartesianTest, BatchGetRepeatedKeysKeepsConsistentValues) {
 // same thread. Another thread's call must not disturb views this thread
 // already holds, and callers must copy before reusing the outer vector.
 TEST_P(KVEngineCartesianTest, BatchGetViewsAreThreadLocalPerCall) {
-  constexpr int kFloatsPerRow = 32;
+  constexpr int kFloatsPerRow            = 32;
   const std::vector<uint64_t> held_keys  = {8201, 8202};
   const std::vector<uint64_t> other_keys = {8203, 8204};
   const std::vector<uint64_t> all_keys   = {8201, 8202, 8203, 8204};
@@ -1380,8 +1380,7 @@ TEST_P(KVEngineCartesianTest, BatchGetViewsAreThreadLocalPerCall) {
   auto make_row = [](int seed) {
     std::vector<float> row(kFloatsPerRow);
     for (int col = 0; col < kFloatsPerRow; ++col) {
-      row[static_cast<size_t>(col)] =
-          static_cast<float>(seed * 100 + col);
+      row[static_cast<size_t>(col)] = static_cast<float>(seed * 100 + col);
     }
     return row;
   };
@@ -1402,9 +1401,7 @@ TEST_P(KVEngineCartesianTest, BatchGetViewsAreThreadLocalPerCall) {
 
   std::vector<base::ConstArray<float>> held;
   kv_engine_->BatchGet(
-      base::ConstArray<uint64_t>(held_keys.data(), held_keys.size()),
-      &held,
-      0);
+      base::ConstArray<uint64_t>(held_keys.data(), held_keys.size()), &held, 0);
   ASSERT_EQ(held.size(), held_keys.size());
 
   // Copy before the next same-thread call; these copies must stay intact.
@@ -1440,13 +1437,11 @@ TEST_P(KVEngineCartesianTest, BatchGetViewsAreThreadLocalPerCall) {
   }
 
   // A same-thread BatchGet reusing the outer vector returns the new values.
-  const std::vector<std::vector<float>> updated_rows = {make_row(5),
-                                                        make_row(6)};
+  const std::vector<std::vector<float>> updated_rows = {
+      make_row(5), make_row(6)};
   put_rows(held_keys, updated_rows);
   kv_engine_->BatchGet(
-      base::ConstArray<uint64_t>(held_keys.data(), held_keys.size()),
-      &held,
-      0);
+      base::ConstArray<uint64_t>(held_keys.data(), held_keys.size()), &held, 0);
   ASSERT_EQ(held.size(), held_keys.size());
   for (size_t i = 0; i < held_keys.size(); ++i) {
     const auto& expected = updated_rows[i];
