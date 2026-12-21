@@ -1380,10 +1380,27 @@
   <a href="#33" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3.3 重试：四层，只有一层是真重试
+        3.3 重试：四层，只有请求层会重放幂等请求
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="3.3 重试：四层，只有请求层会重放幂等请求">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#_2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        请求级重试的范围
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
         
@@ -3223,10 +3240,27 @@
   <a href="#33" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3.3 重试：四层，只有一层是真重试
+        3.3 重试：四层，只有请求层会重放幂等请求
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="3.3 重试：四层，只有请求层会重放幂等请求">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#_2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        请求级重试的范围
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
         
@@ -3623,7 +3657,7 @@ client 与 server 必须同版本部署。</p>
 <li><strong>只要 slot 内存可能仍被对端引用，就报废整条 lane。</strong> 等待超时、drain 超时、CQE 错误
    都属此类。代价是丢一条 lane，收益是绝不出现"两个请求的 payload 混在一起"这种静默错误。</li>
 <li><strong>服务端业务错误不涉及 lane。</strong> <code>RpcStatus</code> 走 status word，是正常响应；
-   重试一次大概率还是同一个错误码，所以传输层不做任何重试。</li>
+   重试一次大概率还是同一个错误码，所以请求层也不重试这类错误（见 3.3）。</li>
 </ol>
 <h4 id="_1">三种没有设备层信号的失败<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h4>
 <p>RDMA RC 只在<strong>有 WR 在飞</strong>时才通过 ACK 超时暴露链路问题。因此：</p>
@@ -3636,7 +3670,7 @@ client 与 server 必须同版本部署。</p>
 </ul>
 <p>前两种只能靠节点层心跳（<code>dead</code> 阈值默认 9 s）或等待超时兜住——这是"设备层 + 节点层"
 两条检测通道必须同时在的原因。</p>
-<h3 id="33">3.3 重试：四层，只有一层是真重试<a class="headerlink" href="#33" title="Permanent link">&para;</a></h3>
+<h3 id="33">3.3 重试：四层，只有请求层会重放幂等请求<a class="headerlink" href="#33" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
 <tr>
@@ -3671,10 +3705,10 @@ client 与 server 必须同版本部署。</p>
 </tr>
 <tr>
 <td>请求</td>
-<td><strong>不存在</strong></td>
-<td>—</td>
-<td>可见（异常）</td>
-<td>—</td>
+<td>释放 <code>io_mu_</code>、重新取 lane/slot 后整批重发</td>
+<td>幂等同步 GET/PUT</td>
+<td>可见（warning <code>event=op_retry</code>）</td>
+<td><code>--rdma-op-retry-max-attempts=2</code>、<code>--rdma-op-retry-backoff-ms=800</code></td>
 </tr>
 </tbody>
 </table>
@@ -3686,14 +3720,54 @@ client 与 server 必须同版本部署。</p>
   成功恢复后也保留累计次数。</li>
 <li><strong>握手以对端 generation 增大为成功条件。</strong> 两侧独立计数，失败握手引起的 generation 增长
   不会导致下一次握手误判成功。</li>
-<li><strong>重建后，被中断的请求以失败结束，由上层决定是否整批重试。</strong> 此时无法确定请求是否已被
-  服务端执行。<code>UPDATE</code> 会通过 optimizer 应用梯度，重复执行会改变结果，因此传输层不自动重放请求。</li>
+<li><strong>重建后，被中断的请求以失败结束。</strong> 此时无法确定请求是否已被服务端执行：同步 GET/PUT 由适配层按本节末尾的请求级重试整批重发，UPDATE 与异步 prefetch 交给上层决定。</li>
 <li><strong><code>num_os_clients &gt; 1</code> 拒绝重建。</strong> 服务端一条 lane 的 CQ 上挂着多个 client 进程的 QP，
   reset 后无法安全 drain，两端都保持终态置脏并记一次 warning。</li>
 </ul>
-<p>请求级重试当前不存在：<code>ShardUnreachableError</code> 会一路冒到调用方，多 shard batch 里任一 shard
-失败即整批失败，由上层整批重试。异常里只有拼好的文本，没有结构化的 shard / lane 字段，
-因此上层还不能只重试失败的那个 shard。</p>
+<h4 id="_2">请求级重试的范围<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h4>
+<p><code>RDMAPSClientAdapter</code> 对<strong>同步、幂等</strong>的请求做整批重试，默认重试 2 次（加上首次共 3 次尝试，
+<code>--rdma-op-retry-max-attempts</code> 设 0 关闭），退避从 <code>--rdma-op-retry-backoff-ms</code>（默认 800 ms）
+起逐次翻倍、上限 2 s，每次重试打一条 <code>event=op_retry</code> 的 warning：</p>
+<table>
+<thead>
+<tr>
+<th>路径</th>
+<th>是否重试</th>
+<th>原因</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>GetParameter</code>（含 GET+found）</td>
+<td>是</td>
+<td>读幂等，重发只覆盖调用方的输出 buffer</td>
+</tr>
+<tr>
+<td><code>PutParameter</code></td>
+<td>是</td>
+<td>整行覆盖、payload 不变，重放收敛</td>
+</tr>
+<tr>
+<td><code>UPDATE</code> / <code>SparseGradientCommit</code></td>
+<td>否</td>
+<td>optimizer 会再次应用梯度，重复执行改变结果</td>
+</tr>
+<tr>
+<td>异步 prefetch（<code>async_stream</code>）</td>
+<td>否</td>
+<td>提交后由调用方按 rpc_id 收割，适配层没有重放点</td>
+</tr>
+</tbody>
+</table>
+<p>触发条件是<strong>只重试 <code>ShardUnreachableError</code></strong>：节点层 <code>dead</code> 裁决、peer 侧 CQ 完成错误（retry
+用尽 / flush）、lane 已 retire、等待期间 lane 被重建、没有可用 lane，以及服务端以
+<code>RpcStatus::kLaneUnhealthy</code>（-7）报告 lane 故障（客户端会将其转成 <code>ShardUnreachableError</code>）。
+以下都不重试，直接抛给调用方：参数与容量校验失败、<code>RawVerbsCompletionException</code> 里的本地错误与
+<code>peer_rejected</code>、drain 时的 <code>RcTrackedCompletionTimeout</code>、普通等待超时（<code>RC write RPC wait
+timeout</code>，它只把 lane 置脏），以及服务端其余 <code>RpcStatus</code> 业务错误（-1..-6）。</p>
+<p>重试前会释放 <code>io_mu_</code> 并重新 <code>DrainBatchSlots</code> 租 lane/slot，因此退避睡眠期间同一进程的其他训练
+线程可以继续提交；但<strong>一次重试仍以整批为单位</strong>——多 shard batch 里任一 shard 失败就是整批重发，
+异常里只有拼好的文本、没有结构化的 shard / lane 字段，所以还不能只重试失败的那个 shard。</p>
 <h3 id="34">3.4 故障时延与恢复包线<a class="headerlink" href="#34" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -3852,6 +3926,14 @@ CQE；<strong>等到接近等待超时</strong>说明收割与慢路径都被关
 <tr>
 <td><code>--rdma-lane-rebuild-cooldown-ms</code></td>
 <td>同一 lane 两次重建尝试的最小间隔；默认 <code>1000</code></td>
+</tr>
+<tr>
+<td><code>--rdma-op-retry-max-attempts</code></td>
+<td>幂等同步 GET/PUT 遇到 <code>ShardUnreachableError</code> 后的重试次数；默认 <code>2</code>，<code>0</code> 关闭；UPDATE 与异步路径不重试</td>
+</tr>
+<tr>
+<td><code>--rdma-op-retry-backoff-ms</code></td>
+<td>上述重试的首次退避；默认 <code>800 ms</code>，逐次翻倍、上限 <code>2000 ms</code></td>
 </tr>
 <tr>
 <td><code>--rdma-get-response-mode</code></td>

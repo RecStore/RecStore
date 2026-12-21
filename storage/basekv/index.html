@@ -2722,6 +2722,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="接口语义">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#batchget" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        BatchGet 输出缓冲的生命周期
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -2939,6 +2956,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="接口语义">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#batchget" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        BatchGet 输出缓冲的生命周期
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -3072,7 +3106,7 @@
 </tr>
 <tr>
 <td><code>BatchGet</code></td>
-<td>未命中项为空的 <code>ConstArray&lt;float&gt;</code>；DRAM 可能返回底层内存视图，<strong>不得跨调用长期持有</strong></td>
+<td>恰好 <code>keys.Size()</code> 项、顺序与输入一致；未命中为空 <code>ConstArray&lt;float&gt;</code>（size 0）。返回视图由引擎持有、寿命不超过本次调用，见下节</td>
 </tr>
 <tr>
 <td><code>Put</code> / <code>BatchPut</code></td>
@@ -3092,6 +3126,14 @@
 </tr>
 </tbody>
 </table>
+<h3 id="batchget"><code>BatchGet</code> 输出缓冲的生命周期<a class="headerlink" href="#batchget" title="Permanent link">&para;</a></h3>
+<p><code>values</code> 这个外层 vector 由调用方持有，引擎负责 resize/clear 并按输入顺序写满。元素指向的内存<strong>不属于调用方</strong>，可能来自两处：</p>
+<ul>
+<li><strong>调用线程的 <code>thread_local</code> 复制缓冲。</strong> <code>KVEngineComposite</code> 在 <code>read_epochs=true</code>、online 路径，或 <code>DirectPtr</code> 不可用而走 <code>BatchRead</code> 时把行拷进 <code>buffers</code>；同一线程下一次 <code>BatchGet</code> 会先 <code>clear()</code> 再 <code>resize()</code> 这批缓冲，之前拿到的 <code>ConstArray&lt;float&gt;</code> 立刻悬垂（不是别名，是释放后重用）。</li>
+<li><strong>value store 槽位或共享内存。</strong> 无 online store、无 read epoch 且 <code>DirectPtr</code> 可用时走零拷贝，<code>KVEnginePetKV</code> 也直接返回共享内存视图；并发的 <code>Put</code>/<code>UPDATE</code>、淘汰或 <code>clear()</code> 覆盖该槽位后同样失效。</li>
+</ul>
+<p>因此契约只有一条：<strong>返回的视图只在本次调用内有效</strong>。需要跨调用保留就先拷贝成自己的 <code>std::vector&lt;float&gt;</code> 或张量，不要缓存 <code>ConstArray&lt;float&gt;</code> 里的指针。外层 <code>values</code> 可以跨调用复用（内容每次被覆盖）；缓冲按线程归属而不是按 <code>tid</code>。视图是只读的，调用方不得通过它写入。</p>
+<p>已知偏差：<code>KVEnginePetKV</code> 的 <code>BatchGet</code> 在 <code>prefetch_method=1</code> 时对未命中走 <code>CHECK_NE(read_data.size, 0)</code>，会 abort 而不是按契约返回空项（<code>src/storage/nvm/pet_kv/pet_kv.h</code>）；默认 <code>prefetch_method=0</code> 只在 <code>RPC_DEBUG</code> 下 CHECK，Release 下返回空项。</p>
 <h2 id="_2">配置与创建<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>
 <p><code>BaseKVConfig</code> 含 <code>num_threads_</code> 与 <code>json_config_</code>（即 <code>cache_ps.base_kv_config</code> 对象）。</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="k">auto</span><span class="w"> </span><span class="n">resolved</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">base</span><span class="o">::</span><span class="n">ResolveEngine</span><span class="p">(</span><span class="n">kv_config</span><span class="p">);</span>
