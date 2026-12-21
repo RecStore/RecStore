@@ -36,12 +36,12 @@ class BaseKV {
 
 `values` 这个外层 vector 由调用方持有，引擎负责 resize/clear 并按输入顺序写满。元素指向的内存**不属于调用方**，可能来自两处：
 
-- **调用线程的 `thread_local` 复制缓冲。** `KVEngineComposite` 在 `read_epochs=true` 或 tiered/online 路径下把行拷进 `buffers`；同一线程下一次 `BatchGet` 会先 `clear()` 再 `resize()` 这批缓冲，之前拿到的 `ConstArray<float>` 立刻悬垂（不是别名，是释放后重用）。
-- **value store 槽位或共享内存。** 无 online store、无 read epoch 时走 `DirectPtr` 零拷贝，`KVEnginePetKV` 也直接返回共享内存视图；并发的 `Put`/`UPDATE`、淘汰或 `clear()` 覆盖该槽位后同样失效。
+- **调用线程的 `thread_local` 复制缓冲。** `KVEngineComposite` 在 `read_epochs=true`、online 路径，或 `DirectPtr` 不可用而走 `BatchRead` 时把行拷进 `buffers`；同一线程下一次 `BatchGet` 会先 `clear()` 再 `resize()` 这批缓冲，之前拿到的 `ConstArray<float>` 立刻悬垂（不是别名，是释放后重用）。
+- **value store 槽位或共享内存。** 无 online store、无 read epoch 且 `DirectPtr` 可用时走零拷贝，`KVEnginePetKV` 也直接返回共享内存视图；并发的 `Put`/`UPDATE`、淘汰或 `clear()` 覆盖该槽位后同样失效。
 
 因此契约只有一条：**返回的视图只在本次调用内有效**。需要跨调用保留就先拷贝成自己的 `std::vector<float>` 或张量，不要缓存 `ConstArray<float>` 里的指针。外层 `values` 可以跨调用复用（内容每次被覆盖）；缓冲按线程归属而不是按 `tid`。视图是只读的，调用方不得通过它写入。
 
-已知偏差：`KVEnginePetKV` 的 `BatchGet` 对未命中走 `CHECK_NE(read_data.size, 0)`，会 abort 而不是按契约返回空项（`src/storage/nvm/pet_kv/pet_kv.h`）。
+已知偏差：`KVEnginePetKV` 的 `BatchGet` 在 `prefetch_method=1` 时对未命中走 `CHECK_NE(read_data.size, 0)`，会 abort 而不是按契约返回空项（`src/storage/nvm/pet_kv/pet_kv.h`）；默认 `prefetch_method=0` 只在 `RPC_DEBUG` 下 CHECK，Release 下返回空项。
 
 ## 配置与创建
 

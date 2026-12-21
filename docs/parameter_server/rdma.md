@@ -188,7 +188,7 @@ lane 重建的几个稳定语义：
 
 #### 请求级重试的范围
 
-`RDMAPSClientAdapter` 对**同步、幂等**的请求做整批重试，默认最多 2 次（首次尝试 + 2 次重试，
+`RDMAPSClientAdapter` 对**同步、幂等**的请求做整批重试，默认重试 2 次（加上首次共 3 次尝试，
 `--rdma-op-retry-max-attempts` 设 0 关闭），退避从 `--rdma-op-retry-backoff-ms`（默认 800 ms）
 起逐次翻倍、上限 2 s，每次重试打一条 `event=op_retry` 的 warning：
 
@@ -200,9 +200,11 @@ lane 重建的几个稳定语义：
 | 异步 prefetch（`async_stream`） | 否 | 提交后由调用方按 rpc_id 收割，适配层没有重放点 |
 
 触发条件是**只重试 `ShardUnreachableError`**：节点层 `dead` 裁决、peer 侧 CQ 完成错误（retry
-用尽 / flush）、lane 已 retire、等待期间 lane 被重建、以及没有可用 lane。以下都不重试，直接抛给
-调用方：参数与容量校验失败、`RawVerbsCompletionException` 里的本地错误与 `peer_rejected`、
-普通等待超时（`RC write RPC wait timeout`，它只把 lane 置脏）、以及服务端 `RpcStatus` 业务错误。
+用尽 / flush）、lane 已 retire、等待期间 lane 被重建、没有可用 lane，以及服务端以
+`RpcStatus::kLaneUnhealthy`（-7）报告 lane 故障（客户端会将其转成 `ShardUnreachableError`）。
+以下都不重试，直接抛给调用方：参数与容量校验失败、`RawVerbsCompletionException` 里的本地错误与
+`peer_rejected`、drain 时的 `RcTrackedCompletionTimeout`、普通等待超时（`RC write RPC wait
+timeout`，它只把 lane 置脏），以及服务端其余 `RpcStatus` 业务错误（-1..-6）。
 
 重试前会释放 `io_mu_` 并重新 `DrainBatchSlots` 租 lane/slot，因此退避睡眠期间同一进程的其他训练
 线程可以继续提交；但**一次重试仍以整批为单位**——多 shard batch 里任一 shard 失败就是整批重发，
