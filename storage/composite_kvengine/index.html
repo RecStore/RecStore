@@ -25,7 +25,7 @@
       
       
       <link rel="icon" href="../../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -49,7 +49,7 @@
       
     
     
-    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -1468,6 +1468,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="DRAM Allocator（value.dram_allocator.type）">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#value" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Value 长度按表固定
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -3199,6 +3216,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="DRAM Allocator（value.dram_allocator.type）">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#value" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Value 长度按表固定
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -3692,6 +3726,15 @@
 <code>[8+32, 8+64, 8+80, 8+128, 8+272, 8+512, 8+1024]</code>，其中 <code>8 + dim*4</code> 两档服务 dim 20 / dim 68 的行，
 避免被抬到 136 / 520。类表最大档决定可支持的 value 尺寸上限（默认 1024 字节），更宽的行需要显式列进
 <code>size_classes</code>。其他 DRAM 分配器没有注册带 <code>size_classes</code> 的工厂，配置该字段会抛 <code>std::invalid_argument</code>。</p>
+<h3 id="value">Value 长度按表固定<a class="headerlink" href="#value" title="Permanent link">&para;</a></h3>
+<p><code>ValueStore::SlotCapacity</code> 是槽容量，不是写入长度：<code>R2_SLAB</code> 直接返回 jemalloc 的可用尺寸档，
+40 字节的行会读到 48 字节（#449）。</p>
+<p>表的所有者让引擎知道真实长度：<code>SparseTensor::init</code> 为每个 tensor tag 调用
+<code>BaseKV::RegisterTableValueSize(tag, shape[1] * sizeof(float))</code>，<code>tag</code> 即键高 8 位。
+<code>KVEngineComposite</code> 据此在 <code>Get</code>、<code>BatchGet</code>、<code>BatchGetFlat</code> 与 <code>ReadValueByHandle</code> 中只返回注册长度；
+槽容量小于注册长度、或写入字节数与注册长度不一致时抛错（<code>std::runtime_error</code> /
+<code>std::invalid_argument</code>）。没有注册的 tag（独立 KV 用法、基准测试）保持旧行为，长度仍取槽容量。</p>
+<p>因此默认 DRAM 分配器不需要在 value 前存长度头，也不会因 <code>+8</code> 字节头把 2 的幂次维度抬进下一个 jemalloc 档。</p>
 <hr />
 <h2 id="ssd-allocatorvaluessd_allocatortype">SSD Allocator（<code>value.ssd_allocator.type</code>）<a class="headerlink" href="#ssd-allocatorvaluessd_allocatortype" title="Permanent link">&para;</a></h2>
 <p><code>SsdValueStore</code> 内联构造；默认 <strong><code>SSD_SLAB</code></strong>。静态 Bandana/MaxEmbed 布局不使用这两个 allocator。</p>
