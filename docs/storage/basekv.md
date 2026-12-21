@@ -29,6 +29,7 @@ class BaseKV {
 | `Get` | 未命中时清空 `value` |
 | `BatchGet` | 未命中项为空的 `ConstArray<float>`；DRAM 可能返回底层内存视图，**不得跨调用长期持有** |
 | `Put` / `BatchPut` | `KVEngineComposite` 支持变长 value；FasterKV / HPS 等常为固定 `value_size` |
+| `BatchDelete` | 返回真正删除的 key 数；索引不支持删除时（CCEH）恒为 0，并记 `event=delete_unsupported` 日志，行留在原地 |
 | `BulkLoad` | 需配置固定 value 字节数（Composite 用 `value.default_value_size_hint`） |
 | `tid` | 保留给调用方；Composite 主要依赖组件内部同步，勿假设 `tid` 全局唯一 |
 

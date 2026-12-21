@@ -75,7 +75,10 @@ public:
     impl_->BatchSet(keys, pointers, old_pointers);
   }
 
-  bool Delete(Key_t& key) override { return impl_->Delete(key); }
+  DeleteStatus Delete(Key_t& key) override {
+    return impl_->Delete(key) ? DeleteStatus::kDeleted
+                              : DeleteStatus::kNotFound;
+  }
   size_t Capacity() override { return impl_->Capacity(); }
 
 private:

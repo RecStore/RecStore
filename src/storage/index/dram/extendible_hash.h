@@ -135,7 +135,7 @@ class ExtendibleHash : public Index {
 public:
   ExtendibleHash(const BaseKVConfig& config);
   ~ExtendibleHash();
-  bool Delete(Key_t&) override;
+  DeleteStatus Delete(Key_t&) override;
   // Diagnostic: number of distinct blocks reachable from the directory.
   size_t UniqueBlocks() const;
   double Utilization(void) override;
