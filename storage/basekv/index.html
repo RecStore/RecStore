@@ -3079,6 +3079,10 @@
 <td><code>KVEngineComposite</code> 支持变长 value；FasterKV / HPS 等常为固定 <code>value_size</code></td>
 </tr>
 <tr>
+<td><code>BatchDelete</code></td>
+<td>返回真正删除的 key 数；索引不支持删除时（CCEH）恒为 0，并记 <code>event=delete_unsupported</code> 日志，行留在原地</td>
+</tr>
+<tr>
 <td><code>BulkLoad</code></td>
 <td>需配置固定 value 字节数（Composite 用 <code>value.default_value_size_hint</code>）</td>
 </tr>

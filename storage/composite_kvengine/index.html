@@ -1419,6 +1419,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Index（index.type）">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#cceh" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CCEH 的两个硬限制
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -3166,6 +3183,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Index（index.type）">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#cceh" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CCEH 的两个硬限制
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -3555,6 +3589,13 @@
 </tbody>
 </table>
 <p>实践上 SSD 索引常与 <code>SSD_VALUE_STORE</code> 联调（见 <code>test_kvengine</code> 笛卡尔用例对 SSD 组合的 skip 规则）；DRAM 索引与三种 value store 均可组合。</p>
+<h3 id="cceh">CCEH 的两个硬限制<a class="headerlink" href="#cceh" title="Permanent link">&para;</a></h3>
+<p><code>SsdExtendibleHashIndex</code>（CCEH）目前没有页回收路径，于是两件事与 DRAM 索引不同：</p>
+<ul>
+<li><strong>删除永远不可用。</strong> <code>Index::Delete</code> 返回 <code>DeleteStatus::kUnsupported</code>（不是 <code>kNotFound</code>），<code>KVEngineComposite</code> 据此跳过逐 key 扫描、记一条 <code>event=delete_unsupported</code> 日志并让 row 留在原地；<code>BatchDelete</code> 返回 0，<code>clear()</code> 不会清空表，value slot 也不会回收。<code>Index::SupportsDelete()</code> 是给调用方的前置查询。</li>
+<li><strong>目录有容量上限。</strong> 目录每翻倍一次才扩容：<code>kMaxDirectoryPages = 510</code> 允许 510 个目录页，depth 17 用 256 页，再翻倍到 depth 18 需要 512 页，超限。所以最后一个可用深度是 17：131072 个 segment × 255 slot ≈ <strong>33.4M keys</strong>（<code>510 × 512 = 261120</code> 的数组名义上限靠翻倍到不了）。超过上限的 <code>Put</code> 会抛 <code>std::runtime_error</code> 并把 <code>CCEH::ExpansionLimitHits()</code> 加一；<code>KVEngineComposite</code> 捕获后释放为这次写分配的 value slot 再抛出，调用方看到失败，不会出现"写成功但行丢了"。</li>
+</ul>
+<p>测试可以用 <code>RECSTORE_CCEH_MAX_DEPTH</code>（只在 CCEH 构造时读取一次，上限仍是 17）把目录压到浅层，在几千次插入内触到上限。</p>
 <hr />
 <h2 id="valuestorevaluetype">ValueStore（<code>value.type</code>）<a class="headerlink" href="#valuestorevaluetype" title="Permanent link">&para;</a></h2>
 <p>工厂：<code>Factory&lt;ValueStore, const BaseKVConfig&amp;&gt;</code>。</p>
