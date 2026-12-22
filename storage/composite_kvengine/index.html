@@ -3586,8 +3586,13 @@
 <td><code>index.io.base_offset_bytes / PAGE_SIZE</code></td>
 <td><code>page_id_offset</code></td>
 </tr>
+<tr>
+<td><code>index.recover</code></td>
+<td><code>recover_index</code></td>
+</tr>
 </tbody>
 </table>
+<p><code>index.recover</code> 默认 <code>false</code>：每次打开都新建空目录，与主干的 open-creates-fresh 语义一致。<code>KVEngineComposite</code> 不支持开启 CCEH 恢复：其 checkpoint 追踪器在构造时为空，只记录经 <code>Put</code> 写入的 key，无法枚举恢复出的已有 key。因此当索引为 <code>SSD</code> / <code>SSD_EXTENDIBLE_HASH</code> 且恢复被请求（<code>index.recover=true</code>、顶层 <code>recover_index=true</code> 或 <code>RECSTORE_CCEH_RECOVER</code> 启用恢复）时，构造会抛 <code>std::invalid_argument</code>；显式 <code>recover=false</code> 和默认配置保持可用。直接使用 <code>CCEH</code>（不经 <code>KVEngineComposite</code>）时，恢复仅在 IOURING 生效：打开会读取固定根指针页并恢复已有目录，环境变量 <code>RECSTORE_CCEH_RECOVER=0/1</code> 可覆盖 JSON 开关，文件为空或根页 magic/版本不匹配时回退到空目录。</p>
 <p>实践上 SSD 索引常与 <code>SSD_VALUE_STORE</code> 联调（见 <code>test_kvengine</code> 笛卡尔用例对 SSD 组合的 skip 规则）；DRAM 索引与三种 value store 均可组合。</p>
 <h3 id="cceh">CCEH 的两个硬限制<a class="headerlink" href="#cceh" title="Permanent link">&para;</a></h3>
 <p><code>SsdExtendibleHashIndex</code>（CCEH）目前没有页回收路径，于是两件事与 DRAM 索引不同：</p>
