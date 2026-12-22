@@ -21,6 +21,7 @@
 
 #include "memory/shm_file.h"
 #include "optimizer/optimizer.h"
+#include "storage/io_backend/force_link.h"
 #include "storage/kv_engine/engine_composite.h"
 #include "test_io_uring_helper.h"
 
@@ -210,6 +211,7 @@ private:
 class OptimizerKvTest : public ::testing::Test {
 protected:
   void SetUp() override {
+    ForceLinkIOBackends();
     root_ = std::filesystem::temp_directory_path() /
             ("recstore-optimizer-kv-" + std::to_string(getpid()));
     std::filesystem::remove_all(root_);

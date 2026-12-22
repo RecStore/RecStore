@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "memory/shm_file.h"
+#include "storage/io_backend/force_link.h"
 #include "storage/kv_engine/engine_composite.h"
 #include "test_io_uring_helper.h"
 
@@ -80,6 +81,7 @@ private:
 class KVEngineCheckpointTest : public ::testing::Test {
 protected:
   void SetUp() override {
+    ForceLinkIOBackends();
     root_ = std::filesystem::temp_directory_path() /
             ("recstore-kv-checkpoint-" + std::to_string(getpid()));
     std::filesystem::remove_all(root_);
