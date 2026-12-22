@@ -332,6 +332,9 @@ public:
     if (keys.Size() == 0) {
       return 0;
     }
+    // A queued read-miss insert would otherwise land after this delete and
+    // resurrect the key.
+    WaitForMissingInserts();
     WaitForRetirementBudget();
     auto online_lock = LockOnlineWrite();
     BumpOnlineGeneration();
@@ -717,11 +720,9 @@ public:
     }
     if (missing.empty())
       return;
+    for (uint64_t key : missing)
+      ValidateTableValueSize(key, row_bytes);
 
-    // Only a real publication invalidates staged online-admission snapshots;
-    // a job whose keys were all inserted meanwhile must not bump the
-    // generation and drop concurrent admission work.
-    BumpOnlineGeneration();
     std::vector<float> zeros(missing.size() * static_cast<size_t>(dim), 0.0f);
     std::vector<ValueStore::WriteSpec> specs;
     specs.reserve(missing.size());
@@ -729,24 +730,49 @@ public:
       specs.push_back({zeros.data() + i * static_cast<size_t>(dim), row_bytes});
     }
     auto new_handles = value_store_->BatchAllocAndWrite(missing, specs);
-    if (new_handles.size() != missing.size())
+    if (new_handles.size() != missing.size()) {
+      RetireHandles(std::move(new_handles));
       throw std::runtime_error("async missing-row allocation size mismatch");
-    for (Value_t handle : new_handles) {
-      if (handle == kValueHandleNone)
-        throw std::runtime_error("async missing-row allocation failed");
     }
+    for (Value_t handle : new_handles) {
+      if (handle == kValueHandleNone) {
+        RetireHandles(std::move(new_handles));
+        throw std::runtime_error("async missing-row allocation failed");
+      }
+    }
+    // Publish under the write lock, but treat a batch failure like the other
+    // known-absent rollback paths: a key that already landed stays readable
+    // and tracked, while slots for keys that never landed are released.
+    std::vector<uint64_t> published;
+    published.reserve(missing.size());
     try {
       index_->BatchInsertKnownAbsent(
           base::ConstArray<uint64_t>(missing), new_handles.data(), 0);
+      published = missing;
     } catch (...) {
-      for (Value_t handle : new_handles)
-        value_store_->Free(handle);
+      for (size_t i = 0; i < missing.size(); ++i) {
+        Value_t current = kValueHandleNone;
+        index_->Get(missing[i], current, 0);
+        if (current == new_handles[i]) {
+          published.push_back(missing[i]);
+        } else {
+          // The index either has no entry or still has an older handle; only
+          // the allocation that failed to publish is ours to release.
+          RetireHandle(new_handles[i]);
+        }
+      }
+      if (!published.empty()) {
+        for (uint64_t key : published)
+          TrackKey(key, 0);
+        BumpOnlineGeneration();
+      }
       throw;
     }
     // These rows are published by the worker, not by a training tid; the
     // sharded key sets make tracking independent of the caller's tid.
-    for (uint64_t key : missing)
+    for (uint64_t key : published)
       TrackKey(key, 0);
+    BumpOnlineGeneration();
   }
 
   void StopMissingWorker() {
