@@ -29,6 +29,7 @@
 #include "storage/index/dram/extendible_hash_index.h"
 #include "storage/index/dram/pet_hash_index.h"
 #include "storage/index/dram/unordered_map_index.h"
+#include "storage/index/ssd/CCEH.h"
 #include "storage/index/utils/hash.h"
 #include "storage/kv_engine/base_kv.h"
 #include "storage/kv_engine/checkpoint_format.h"
@@ -45,6 +46,13 @@ inline bool MissingBatchInsertEnabled() {
   return enabled;
 }
 
+// Prototype: insert zero rows for GET misses while the trainer is in its
+// dense window. Default off until the ordering and lifecycle are validated.
+inline bool AsyncMissingInsertEnabled() {
+  const char* value = std::getenv("RECSTORE_ASYNC_MISSING_INSERT");
+  return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
 class KVEngineComposite : public BaseKV {
   struct OnlineSnapshot {
     uint64_t key;
@@ -54,6 +62,10 @@ class KVEngineComposite : public BaseKV {
   struct OnlineJob {
     uint64_t generation;
     std::vector<OnlineSnapshot> hot;
+  };
+  struct MissingInsertJob {
+    std::vector<uint64_t> keys;
+    int64_t dim = 0;
   };
 
 public:
@@ -67,9 +79,10 @@ public:
         index_(std::move(index)),
         value_store_(std::move(value_store)),
         num_threads_(std::max(num_threads, 1)),
-        default_value_size_hint_(value_size_hint),
-        checkpoint_keys_by_thread_(static_cast<size_t>(num_threads_)) {
+        default_value_size_hint_(value_size_hint) {
     ResetTableValueSizes();
+    checkpoint_tid_limit_ = static_cast<size_t>(num_threads_);
+    InitCheckpointKeys();
     read_epochs_ = read_epochs;
     if (retired_rows_limit == 0)
       throw std::invalid_argument("retired row limit must be positive");
@@ -84,13 +97,20 @@ public:
     const auto& j                = config.json_config_;
     const std::string index_type = j.at("index").at("type").get<std::string>();
     const std::string value_type = j.at("value").at("type").get<std::string>();
-    using IF                     = base::Factory<Index, const BaseKVConfig&>;
+    if ((index_type == "SSD" || index_type == "SSD_EXTENDIBLE_HASH") &&
+        RecoverIndexRequested(config)) {
+      throw std::invalid_argument(
+          "CCEH recovery is not supported by KVEngineComposite because "
+          "recovered keys are not enumerable by the composite checkpoint "
+          "tracker");
+    }
+    using IF = base::Factory<Index, const BaseKVConfig&>;
     using VF = base::Factory<ValueStore, const BaseKVConfig&>;
     index_.reset(IF::NewInstance(index_type, config));
     value_store_.reset(VF::NewInstance(value_type, config));
-    num_threads_ = config.num_threads_;
-    checkpoint_keys_by_thread_.resize(
-        static_cast<size_t>(std::max(num_threads_, 1)));
+    num_threads_          = config.num_threads_;
+    checkpoint_tid_limit_ = static_cast<size_t>(std::max(num_threads_, 1));
+    InitCheckpointKeys();
     default_value_size_hint_ =
         j.at("value").value("default_value_size_hint", 0);
     read_epochs_      = j.value("read_epochs", false);
@@ -136,6 +156,7 @@ public:
   }
 
   ~KVEngineComposite() override {
+    StopMissingWorker();
     if (background_thread_.joinable()) {
       {
         std::lock_guard<std::mutex> lock(background_mu_);
@@ -153,7 +174,13 @@ public:
 
   bool HasConcurrentOwnedReads() const override { return read_epochs_; }
 
-  void DrainBackgroundWork() override { WaitForBackgroundWork(); }
+  void DrainBackgroundWork() override {
+    WaitForBackgroundWork();
+    // Queued miss publications become visible state (index entries and
+    // tracked keys), so checkpoint, load and clear paths must not run ahead
+    // of them.
+    WaitForMissingInserts();
+  }
 
   void Get(const uint64_t key, std::string& value, unsigned tid) override {
     bool cold = false;
@@ -313,6 +340,9 @@ public:
     if (keys.Size() == 0) {
       return 0;
     }
+    // A queued read-miss insert would otherwise land after this delete and
+    // resurrect the key.
+    WaitForMissingInserts();
     WaitForRetirementBudget();
     auto online_lock = LockOnlineWrite();
     BumpOnlineGeneration();
@@ -459,6 +489,15 @@ public:
               std::chrono::steady_clock::now() - index_lookup_start)
               .count());
     }
+    thread_local std::vector<uint64_t> async_missing_keys;
+    async_missing_keys.clear();
+    if (AsyncMissingInsertEnabled()) {
+      async_missing_keys.reserve(handles.size());
+      for (size_t row = 0; row < handles.size(); ++row) {
+        if (handles[row] == kValueHandleNone)
+          async_missing_keys.push_back(keys[static_cast<int>(row)]);
+      }
+    }
 
     std::uint64_t missing_zero_fill_ns = 0;
     std::uint64_t missing_rows         = 0;
@@ -480,6 +519,7 @@ public:
                 .count());
         stats->missing_rows = missing_rows;
       }
+      EnqueueMissingRows(async_missing_keys, embedding_dim);
       return true;
     }
     std::vector<uint64_t> batch_handles;
@@ -583,7 +623,178 @@ public:
       online_lock.unlock();
       MaybeAdmit(cold_keys, tid, keys.Size(), std::move(snapshots), generation);
     }
+    EnqueueMissingRows(async_missing_keys, embedding_dim);
     return true;
+  }
+
+  void EnqueueMissingRows(const std::vector<uint64_t>& keys, int64_t dim) {
+    if (keys.empty() || !AsyncMissingInsertEnabled())
+      return;
+    std::lock_guard<std::mutex> lock(missing_mu_);
+    if (missing_disabled_ || missing_stop_)
+      return;
+    // Bound the backlog: a caller that only reads and never reaches the update
+    // barrier must not grow the queue without limit. Dropped keys are still
+    // inserted by the synchronous miss path in ApplySgdUpdateFlat.
+    if (missing_queued_keys_ + keys.size() > kMissingQueueKeyLimit)
+      return;
+    if (!missing_thread_.joinable()) {
+      try {
+        missing_thread_ = std::thread([this] { MissingInsertLoop(); });
+      } catch (...) {
+        LOG(ERROR) << "failed to start async missing-row worker";
+        missing_disabled_ = true;
+        return;
+      }
+    }
+    missing_queued_keys_ += keys.size();
+    missing_queue_.push_back(MissingInsertJob{keys, dim});
+    missing_cv_.notify_one();
+  }
+
+  void WaitForMissingInserts() {
+    // Drain even when the feature is currently off: a job queued while it was
+    // on must still be observed, otherwise the following update can race the
+    // queued publication.
+    std::unique_lock<std::mutex> lock(missing_mu_);
+    missing_cv_.wait(lock, [this] {
+      return missing_queue_.empty() && !missing_active_;
+    });
+    if (missing_error_) {
+      // Best effort only: the update path below still inserts missing rows
+      // itself, so a worker failure must not fail training.
+      LOG(ERROR) << "async missing-row pre-insert failed; disabled";
+      missing_error_ = nullptr;
+    }
+  }
+
+  void MissingInsertLoop() {
+    for (;;) {
+      MissingInsertJob job;
+      {
+        std::unique_lock<std::mutex> lock(missing_mu_);
+        missing_cv_.wait(lock, [this] {
+          return missing_stop_ || !missing_queue_.empty();
+        });
+        if (missing_stop_ && missing_queue_.empty())
+          return;
+        job = std::move(missing_queue_.front());
+        missing_queue_.pop_front();
+        missing_queued_keys_ -= job.keys.size();
+        missing_active_ = true;
+      }
+      try {
+        InsertMissingRowsLocked(job.keys, job.dim);
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(missing_mu_);
+        if (!missing_error_)
+          missing_error_ = std::current_exception();
+        missing_disabled_ = true;
+        missing_queue_.clear();
+        missing_queued_keys_ = 0;
+      }
+      {
+        std::lock_guard<std::mutex> lock(missing_mu_);
+        missing_active_ = false;
+        missing_cv_.notify_all();
+      }
+    }
+  }
+
+  void InsertMissingRowsLocked(const std::vector<uint64_t>& keys, int64_t dim) {
+    if (keys.empty() || dim <= 0)
+      return;
+    const size_t row_bytes = static_cast<size_t>(dim) * sizeof(float);
+    ValidateOnlineRowSize(row_bytes);
+    auto online_lock = LockOnlineWrite();
+    std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
+
+    std::vector<uint64_t> unique;
+    unique.reserve(keys.size());
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(keys.size());
+    for (uint64_t key : keys) {
+      if (seen.insert(key).second)
+        unique.push_back(key);
+    }
+
+    std::vector<Value_t> handles(unique.size(), kValueHandleNone);
+    index_->BatchGet(base::ConstArray<uint64_t>(unique), handles.data(), 0);
+    std::vector<uint64_t> missing;
+    missing.reserve(unique.size());
+    for (size_t i = 0; i < unique.size(); ++i) {
+      if (handles[i] == kValueHandleNone)
+        missing.push_back(unique[i]);
+    }
+    if (missing.empty())
+      return;
+    for (uint64_t key : missing)
+      ValidateTableValueSize(key, row_bytes);
+
+    std::vector<float> zeros(missing.size() * static_cast<size_t>(dim), 0.0f);
+    std::vector<ValueStore::WriteSpec> specs;
+    specs.reserve(missing.size());
+    for (size_t i = 0; i < missing.size(); ++i) {
+      specs.push_back({zeros.data() + i * static_cast<size_t>(dim), row_bytes});
+    }
+    auto new_handles = value_store_->BatchAllocAndWrite(missing, specs);
+    if (new_handles.size() != missing.size()) {
+      RetireHandles(std::move(new_handles));
+      throw std::runtime_error("async missing-row allocation size mismatch");
+    }
+    for (Value_t handle : new_handles) {
+      if (handle == kValueHandleNone) {
+        RetireHandles(std::move(new_handles));
+        throw std::runtime_error("async missing-row allocation failed");
+      }
+    }
+    // Publish under the write lock, but treat a batch failure like the other
+    // known-absent rollback paths: a key that already landed stays readable
+    // and tracked, while slots for keys that never landed are released.
+    std::vector<uint64_t> published;
+    published.reserve(missing.size());
+    try {
+      index_->BatchInsertKnownAbsent(
+          base::ConstArray<uint64_t>(missing), new_handles.data(), 0);
+      published = missing;
+    } catch (...) {
+      for (size_t i = 0; i < missing.size(); ++i) {
+        Value_t current = kValueHandleNone;
+        index_->Get(missing[i], current, 0);
+        if (current == new_handles[i]) {
+          published.push_back(missing[i]);
+        } else {
+          // The index either has no entry or still has an older handle; only
+          // the allocation that failed to publish is ours to release.
+          RetireHandle(new_handles[i]);
+        }
+      }
+      if (!published.empty()) {
+        for (uint64_t key : published)
+          TrackKey(key, 0);
+        BumpOnlineGeneration();
+      }
+      throw;
+    }
+    // These rows are published by the worker, not by a training tid; the
+    // sharded key sets make tracking independent of the caller's tid.
+    for (uint64_t key : published)
+      TrackKey(key, 0);
+    BumpOnlineGeneration();
+  }
+
+  void StopMissingWorker() {
+    {
+      std::lock_guard<std::mutex> lock(missing_mu_);
+      missing_stop_ = true;
+      // Best-effort jobs: drop the backlog instead of inserting up to
+      // kMissingQueueKeyLimit rows during teardown.
+      missing_queue_.clear();
+      missing_queued_keys_ = 0;
+    }
+    missing_cv_.notify_all();
+    if (missing_thread_.joinable())
+      missing_thread_.join();
   }
 
   bool BatchGetFlatRange(
@@ -732,6 +943,7 @@ public:
         embedding_dim <= 0) {
       return false;
     }
+    WaitForMissingInserts();
     using clock = std::chrono::steady_clock;
     WaitForRetirementBudget();
     auto read_epoch  = LockReadEpoch();
@@ -958,6 +1170,9 @@ public:
         update_offset > row_dim || update_dim > row_dim - update_offset) {
       return false;
     }
+    // This path rejects missing rows, so it must not inspect the index while
+    // a queued publication for the same key is still in flight.
+    WaitForMissingInserts();
     const size_t row_bytes = static_cast<size_t>(row_dim) * sizeof(float);
     if (default_value_size_hint_ != row_bytes ||
         !value_store_->GetLayoutId().plain()) {
@@ -1002,6 +1217,209 @@ public:
         value[column] -= learning_rate * grad[column];
       }
     }
+    return true;
+  }
+
+  bool ApplyAdaGradUpdateFlat(
+      base::ConstArray<uint64_t> keys,
+      const float* const* grad_rows,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const AdaGradUpdateParams& params,
+      unsigned tid) override {
+    return ApplyAdaGradUpdateFlatImpl(
+        keys, grad_rows, num_rows, embedding_dim, params, tid, false);
+  }
+
+  bool ApplyRowWiseAdaGradUpdateFlat(
+      base::ConstArray<uint64_t> keys,
+      const float* const* grad_rows,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const AdaGradUpdateParams& params,
+      unsigned tid) override {
+    return ApplyAdaGradUpdateFlatImpl(
+        keys, grad_rows, num_rows, embedding_dim, params, tid, true);
+  }
+
+  bool ApplyAdamWUpdateFlat(
+      base::ConstArray<uint64_t> keys,
+      const float* grads,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const BaseKV::AdamWUpdateParams& params,
+      unsigned tid) override {
+    // This in-place path needs the plain layout of DRAM and SSD_SLAB. Tiered
+    // stores and read epochs hand out value copies, so they keep the row-wise
+    // BatchGet/Put path in AdamW::UpdateRows.
+    if (read_epochs_ || online_store_ != nullptr)
+      return false;
+    if (grads == nullptr || keys.Size() != static_cast<size_t>(num_rows) ||
+        num_rows < 0 || embedding_dim <= 0) {
+      return false;
+    }
+    if (num_rows == 0)
+      return true;
+    const size_t row_bytes = static_cast<size_t>(embedding_dim) * sizeof(float);
+    const int tag_bits     = static_cast<int>(sizeof(params.parameter_tag) * 8);
+    const int shift        = static_cast<int>(sizeof(uint64_t) * 8) - tag_bits;
+    const uint64_t key_mask = ~0ULL >> tag_bits;
+
+    // One state entry per distinct row id for each of the three tensors.
+    // Repeated input rows accumulate into that entry sequentially in input
+    // order and publish once. The row-wise fallback instead re-reads the same
+    // pre-update snapshot for every occurrence and publishes per row, so its
+    // duplicates are last-wins, not additive.
+    thread_local std::vector<uint64_t> unique_keys;
+    thread_local std::vector<size_t> row_group;
+    thread_local std::unordered_map<uint64_t, size_t> group_index;
+    thread_local std::vector<uint64_t> tagged_keys;
+    thread_local std::vector<uint64_t> handles;
+    thread_local std::vector<uint8_t> row_state;
+    thread_local std::vector<size_t> copy_slot;
+    thread_local std::vector<float> copies;
+    thread_local std::vector<float*> pointers;
+
+    unique_keys.clear();
+    group_index.clear();
+    group_index.reserve(static_cast<size_t>(num_rows));
+    row_group.resize(static_cast<size_t>(num_rows));
+    for (int64_t row = 0; row < num_rows; ++row) {
+      const uint64_t key  = keys[static_cast<size_t>(row)] & key_mask;
+      const auto inserted = group_index.emplace(key, unique_keys.size());
+      if (inserted.second)
+        unique_keys.push_back(key);
+      row_group[static_cast<size_t>(row)] = inserted.first->second;
+    }
+    const size_t groups   = unique_keys.size();
+    const uint8_t tags[3] = {
+        params.parameter_tag,
+        params.first_moment_tag,
+        params.second_moment_tag};
+    tagged_keys.resize(groups * 3);
+    for (size_t tensor = 0; tensor < 3; ++tensor) {
+      const uint64_t tag = static_cast<uint64_t>(tags[tensor]) << shift;
+      for (size_t group = 0; group < groups; ++group)
+        tagged_keys[tensor * groups + group] = tag | unique_keys[group];
+    }
+
+    // The four guards match ApplySgdUpdateFlat's publication order; with
+    // read_epochs_ and online_store_ false on this path they are no-ops today,
+    // so the lock below is what serializes writers.
+    WaitForRetirementBudget();
+    auto read_epoch  = LockReadEpoch();
+    auto online_lock = LockOnlineWrite();
+    BumpOnlineGeneration();
+    // The handles fetched below are mutated in place, so no other writer may
+    // replace them until the writeback ends. Put, BatchPut, BulkLoad and the
+    // flat SGD updates take this lock shared; BatchDelete, LoadCheckpoint,
+    // SnapshotKeys, clear and sibling flat AdamW batches take it exclusive,
+    // and all of them hold it across their whole mutation. Exclusive here
+    // therefore closes the window in which a concurrent Put could retire a
+    // handle that the 1 ms delayed recycle then hands to another key.
+    // Readers (Get, BatchGet) never take it, and SaveCheckpoint holds it only
+    // for its handle snapshot before dumping through retention COW, so a dump
+    // keeps running and only its snapshot phase waits for this batch. The cost
+    // is that writers wait for the duration of one batch (2 ms on DRAM, 16 ms
+    // on SSD_SLAB at 4096x128).
+    std::unique_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
+    handles.assign(tagged_keys.size(), kValueHandleNone);
+    index_->BatchGet(
+        base::ConstArray<uint64_t>(tagged_keys), handles.data(), tid);
+
+    const bool retained =
+        checkpoint_retention_active_.load(std::memory_order_relaxed);
+    // 0 = rewritten in place, 1 = mutable copy, 2 = missing row.
+    row_state.assign(handles.size(), 0);
+    copy_slot.assign(handles.size(), 0);
+    copies.clear();
+    std::vector<uint64_t> read_handles;
+    std::vector<size_t> read_slots;
+    size_t copy_count = 0;
+    for (size_t i = 0; i < handles.size(); ++i) {
+      if (handles[i] == kValueHandleNone) {
+        row_state[i] = 2;
+        copy_slot[i] = copy_count++;
+        continue;
+      }
+      const char* direct =
+          retained ? nullptr : value_store_->DirectPtr(handles[i]);
+      if (direct != nullptr) {
+        if (value_store_->SlotCapacity(handles[i]) != row_bytes)
+          return false;
+        continue;
+      }
+      row_state[i] = 1;
+      copy_slot[i] = copy_count++;
+      read_handles.push_back(handles[i]);
+      read_slots.push_back(i);
+    }
+    copies.assign(copy_count * static_cast<size_t>(embedding_dim), 0.0f);
+    pointers.assign(handles.size(), nullptr);
+    for (size_t i = 0; i < handles.size(); ++i) {
+      if (row_state[i] == 0) {
+        pointers[i] = reinterpret_cast<float*>(
+            const_cast<char*>(value_store_->DirectPtr(handles[i])));
+      } else {
+        pointers[i] =
+            copies.data() + copy_slot[i] * static_cast<size_t>(embedding_dim);
+      }
+    }
+    // Every mutation below is destructive, so validate all copied rows first.
+    if (!read_handles.empty()) {
+      std::vector<ValueStore::ReadResult> results;
+      value_store_->BatchRead(read_handles, results);
+      if (results.size() != read_handles.size())
+        return false;
+      for (size_t i = 0; i < results.size(); ++i) {
+        if (results[i].data.size() != row_bytes)
+          return false;
+        std::memcpy(pointers[read_slots[i]], results[i].data.data(), row_bytes);
+      }
+    }
+
+    const float decay = 1.0f - params.learning_rate * params.weight_decay;
+    const float one_minus_beta1 = 1.0f - params.beta1;
+    const float one_minus_beta2 = 1.0f - params.beta2;
+    for (int64_t row = 0; row < num_rows; ++row) {
+      const size_t group = row_group[static_cast<size_t>(row)];
+      float* param       = pointers[group];
+      float* moment1     = pointers[groups + group];
+      float* moment2     = pointers[2 * groups + group];
+      const float* grad  = grads + row * embedding_dim;
+#pragma omp simd
+      for (int64_t column = 0; column < embedding_dim; ++column) {
+        const float value = grad[column];
+        moment1[column] =
+            params.beta1 * moment1[column] + one_minus_beta1 * value;
+        moment2[column] =
+            params.beta2 * moment2[column] + one_minus_beta2 * value * value;
+        const float m_hat = moment1[column] * params.correction1;
+        const float v_hat = moment2[column] * params.correction2;
+        param[column] =
+            decay * param[column] -
+            params.learning_rate * m_hat / (std::sqrt(v_hat) + params.epsilon);
+      }
+    }
+
+    // In-place rows need no writeback. Copies are one batched store write when
+    // no dump holds their handles; during a dump and for missing rows they are
+    // published as fresh allocations instead.
+    std::vector<uint64_t> write_handles;
+    std::vector<ValueStore::WriteSpec> writes;
+    for (size_t i = 0; i < handles.size(); ++i) {
+      if (row_state[i] == 0)
+        continue;
+      const void* value = pointers[i];
+      if (row_state[i] == 2 || retained) {
+        PutInternal(tagged_keys[i], value, row_bytes, tid, false);
+      } else {
+        write_handles.push_back(handles[i]);
+        writes.push_back({value, row_bytes});
+      }
+    }
+    if (!write_handles.empty())
+      value_store_->BatchWrite(write_handles, writes);
     return true;
   }
 
@@ -1169,9 +1587,11 @@ public:
     if (deferred) {
       BeginCheckpointRetention();
       handles.resize(keys.size(), kValueHandleNone);
-      for (size_t i = 0; i < keys.size(); ++i) {
-        index_->Get(keys[i], handles[i]);
-        missing_key = missing_key || handles[i] == kValueHandleNone;
+      if (!keys.empty()) {
+        index_->BatchGet(base::ConstArray<uint64_t>(keys), handles.data(), 0);
+      }
+      for (const Value_t handle : handles) {
+        missing_key = missing_key || handle == kValueHandleNone;
       }
       checkpoint_lock.unlock();
     }
@@ -1335,12 +1755,10 @@ public:
 
   uint64_t CheckpointRecordCount() const override { return ActiveKeyCount(); }
 
-  // CollectCheckpointKeys traverses checkpoint_keys_by_thread_ while the put
-  // path (TrackKeys) push_backs into it under a *shared* lock, so collectors
-  // must take the exclusive lock; a shared lock here races the writers.
+  // The sharded key sets keep this exact without collecting or sorting: a key
+  // is inserted once no matter how many threads overwrite it.
   uint64_t ActiveKeyCount() const override {
-    std::unique_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
-    return static_cast<uint64_t>(CollectCheckpointKeys().size());
+    return active_key_count_.load(std::memory_order_acquire);
   }
 
   std::vector<uint64_t> SnapshotKeys() const override {
@@ -1431,6 +1849,14 @@ public:
   }
 
 private:
+  struct CheckpointKeyShard {
+    std::mutex mu;
+    std::unordered_set<uint64_t> keys;
+  };
+  // 64 shards keep concurrent TrackKey calls independent; deletes and point
+  // lookups stay O(1) regardless of how many keys the store holds.
+  static constexpr size_t kCheckpointKeyShardCount = 64;
+
   void WaitForRetirementBudget() {
     if (!read_epochs_ || retired_rows_pending_.load() < retired_rows_limit_)
       return;
@@ -1692,6 +2118,133 @@ private:
              "_calls=" + std::to_string(calls.load());
     }
   };
+
+  // AdaGrad/RowWiseAdaGrad in-place path. It is the zero-allocation DRAM form
+  // of the optimizer update: the two tensors share the row ids, so one batched
+  // index lookup resolves both and the gradient is applied to the live rows.
+  // Repeated keys hit the same handle, so they accumulate in input order.
+  //
+  // It returns false for everything it cannot rewrite safely, which keeps the
+  // optimizer on its allocating FetchOwnedRows + BatchPut path:
+  //   - read epochs or an online tier, where BatchGet hands out copies;
+  //   - a checkpoint dump holding the handles it snapshotted (retention);
+  //   - a value store without direct DRAM backing (SSD_SLAB, tiered, static
+  //     layouts), so the SSD writeback that fixed the lost updates stays in
+  //     effect;
+  //   - any missing key or unexpected row size, because this path cannot
+  //     insert and must not write a partial row (RowWiseAdaGrad inserts
+  //     missing rows from zero, AdaGrad skips them).
+  //
+  // It takes the exclusive checkpoint lock plus ApplySgdUpdateFlat's four
+  // publication guards, so no concurrent Put/BatchPut/Delete or checkpoint
+  // handle snapshot can replace a row under the in-place writes.
+  bool ApplyAdaGradUpdateFlatImpl(
+      base::ConstArray<uint64_t> keys,
+      const float* const* grad_rows,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const BaseKV::AdaGradUpdateParams& params,
+      unsigned tid,
+      bool row_wise) {
+    if (read_epochs_ || online_store_ != nullptr)
+      return false;
+    if (grad_rows == nullptr || keys.Size() != static_cast<size_t>(num_rows) ||
+        num_rows < 0 || embedding_dim <= 0) {
+      return false;
+    }
+    if (num_rows == 0)
+      return true;
+    // Only a directly addressable DRAM store can be rewritten in place; tiered
+    // and SSD stores keep a handle's bytes behind a copy or a page read.
+    if (value_store_->RDMABackingData() == nullptr)
+      return false;
+    const size_t row_bytes = static_cast<size_t>(embedding_dim) * sizeof(float);
+    const size_t acc_bytes = row_wise ? sizeof(float) : row_bytes;
+    const int tag_bits     = static_cast<int>(sizeof(params.parameter_tag) * 8);
+    const int shift        = static_cast<int>(sizeof(uint64_t) * 8) - tag_bits;
+    const uint64_t key_mask = ~0ULL >> tag_bits;
+    const size_t rows       = static_cast<size_t>(num_rows);
+
+    thread_local std::vector<uint64_t> tagged_keys;
+    thread_local std::vector<uint64_t> handles;
+    thread_local std::vector<float*> param_rows;
+    thread_local std::vector<float*> acc_rows;
+
+    tagged_keys.resize(rows * 2);
+    const uint8_t tags[2] = {params.parameter_tag, params.accumulator_tag};
+    for (size_t tensor = 0; tensor < 2; ++tensor) {
+      const uint64_t tag = static_cast<uint64_t>(tags[tensor]) << shift;
+      for (size_t row = 0; row < rows; ++row)
+        tagged_keys[tensor * rows + row] = tag | (keys[row] & key_mask);
+    }
+
+    WaitForRetirementBudget();
+    auto read_epoch  = LockReadEpoch();
+    auto online_lock = LockOnlineWrite();
+    BumpOnlineGeneration();
+    std::unique_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
+    if (checkpoint_retention_active_.load(std::memory_order_relaxed))
+      return false;
+
+    handles.assign(tagged_keys.size(), kValueHandleNone);
+    index_->BatchGet(
+        base::ConstArray<uint64_t>(tagged_keys), handles.data(), tid);
+    // Every row must already live in a directly addressable value of exactly
+    // the row size, otherwise the caller's BatchPut path owns the write. All
+    // rows are validated before the first mutation.
+    //
+    // SlotCapacity is the value's stored byte length, not a rounded allocation
+    // budget: BatchGet hands the caller SlotCapacity(handle) / sizeof(float)
+    // floats (see the DirectPtr branch of BatchGet), and the row-wise fallbacks
+    // reject anything that is not exactly embedding_dim. Exact-length DRAM
+    // allocators (PERSIST_LOOP_SLAB, PERSIST_MEMORY_POOL and
+    // CONCURRENT_SLAB_MEMORY_POOL) record the requested byte count, whereas
+    // R2_SLAB/R2ShmMalloc report jemalloc's rounded je_malloc_usable_size; any
+    // mismatch here declines the in-place update instead of reading past the
+    // stored value.
+    param_rows.resize(rows);
+    acc_rows.resize(rows);
+    for (size_t row = 0; row < rows; ++row) {
+      const char* param = value_store_->DirectPtr(handles[row]);
+      const char* acc   = value_store_->DirectPtr(handles[rows + row]);
+      if (param == nullptr || acc == nullptr ||
+          value_store_->SlotCapacity(handles[row]) != row_bytes ||
+          value_store_->SlotCapacity(handles[rows + row]) != acc_bytes) {
+        return false;
+      }
+      param_rows[row] = reinterpret_cast<float*>(const_cast<char*>(param));
+      acc_rows[row]   = reinterpret_cast<float*>(const_cast<char*>(acc));
+    }
+
+    for (int64_t row = 0; row < num_rows; ++row) {
+      const size_t index    = static_cast<size_t>(row);
+      const float* row_grad = grad_rows[index];
+      float* param          = param_rows[index];
+      float* acc            = acc_rows[index];
+      if (row_wise) {
+        float grad_square_mean = 0.0f;
+#pragma omp simd reduction(+ : grad_square_mean)
+        for (int64_t col = 0; col < embedding_dim; ++col)
+          grad_square_mean += row_grad[col] * row_grad[col];
+        grad_square_mean /= static_cast<float>(embedding_dim);
+        acc[0] += grad_square_mean;
+        const float adaptive_lr =
+            params.learning_rate / (std::sqrt(acc[0]) + params.epsilon);
+#pragma omp simd
+        for (int64_t col = 0; col < embedding_dim; ++col)
+          param[col] -= adaptive_lr * row_grad[col];
+        continue;
+      }
+#pragma omp simd
+      for (int64_t col = 0; col < embedding_dim; ++col) {
+        acc[col] += row_grad[col] * row_grad[col];
+        const float adaptive_lr =
+            params.learning_rate / (std::sqrt(acc[col]) + params.epsilon);
+        param[col] -= adaptive_lr * row_grad[col];
+      }
+    }
+    return true;
+  }
 
   // A dump may still read handles snapshotted before it released
   // checkpoint_mu_, so every rewritten row is published as a new allocation.
@@ -2224,6 +2777,53 @@ private:
     value.resize(actual);
   }
 
+  // Coalesces the per-record key/size/value pieces into large file writes
+  // while leaving the on-disk layout byte-identical.
+  class CheckpointOutputBuffer {
+  public:
+    explicit CheckpointOutputBuffer(std::ofstream& output) : output_(output) {}
+
+    void Append(const void* data, size_t size) {
+      if (!ok_ || size == 0)
+        return;
+      const char* begin = static_cast<const char*>(data);
+      if (size >= kLimit) {
+        ok_ = Flush();
+        if (!ok_)
+          return;
+        output_.write(begin, static_cast<std::streamsize>(size));
+        ok_ = output_.good();
+        return;
+      }
+      if (buffer_.size() + size > kLimit) {
+        ok_ = Flush();
+        if (!ok_)
+          return;
+      }
+      buffer_.insert(buffer_.end(), begin, begin + size);
+    }
+
+    bool Flush() {
+      if (!ok_)
+        return false;
+      if (!buffer_.empty()) {
+        output_.write(
+            buffer_.data(), static_cast<std::streamsize>(buffer_.size()));
+        buffer_.clear();
+      }
+      ok_ = output_.good();
+      return ok_;
+    }
+
+    bool Good() const { return ok_; }
+
+  private:
+    static constexpr size_t kLimit = 1U << 20;
+    std::ofstream& output_;
+    std::vector<char> buffer_;
+    bool ok_ = true;
+  };
+
   // Runs under the checkpoint write lock when handles is null (the store
   // rewrites values in place, so the dump has to stay serialized).
   bool WriteCheckpointFile(const std::string& file,
@@ -2253,38 +2853,94 @@ private:
     UpdateChecksumPod(&checksum, layout_id.strategy);
     UpdateChecksumPod(&checksum, layout_id.checksum);
     UpdateChecksum(&checksum, metadata.data(), metadata.size());
-    bool write_ok =
-        WriteBytes(output, kCheckpointMagic.data(), kCheckpointMagic.size()) &&
-        WritePod(output, kCheckpointVersion) &&
-        WritePod(output, metadata_size) && WritePod(output, record_count) &&
-        WritePod(output, layout_id.strategy) &&
-        WritePod(output, layout_id.checksum) &&
-        WriteBytes(output, metadata.data(), metadata.size());
-    for (size_t i = 0; i < keys.size(); ++i) {
-      const uint64_t key = keys[i];
-      std::string value;
-      if (handles != nullptr) {
-        ReadValueByHandle((*handles)[i], value, nullptr, TableValueBytes(key));
-      } else {
+    CheckpointOutputBuffer buffer(output);
+    buffer.Append(kCheckpointMagic.data(), kCheckpointMagic.size());
+    buffer.Append(&kCheckpointVersion, sizeof(kCheckpointVersion));
+    buffer.Append(&metadata_size, sizeof(metadata_size));
+    buffer.Append(&record_count, sizeof(record_count));
+    buffer.Append(&layout_id.strategy, sizeof(layout_id.strategy));
+    buffer.Append(&layout_id.checksum, sizeof(layout_id.checksum));
+    buffer.Append(metadata.data(), metadata.size());
+    bool write_ok = buffer.Good();
+
+    auto append_record = [&](uint64_t key, const char* data, size_t size) {
+      const uint64_t value_size = static_cast<uint64_t>(size);
+      UpdateChecksumPod(&checksum, key);
+      UpdateChecksumPod(&checksum, value_size);
+      UpdateChecksum(&checksum, data, size);
+      buffer.Append(&key, sizeof(key));
+      buffer.Append(&value_size, sizeof(value_size));
+      buffer.Append(data, size);
+      return buffer.Good();
+    };
+
+    if (handles == nullptr) {
+      for (size_t i = 0; i < keys.size(); ++i) {
+        const uint64_t key = keys[i];
+        std::string value;
         ReadValue(key, value);
         if (!Exists(key, 0)) {
           LOG(ERROR) << "KVEngine checkpoint tracked key is missing: " << key;
           write_ok = false;
           break;
         }
+        if (!append_record(key, value.data(), value.size())) {
+          write_ok = false;
+          break;
+        }
       }
-      const uint64_t value_size = static_cast<uint64_t>(value.size());
-      UpdateChecksumPod(&checksum, key);
-      UpdateChecksumPod(&checksum, value_size);
-      UpdateChecksum(&checksum, value.data(), value.size());
-      write_ok =
-          write_ok && WritePod(output, key) && WritePod(output, value_size) &&
-          WriteBytes(output, value.data(), value.size());
-      if (!write_ok) {
-        break;
+    } else if (online_store_ != nullptr) {
+      // Online admission rows are sized by the configured hint, which the
+      // generic BatchRead capacity does not know.
+      for (size_t i = 0; i < keys.size(); ++i) {
+        std::string value;
+        ReadValueByHandle(
+            (*handles)[i], value, nullptr, TableValueBytes(keys[i]));
+        if (!append_record(keys[i], value.data(), value.size())) {
+          write_ok = false;
+          break;
+        }
+      }
+    } else {
+      // One I/O batch per chunk instead of one synchronous read per row.
+      constexpr size_t kReadChunk = 4096;
+      std::vector<uint64_t> chunk_handles;
+      std::vector<ValueStore::ReadResult> results;
+      chunk_handles.reserve(kReadChunk);
+      for (size_t begin = 0; begin < keys.size(); begin += kReadChunk) {
+        const size_t end   = std::min(begin + kReadChunk, keys.size());
+        const size_t count = end - begin;
+        chunk_handles.assign(handles->begin() + begin, handles->begin() + end);
+        value_store_->BatchRead(chunk_handles, results);
+        if (results.size() != count) {
+          LOG(ERROR) << "KVEngine checkpoint read result size mismatch";
+          write_ok = false;
+          break;
+        }
+        for (size_t i = 0; i < count; ++i) {
+          const uint64_t key    = keys[begin + i];
+          const size_t expected = TableValueBytes(key);
+          const auto& data      = results[i].data;
+          if (expected != 0 && data.size() < expected) {
+            LOG(ERROR)
+                << "KVEngine checkpoint read returned fewer bytes than the "
+                   "registered table value size: key="
+                << key;
+            write_ok = false;
+            break;
+          }
+          const size_t bytes = expected != 0 ? expected : data.size();
+          if (!append_record(key, data.data(), bytes)) {
+            write_ok = false;
+            break;
+          }
+        }
+        if (!write_ok)
+          break;
       }
     }
-    write_ok = write_ok && WritePod(output, checksum);
+    buffer.Append(&checksum, sizeof(checksum));
+    write_ok = write_ok && buffer.Flush();
     output.flush();
     write_ok = write_ok && output.good();
     output.close();
@@ -2480,23 +3136,6 @@ private:
     migration_publish_time_.Record(publish_begin);
   }
 
-  static bool WriteBytes(std::ofstream& output, const void* data, size_t size) {
-    if (size >
-        static_cast<size_t>((std::numeric_limits<std::streamsize>::max)())) {
-      return false;
-    }
-    if (size != 0) {
-      output.write(static_cast<const char*>(data),
-                   static_cast<std::streamsize>(size));
-    }
-    return output.good();
-  }
-
-  template <typename T>
-  static bool WritePod(std::ofstream& output, const T& value) {
-    return WriteBytes(output, &value, sizeof(value));
-  }
-
   static bool ReadBytes(
       std::ifstream& input, void* data, uint64_t size, uint64_t* remaining) {
     if (remaining == nullptr || size > *remaining ||
@@ -2532,43 +3171,77 @@ private:
   }
 
   std::vector<uint64_t> CollectCheckpointKeys() const {
-    size_t count = 0;
-    for (const auto& keys : checkpoint_keys_by_thread_) {
-      count += keys.size();
-    }
     std::vector<uint64_t> keys;
-    keys.reserve(count);
-    for (const auto& thread_keys : checkpoint_keys_by_thread_) {
-      keys.insert(keys.end(), thread_keys.begin(), thread_keys.end());
+    keys.reserve(active_key_count_.load(std::memory_order_relaxed));
+    for (const auto& shard : checkpoint_key_shards_) {
+      std::lock_guard<std::mutex> lock(shard->mu);
+      keys.insert(keys.end(), shard->keys.begin(), shard->keys.end());
     }
+    // Keep checkpoint record order deterministic across runs.
     std::sort(keys.begin(), keys.end());
-    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
     return keys;
   }
 
   bool HasCheckpointRecords() const {
-    return std::any_of(checkpoint_keys_by_thread_.begin(),
-                       checkpoint_keys_by_thread_.end(),
-                       [](const auto& keys) { return !keys.empty(); });
+    return active_key_count_.load(std::memory_order_relaxed) != 0;
   }
 
-  std::vector<uint64_t>& CheckpointKeysForThread(unsigned tid) {
-    if (tid >= checkpoint_keys_by_thread_.size()) {
+  void InitCheckpointKeys() {
+    checkpoint_key_shards_.reserve(kCheckpointKeyShardCount);
+    for (size_t i = 0; i < kCheckpointKeyShardCount; ++i)
+      checkpoint_key_shards_.push_back(std::make_unique<CheckpointKeyShard>());
+  }
+
+  void ValidateCheckpointTid(unsigned tid) const {
+    if (tid >= checkpoint_tid_limit_) {
       LOG(FATAL) << "KVEngine checkpoint tid out of range: " << tid
-                 << " >= " << checkpoint_keys_by_thread_.size();
+                 << " >= " << checkpoint_tid_limit_;
     }
-    return checkpoint_keys_by_thread_[tid];
+  }
+
+  CheckpointKeyShard& CheckpointShard(uint64_t key) {
+    key ^= key >> 33;
+    key *= 0xff51afd7ed558ccdULL;
+    key ^= key >> 33;
+    return *checkpoint_key_shards_[key & (kCheckpointKeyShardCount - 1)];
   }
 
   void TrackKey(uint64_t key, unsigned tid) {
-    CheckpointKeysForThread(tid).push_back(key);
+    ValidateCheckpointTid(tid);
+    auto& shard = CheckpointShard(key);
+    std::lock_guard<std::mutex> lock(shard.mu);
+    if (shard.keys.insert(key).second) {
+      active_key_count_.fetch_add(1, std::memory_order_relaxed);
+    }
   }
 
   void TrackKeys(base::ConstArray<uint64_t> keys, unsigned tid) {
-    auto& thread_keys = CheckpointKeysForThread(tid);
-    thread_keys.reserve(thread_keys.size() + static_cast<size_t>(keys.Size()));
-    for (int i = 0; i < keys.Size(); ++i) {
-      thread_keys.push_back(keys[i]);
+    ValidateCheckpointTid(tid);
+    if (keys.Size() >= static_cast<int>(kCheckpointKeyShardCount)) {
+      // Bulk loads insert a large batch: take every shard once instead of
+      // paying a lock round trip per key.
+      std::vector<std::unique_lock<std::mutex>> locks;
+      locks.reserve(kCheckpointKeyShardCount);
+      for (auto& shard : checkpoint_key_shards_)
+        locks.emplace_back(shard->mu);
+      uint64_t added = 0;
+      for (int i = 0; i < keys.Size(); ++i) {
+        CheckpointKeyShard& shard = CheckpointShard(keys[i]);
+        if (shard.keys.insert(keys[i]).second)
+          ++added;
+      }
+      active_key_count_.fetch_add(added, std::memory_order_relaxed);
+      return;
+    }
+    for (int i = 0; i < keys.Size(); ++i)
+      TrackKey(keys[i], tid);
+  }
+
+  void EraseKey(uint64_t key) {
+    auto& shard = CheckpointShard(key);
+    std::lock_guard<std::mutex> lock(shard.mu);
+    if (shard.keys.erase(key) != 0) {
+      active_key_count_.fetch_sub(1, std::memory_order_relaxed);
     }
   }
 
@@ -2583,8 +3256,7 @@ private:
           << " keys; the index cannot remove rows, leaving them in place";
       return 0;
     }
-    std::unordered_set<uint64_t> deleted_keys;
-    deleted_keys.reserve(static_cast<size_t>(keys.Size()));
+    uint64_t deleted = 0;
     for (int i = 0; i < keys.Size(); ++i) {
       Value_t handle = kValueHandleNone;
       index_->Get(keys[i], handle);
@@ -2592,25 +3264,17 @@ private:
         continue;
       }
       uint64_t key = keys[i];
+      // Index::Delete may rewrite the key it is given, so erase the tracked
+      // copy instead of the mutated argument.
+      const uint64_t tracked_key = key;
       if (index_->Delete(key) != DeleteStatus::kDeleted) {
         continue;
       }
       RetireHandle(handle);
-      deleted_keys.insert(key);
+      EraseKey(tracked_key);
+      ++deleted;
     }
-    if (!deleted_keys.empty()) {
-      for (auto& tracked_keys : checkpoint_keys_by_thread_) {
-        tracked_keys.erase(
-            std::remove_if(
-                tracked_keys.begin(),
-                tracked_keys.end(),
-                [&](uint64_t key) {
-                  return deleted_keys.find(key) != deleted_keys.end();
-                }),
-            tracked_keys.end());
-      }
-    }
-    return static_cast<uint64_t>(deleted_keys.size());
+    return deleted;
   }
 
   // BulkLoad allocates every value before touching the index, so a refused key
@@ -2745,6 +3409,16 @@ private:
   bool reclaim_requested_ = false;
   bool background_active_ = false, background_stop_ = false;
   std::exception_ptr background_error_;
+  mutable std::mutex missing_mu_;
+  std::condition_variable missing_cv_;
+  std::deque<MissingInsertJob> missing_queue_;
+  std::thread missing_thread_;
+  bool missing_stop_          = false;
+  bool missing_active_        = false;
+  bool missing_disabled_      = false;
+  size_t missing_queued_keys_ = 0;
+  std::exception_ptr missing_error_;
+  static constexpr size_t kMissingQueueKeyLimit = 1u << 20;
   std::vector<uint64_t> online_residents_;
   size_t online_cursor_        = 0;
   size_t online_ghost_limit_   = 0;
@@ -2768,7 +3442,9 @@ private:
   mutable std::mutex checkpoint_retire_mu_;
   std::atomic<bool> checkpoint_retention_active_{false};
   std::vector<uint64_t> checkpoint_deferred_retire_;
-  std::vector<std::vector<uint64_t>> checkpoint_keys_by_thread_;
+  std::vector<std::unique_ptr<CheckpointKeyShard>> checkpoint_key_shards_;
+  std::atomic<uint64_t> active_key_count_{0};
+  size_t checkpoint_tid_limit_ = 1;
 };
 
 FACTORY_REGISTER(

@@ -5,8 +5,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <unordered_map>
 #include <vector>
 #include "base/factory.h"
 #include "../index.h"
@@ -25,6 +27,15 @@ constexpr size_t kNumCacheLine =
     8; // For probing distance, not directly for size
 constexpr size_t kCuckooThreshold = 16;
 // constexpr size_t kCuckooThreshold = 32;
+
+// The root pointer page is the first page of the index region: page 1 for
+// IOURING (whose backend starts a fresh file at page 1) and page_id_offset for
+// backends that honour it. It only stores the page id of the real
+// DirectoryHeader, so the header itself can move on directory expansion exactly
+// like main/#433. Keeping the root at a fixed page makes the index
+// self-describing across restarts without changing the
+// DirectoryHeader/DirectoryPage/Segment layouts.
+constexpr PageID_t kRootPageId = 1;
 
 struct Segment {
   static const size_t kNumSlot   = (PAGE_SIZE - sizeof(size_t)) / sizeof(Pair);
@@ -109,6 +120,26 @@ struct DirectoryHeader {
   }
 };
 
+// The fixed root pointer page. It is written only after the header it points
+// at and every directory page it references are on disk, so a crash before
+// this write leaves the previous directory fully readable.
+struct RootPage {
+  static constexpr uint64_t kMagic         = 0x43434548524f4f54ULL; // CCEHROOT
+  static constexpr PageID_t kFormatVersion = 1;
+
+  uint64_t magic;
+  uint64_t format_version;
+  PageID_t root_header_page_id;
+
+  char padding[PAGE_SIZE - sizeof(uint64_t) * 2 - sizeof(PageID_t)];
+};
+
+static_assert(sizeof(RootPage) == PAGE_SIZE, "RootPage must fit one page");
+
+// Returns whether this config asks CCEH to reload an existing directory.
+// RECSTORE_CCEH_RECOVER overrides the JSON switches when set.
+bool RecoverIndexRequested(const BaseKVConfig& config);
+
 class CCEH : public Index {
 public:
   CCEH(const BaseKVConfig& config);
@@ -127,6 +158,10 @@ public:
   void BatchPut(base::ConstArray<Key_t> keys,
                 Value_t* pointers,
                 unsigned tid) override;
+  void BatchPutWithOld(base::ConstArray<Key_t> keys,
+                       Value_t* pointers,
+                       Value_t* old_pointers,
+                       unsigned tid) override;
   void BatchGet(base::ConstArray<Key_t> keys,
                 Value_t* pointers,
                 unsigned tid) override;
@@ -145,10 +180,94 @@ public:
   bool SupportsDelete() const override { return false; }
 
 private:
+  // DRAM mirror of the directory header and the directory pages. It is limited
+  // to kMaxDirectoryPages pages (about 2 MiB of segment pointers) and guarded
+  // by dir_mutex: readers take it shared, splits and expansions take it
+  // exclusive and write the dirty directory pages through to disk.
+  struct DirectoryCache {
+    size_t depth      = 0;
+    size_t capacity   = 0;
+    size_t page_count = 0;
+    std::vector<PageID_t> dir_page_ids;
+    // page_count * DirectoryPage::kNumPointers segment page ids.
+    std::vector<PageID_t> segments;
+
+    void clear() {
+      depth      = 0;
+      capacity   = 0;
+      page_count = 0;
+      dir_page_ids.clear();
+      segments.clear();
+    }
+  };
+
   void initCCEH(size_t);
+  bool loadDirectoryCache();
   std::shared_mutex& get_segment_lock(PageID_t page_id) const;
 
-  PageID_t dir_header_page_id;
+  // All allocation happens while dir_mutex is held exclusively.
+  PageID_t allocatePageLocked();
+
+  // Caller holds dir_mutex (shared is enough for lookups).
+  PageID_t
+  lookupSegmentLocked(const Key_t& key, size_t& x, size_t& depth) const;
+
+  // Caller holds dir_mutex exclusively. The header lives on an allocated page,
+  // so serialising it never overwrites the root pointer page; the root page is
+  // only rewritten after the new header is durable. The explicit arguments let
+  // a directory expansion write the new header and root pointer before the
+  // DRAM mirror is committed, so the mirror never runs ahead of the disk.
+  void writeDirectoryHeaderAtLocked(
+      PageID_t header_page_id,
+      size_t depth,
+      size_t capacity,
+      const std::vector<PageID_t>& dir_page_ids);
+  void persistDirectoryHeaderLocked();
+  void persistRootPageLocked(PageID_t header_page_id);
+  void writeDirectoryPageRangeLocked(size_t begin, size_t end);
+  void writeDirectoryPagesLocked();
+  void normalSplitLocked(
+      size_t x, size_t local_depth, PageID_t first, PageID_t second);
+  void expandDirectoryLocked(size_t x, PageID_t first, PageID_t second);
+
+  void writeDirectoryHeaderAtAsyncLocked(
+      coroutine<void>::push_type& sink,
+      int index,
+      PageID_t header_page_id,
+      size_t depth,
+      size_t capacity,
+      const std::vector<PageID_t>& dir_page_ids);
+  void persistDirectoryHeaderAsyncLocked(coroutine<void>::push_type& sink,
+                                         int index);
+  void persistRootPageAsyncLocked(
+      coroutine<void>::push_type& sink, int index, PageID_t header_page_id);
+  void writeDirectoryPageRangeAsyncLocked(
+      coroutine<void>::push_type& sink, int index, size_t begin, size_t end);
+  void normalSplitAsyncLocked(
+      coroutine<void>::push_type& sink,
+      int index,
+      size_t x,
+      size_t local_depth,
+      PageID_t first,
+      PageID_t second);
+  void expandDirectoryAsyncLocked(
+      coroutine<void>::push_type& sink,
+      int index,
+      size_t x,
+      PageID_t first,
+      PageID_t second);
+
+  // Shared QD=256 batched read/modify/write engine behind BatchPut and
+  // BatchPutWithOld. Passing old_pointers == nullptr collapses duplicate keys
+  // and skips change tracking.
+  void BatchPutImpl(base::ConstArray<Key_t> keys,
+                    Value_t* pointers,
+                    Value_t* old_pointers,
+                    unsigned tid);
+
+  PageID_t dir_header_page_id = INVALID_PAGE;
+  PageID_t root_page_id       = kRootPageId;
+  DirectoryCache dir_cache_;
   mutable std::shared_mutex dir_mutex;
   mutable std::mutex segment_locks_mutex;
   mutable std::unordered_map<PageID_t, std::unique_ptr<std::shared_mutex>>
@@ -158,6 +277,11 @@ private:
   // Test-only: RECSTORE_CCEH_MAX_DEPTH clamps the directory depth so tests can
   // reach the cap without inserting ~33M keys.
   size_t max_depth_ = DirectoryHeader::kMaxDepth;
+
+  // Bound on how many unique segment pages one batched I/O window touches.
+  // IoUringBackend allows queue_cnt/2 in-flight requests; staying at or below
+  // that keeps io_uring_get_sqe() from ever returning nullptr.
+  size_t batch_window_ = 256;
 
   Value_t FindAnyway(const Key_t&);
 };

@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -17,7 +18,9 @@
 #include <unistd.h>
 
 #include "memory/shm_file.h"
+#include "storage/io_backend/force_link.h"
 #include "storage/kv_engine/engine_composite.h"
+#include "test_io_uring_helper.h"
 
 namespace {
 
@@ -28,15 +31,14 @@ public:
   using DramValueStore::DramValueStore;
 
   void ReadValue(uint64_t handle, std::string& value) override {
-    if (block_next_.exchange(false)) {
-      read_entered_.store(true);
-      std::unique_lock<std::mutex> lock(wait_mu_);
-      cv_.wait_for(lock, std::chrono::seconds(2), [this] {
-        return put_done_.load();
-      });
-      put_landed_during_read_.store(put_done_.load());
-    }
+    WaitOnce();
     DramValueStore::ReadValue(handle, value);
+  }
+
+  void BatchRead(const std::vector<uint64_t>& handles,
+                 std::vector<ReadResult>& out_results) override {
+    WaitOnce();
+    ValueStore::BatchRead(handles, out_results);
   }
 
   void BlockNextRead() { block_next_.store(true); }
@@ -57,6 +59,17 @@ public:
   bool PutLandedDuringRead() const { return put_landed_during_read_.load(); }
 
 private:
+  void WaitOnce() {
+    if (block_next_.exchange(false)) {
+      read_entered_.store(true);
+      std::unique_lock<std::mutex> lock(wait_mu_);
+      cv_.wait_for(lock, std::chrono::seconds(2), [this] {
+        return put_done_.load();
+      });
+      put_landed_during_read_.store(put_done_.load());
+    }
+  }
+
   std::atomic<bool> block_next_{false};
   std::atomic<bool> read_entered_{false};
   std::atomic<bool> put_done_{false};
@@ -68,6 +81,7 @@ private:
 class KVEngineCheckpointTest : public ::testing::Test {
 protected:
   void SetUp() override {
+    ForceLinkIOBackends();
     root_ = std::filesystem::temp_directory_path() /
             ("recstore-kv-checkpoint-" + std::to_string(getpid()));
     std::filesystem::remove_all(root_);
@@ -82,7 +96,9 @@ protected:
 
   std::unique_ptr<KVEngineComposite>
   MakeEngine(const std::string& name,
-             const std::string& index_type = "DRAM_UNORDERED_MAP") {
+             const std::string& index_type = "DRAM_UNORDERED_MAP",
+             size_t capacity               = 1024,
+             size_t allocator_bytes        = 1024 * 1024) {
     const std::filesystem::path value_path = root_ / name / "value";
     std::filesystem::create_directories(value_path.parent_path());
 
@@ -90,14 +106,40 @@ protected:
     config.num_threads_ = 2;
     config.json_config_ = {
         {"engine_type", "KVEngineComposite"},
-        {"capacity", 1024},
+        {"capacity", capacity},
         {"index", {{"type", index_type}}},
         {"value",
          {{"type", "DRAM_VALUE_STORE"},
           {"path", value_path.string()},
           {"default_value_size_hint", 4 * sizeof(float)},
           {"dram_allocator",
-           {{"type", "PERSIST_LOOP_SLAB"}, {"capacity_bytes", 1024 * 1024}}}}}};
+           {{"type", "PERSIST_LOOP_SLAB"},
+            {"capacity_bytes", allocator_bytes}}}}}};
+    return std::make_unique<KVEngineComposite>(config);
+  }
+
+  std::unique_ptr<KVEngineComposite>
+  MakeSsdEngine(const std::string& name, size_t capacity, size_t value_size) {
+    const std::filesystem::path dir = root_ / name;
+    std::filesystem::create_directories(dir);
+    BaseKVConfig config;
+    config.num_threads_ = 2;
+    config.json_config_ = {
+        {"engine_type", "KVEngineComposite"},
+        {"capacity", capacity},
+        {"index", {{"type", "DRAM_UNORDERED_MAP"}}},
+        {"value",
+         {{"type", "SSD_VALUE_STORE"},
+          {"path", (dir / "value_pages.db").string()},
+          {"default_value_size_hint", value_size},
+          {"ssd_allocator",
+           {{"type", "SSD_SLAB"},
+            {"capacity_bytes", 128ULL << 20},
+            {"size_classes", {128, 256, 512, 1024, 4096}},
+            {"io",
+             {{"type", "IOURING"},
+              {"queue_depth", 64},
+              {"base_offset_bytes", 4096}}}}}}}};
     return std::make_unique<KVEngineComposite>(config);
   }
 
@@ -574,6 +616,150 @@ TEST_F(KVEngineCheckpointTest, RejectsMetadataMismatchAndMalformedFiles) {
   EXPECT_FALSE(
       corrupt_value_target->LoadCheckpoint(corrupt_value.string(), metadata));
   EXPECT_EQ(corrupt_value_target->CheckpointRecordCount(), 0);
+}
+
+TEST_F(KVEngineCheckpointTest,
+       ActiveKeyCountIsExactAcrossOverwritesAndDeletes) {
+  auto engine               = MakeEngine("active-count");
+  const std::string value   = FloatBytes(std::array<float, 4>{1, 2, 3, 4});
+  const std::string updated = FloatBytes(std::array<float, 4>{4, 3, 2, 1});
+  constexpr uint64_t kKeys  = 1000;
+  for (uint64_t key = 0; key < kKeys; ++key)
+    engine->Put(key, value, static_cast<unsigned>(key % 2));
+  EXPECT_EQ(engine->ActiveKeyCount(), kKeys);
+
+  // Overwriting every key from either thread must not double count.
+  for (uint64_t key = 0; key < kKeys; ++key)
+    engine->Put(key, updated, static_cast<unsigned>((key + 1) % 2));
+  EXPECT_EQ(engine->ActiveKeyCount(), kKeys);
+
+  uint64_t expected = kKeys;
+  for (uint64_t batch = 0; batch < 10; ++batch) {
+    std::vector<uint64_t> keys;
+    for (uint64_t i = 0; i < 100; ++i)
+      keys.push_back(batch * 100 + i);
+    EXPECT_EQ(engine->BatchDelete(base::ConstArray<uint64_t>(keys), 0), 100U);
+    expected -= 100;
+    EXPECT_EQ(engine->ActiveKeyCount(), expected);
+  }
+  EXPECT_EQ(engine->ActiveKeyCount(), 0U);
+
+  // Reinserting deleted keys counts them again, and the checkpoint agrees.
+  for (uint64_t key = 0; key < kKeys / 2; ++key)
+    engine->Put(key, value, 0);
+  EXPECT_EQ(engine->ActiveKeyCount(), kKeys / 2);
+  const std::string metadata = R"({"run_id":"active-count"})";
+  const auto checkpoint      = root_ / "active-count.ckpt";
+  ASSERT_TRUE(engine->SaveCheckpoint(checkpoint.string(), metadata));
+  EXPECT_EQ(engine->CheckpointRecordCount(), kKeys / 2);
+  engine.reset();
+
+  auto restored = MakeEngine("active-count-restored");
+  ASSERT_TRUE(restored->LoadCheckpoint(checkpoint.string(), metadata));
+  EXPECT_EQ(restored->CheckpointRecordCount(), kKeys / 2);
+}
+
+TEST_F(KVEngineCheckpointTest, ActiveKeyCountIsExactUnderConcurrentPuts) {
+  auto engine             = MakeEngine("active-count-mt");
+  const std::string value = FloatBytes(std::array<float, 4>{1, 2, 3, 4});
+  std::vector<std::thread> writers;
+  for (unsigned tid = 0; tid < 2; ++tid) {
+    writers.emplace_back([&, tid]() {
+      const uint64_t begin = tid == 0 ? 0 : 200;
+      for (uint64_t key = begin; key < begin + 300; ++key)
+        engine->Put(key, value, tid);
+    });
+  }
+  for (auto& writer : writers)
+    writer.join();
+  EXPECT_EQ(engine->ActiveKeyCount(), 500U);
+
+  // Both threads overwrite the same key range; the count is still the number
+  // of distinct live keys.
+  writers.clear();
+  for (unsigned tid = 0; tid < 2; ++tid) {
+    writers.emplace_back([&, tid]() {
+      for (uint64_t key = 0; key < 500; ++key)
+        engine->Put(key, value, tid);
+    });
+  }
+  for (auto& writer : writers)
+    writer.join();
+  EXPECT_EQ(engine->ActiveKeyCount(), 500U);
+  EXPECT_EQ(engine->CheckpointRecordCount(), 500U);
+  const std::string metadata = R"({"run_id":"active-count-mt"})";
+  const auto checkpoint      = root_ / "active-count-mt.ckpt";
+  ASSERT_TRUE(engine->SaveCheckpoint(checkpoint.string(), metadata));
+  EXPECT_EQ(engine->CheckpointRecordCount(), 500U);
+}
+
+TEST_F(KVEngineCheckpointTest, ChunkedDumpRoundTripsMoreThanOneReadChunk) {
+  constexpr size_t kRecords   = 5000;
+  constexpr size_t kValueSize = 512;
+  auto source =
+      MakeEngine("chunked-dram", "DRAM_UNORDERED_MAP", 8192, 64ULL << 20);
+  for (uint64_t key = 0; key < kRecords; ++key) {
+    std::string value(kValueSize, static_cast<char>(key & 0xff));
+    std::memcpy(value.data(), &key, sizeof(key));
+    source->Put(key, value, 0);
+  }
+  EXPECT_EQ(source->ActiveKeyCount(), kRecords);
+
+  const std::string metadata = R"({"run_id":"chunked-dram"})";
+  const auto checkpoint      = root_ / "chunked-dram.ckpt";
+  ASSERT_TRUE(source->SaveCheckpoint(checkpoint.string(), metadata));
+  source.reset();
+
+  auto restored = MakeEngine(
+      "chunked-dram-restored", "DRAM_UNORDERED_MAP", 8192, 64ULL << 20);
+  ASSERT_TRUE(restored->LoadCheckpoint(checkpoint.string(), metadata));
+  EXPECT_EQ(restored->CheckpointRecordCount(), kRecords);
+  for (uint64_t key :
+       {uint64_t{0},
+        uint64_t{1},
+        uint64_t{4095},
+        uint64_t{4096},
+        uint64_t{4097},
+        kRecords - 1}) {
+    std::string value;
+    restored->Get(key, value, 0);
+    ASSERT_EQ(value.size(), kValueSize);
+    uint64_t stored_key = 0;
+    std::memcpy(&stored_key, value.data(), sizeof(stored_key));
+    EXPECT_EQ(stored_key, key);
+    EXPECT_EQ(static_cast<unsigned char>(value[sizeof(key)]),
+              static_cast<unsigned char>(key & 0xff));
+  }
+}
+
+TEST_F(KVEngineCheckpointTest, ChunkedDumpRoundTripsOnSsdSlab) {
+  std::string reason;
+  if (!test_utils::CanUseIoUring(&reason))
+    GTEST_SKIP() << reason;
+  constexpr size_t kRecords   = 5000;
+  constexpr size_t kValueSize = 512;
+  auto source = MakeSsdEngine("chunked-ssd", kRecords, kValueSize);
+  for (uint64_t key = 0; key < kRecords; ++key) {
+    std::string value(kValueSize, static_cast<char>(key & 0xff));
+    std::memcpy(value.data(), &key, sizeof(key));
+    source->Put(key, value, 0);
+  }
+  EXPECT_EQ(source->ActiveKeyCount(), kRecords);
+
+  const std::string metadata = R"({"run_id":"chunked-ssd"})";
+  const auto checkpoint      = root_ / "chunked-ssd.ckpt";
+  ASSERT_TRUE(source->SaveCheckpoint(checkpoint.string(), metadata));
+  source.reset();
+
+  auto restored = MakeSsdEngine("chunked-ssd-restored", kRecords, kValueSize);
+  ASSERT_TRUE(restored->LoadCheckpoint(checkpoint.string(), metadata));
+  EXPECT_EQ(restored->CheckpointRecordCount(), kRecords);
+  std::string value;
+  restored->Get(4096, value, 0);
+  ASSERT_EQ(value.size(), kValueSize);
+  uint64_t stored_key = 0;
+  std::memcpy(&stored_key, value.data(), sizeof(stored_key));
+  EXPECT_EQ(stored_key, 4096U);
 }
 
 } // namespace

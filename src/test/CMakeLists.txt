@@ -107,13 +107,11 @@ target_link_libraries(test_ssd_layout PUBLIC
 )
 add_test(NAME test_ssd_layout COMMAND test_ssd_layout)
 
-# CCEH has no build target of its own; compile it into this test so the
-# index implementation is exercised without changing the production build.
 add_executable(test_cceh
     test_cceh.cpp
-    ${PROJECT_SOURCE_DIR}/src/storage/index/ssd/CCEH.cpp
 )
 target_link_libraries(test_cceh PUBLIC
+    cceh
     base
     io_backend
     boost_context
@@ -220,6 +218,22 @@ target_link_libraries(test_optimizer PUBLIC
 )
 add_test(NAME test_optimizer COMMAND test_optimizer)
 
+# AdamW/AdaGrad persistence against the real composite engine.
+add_executable(test_optimizer_kv test_optimizer_kv.cpp)
+target_link_libraries(test_optimizer_kv PUBLIC
+    extendible_hash
+    base
+    base_memory
+    ps_common
+    kv_engine
+    sparse_tensor
+    gtest
+    gtest_main
+    pthread
+    TBB::tbb
+)
+add_test(NAME test_optimizer_kv COMMAND test_optimizer_kv)
+
 add_executable(test_shm_file test_shm_file.cpp)
 target_link_libraries(test_shm_file PUBLIC
     base
@@ -258,7 +272,9 @@ if(TARGET hps_backend_support)
     list(APPEND RECSTORE_KVENGINE_TEST_DEFS RECSTORE_TEST_ENABLE_HPS_ENGINE)
 endif()
 
-add_executable(test_kvengine test_kvengine.cpp)
+add_executable(test_kvengine
+    test_kvengine.cpp
+)
 target_compile_definitions(test_kvengine PRIVATE ${RECSTORE_KVENGINE_TEST_DEFS})
 target_link_libraries(test_kvengine PUBLIC
     extendible_hash
