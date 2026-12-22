@@ -181,6 +181,8 @@ struct PendingPut {
   size_t out_index;
 };
 
+} // namespace
+
 // Recovery is opt-in (DEFAULT OFF). main's open always starts a fresh index,
 // and silently reloading an existing file desynchronises KVEngineComposite's
 // checkpoint tracker, which starts empty when the engine is constructed.
@@ -204,8 +206,6 @@ bool RecoverIndexRequested(const BaseKVConfig& config) {
   }
   return enabled;
 }
-
-} // namespace
 
 class ExponentialBackoff {
 public:

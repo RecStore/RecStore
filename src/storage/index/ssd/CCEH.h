@@ -136,6 +136,10 @@ struct RootPage {
 
 static_assert(sizeof(RootPage) == PAGE_SIZE, "RootPage must fit one page");
 
+// Returns whether this config asks CCEH to reload an existing directory.
+// RECSTORE_CCEH_RECOVER overrides the JSON switches when set.
+bool RecoverIndexRequested(const BaseKVConfig& config);
+
 class CCEH : public Index {
 public:
   CCEH(const BaseKVConfig& config);

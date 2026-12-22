@@ -2117,6 +2117,87 @@ TEST(KVEngineCompositeConfigTest, DramValueStoreAcceptsDevShmPath) {
   EXPECT_NO_THROW(CreateCompositeEngine(cfg));
 }
 
+TEST(KVEngineCompositeConfigTest, SsdIndexOptInRecoveryIsRejected) {
+  struct ScopedCcehRecoverEnv {
+    bool had_value = false;
+    std::string value;
+    ScopedCcehRecoverEnv() {
+      if (const char* raw = std::getenv("RECSTORE_CCEH_RECOVER")) {
+        had_value = true;
+        value     = raw;
+      }
+      unsetenv("RECSTORE_CCEH_RECOVER");
+    }
+    ~ScopedCcehRecoverEnv() {
+      if (had_value)
+        setenv("RECSTORE_CCEH_RECOVER", value.c_str(), 1);
+      else
+        unsetenv("RECSTORE_CCEH_RECOVER");
+    }
+  } env_guard;
+
+  const std::string test_dir =
+      "/tmp/test_kv_engine_ssd_recovery_" + std::to_string(getpid());
+  const std::string value_dir =
+      "/dev/shm/test_kv_engine_ssd_recovery_" + std::to_string(getpid());
+  std::filesystem::remove_all(test_dir);
+  std::filesystem::remove_all(value_dir);
+  std::filesystem::create_directories(test_dir);
+  std::filesystem::create_directories(value_dir);
+
+  BaseKVConfig cfg;
+  cfg.num_threads_ = 1;
+  cfg.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 1024},
+      {"index",
+       {{"type", "SSD_EXTENDIBLE_HASH"},
+        {"path", test_dir + "/index_pages.db"},
+        {"io",
+         {{"type", "IOURING"},
+          {"queue_depth", 512},
+          {"base_offset_bytes", 0}}}}},
+      {"value",
+       {{"type", "DRAM_VALUE_STORE"},
+        {"path", value_dir + "/value"},
+        {"default_value_size_hint", 128},
+        {"dram_allocator",
+         {{"type", "PERSIST_LOOP_SLAB"}, {"capacity_bytes", 1024 * 128}}}}}};
+  for (const char* index_type : {"SSD_EXTENDIBLE_HASH", "SSD"}) {
+    cfg.json_config_["index"]["type"]    = index_type;
+    cfg.json_config_["index"]["recover"] = true;
+    try {
+      CreateCompositeEngine(cfg);
+      FAIL() << "expected SSD index recovery to be rejected for " << index_type;
+    } catch (const std::invalid_argument& e) {
+      EXPECT_NE(std::string(e.what()).find("checkpoint tracker"),
+                std::string::npos);
+    }
+  }
+
+  cfg.json_config_["index"]["recover"] = false;
+  cfg.json_config_["recover_index"]    = true;
+  EXPECT_THROW(CreateCompositeEngine(cfg), std::invalid_argument);
+  cfg.json_config_.erase("recover_index");
+
+  ASSERT_EQ(setenv("RECSTORE_CCEH_RECOVER", "1", 1), 0);
+  EXPECT_THROW(CreateCompositeEngine(cfg), std::invalid_argument);
+  ASSERT_EQ(unsetenv("RECSTORE_CCEH_RECOVER"), 0);
+
+  std::string reason;
+  if (!test_utils::CanUseIoUring(&reason)) {
+    std::filesystem::remove_all(test_dir);
+    std::filesystem::remove_all(value_dir);
+    GTEST_SKIP() << reason;
+  }
+  EXPECT_NO_THROW({
+    std::unique_ptr<BaseKV> engine = CreateCompositeEngine(cfg);
+    EXPECT_NE(engine, nullptr);
+  });
+  std::filesystem::remove_all(test_dir);
+  std::filesystem::remove_all(value_dir);
+}
+
 TEST(KVEngineTableValueSizeTest, RegisteredTagBoundsReadsAndWrites) {
   const std::string test_dir =
       "/dev/shm/test_kv_table_value_size_" + std::to_string(getpid());
