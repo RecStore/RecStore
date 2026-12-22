@@ -29,6 +29,7 @@
 #include "storage/index/dram/extendible_hash_index.h"
 #include "storage/index/dram/pet_hash_index.h"
 #include "storage/index/dram/unordered_map_index.h"
+#include "storage/index/ssd/CCEH.h"
 #include "storage/index/utils/hash.h"
 #include "storage/kv_engine/base_kv.h"
 #include "storage/kv_engine/checkpoint_format.h"
@@ -96,7 +97,14 @@ public:
     const auto& j                = config.json_config_;
     const std::string index_type = j.at("index").at("type").get<std::string>();
     const std::string value_type = j.at("value").at("type").get<std::string>();
-    using IF                     = base::Factory<Index, const BaseKVConfig&>;
+    if ((index_type == "SSD" || index_type == "SSD_EXTENDIBLE_HASH") &&
+        RecoverIndexRequested(config)) {
+      throw std::invalid_argument(
+          "CCEH recovery is not supported by KVEngineComposite because "
+          "recovered keys are not enumerable by the composite checkpoint "
+          "tracker");
+    }
+    using IF = base::Factory<Index, const BaseKVConfig&>;
     using VF = base::Factory<ValueStore, const BaseKVConfig&>;
     index_.reset(IF::NewInstance(index_type, config));
     value_store_.reset(VF::NewInstance(value_type, config));

@@ -2642,6 +2642,87 @@ TEST(KVEngineCompositeConfigTest, DramValueStoreAcceptsDevShmPath) {
   EXPECT_NO_THROW(CreateCompositeEngine(cfg));
 }
 
+TEST(KVEngineCompositeConfigTest, SsdIndexOptInRecoveryIsRejected) {
+  struct ScopedCcehRecoverEnv {
+    bool had_value = false;
+    std::string value;
+    ScopedCcehRecoverEnv() {
+      if (const char* raw = std::getenv("RECSTORE_CCEH_RECOVER")) {
+        had_value = true;
+        value     = raw;
+      }
+      unsetenv("RECSTORE_CCEH_RECOVER");
+    }
+    ~ScopedCcehRecoverEnv() {
+      if (had_value)
+        setenv("RECSTORE_CCEH_RECOVER", value.c_str(), 1);
+      else
+        unsetenv("RECSTORE_CCEH_RECOVER");
+    }
+  } env_guard;
+
+  const std::string test_dir =
+      "/tmp/test_kv_engine_ssd_recovery_" + std::to_string(getpid());
+  const std::string value_dir =
+      "/dev/shm/test_kv_engine_ssd_recovery_" + std::to_string(getpid());
+  std::filesystem::remove_all(test_dir);
+  std::filesystem::remove_all(value_dir);
+  std::filesystem::create_directories(test_dir);
+  std::filesystem::create_directories(value_dir);
+
+  BaseKVConfig cfg;
+  cfg.num_threads_ = 1;
+  cfg.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 1024},
+      {"index",
+       {{"type", "SSD_EXTENDIBLE_HASH"},
+        {"path", test_dir + "/index_pages.db"},
+        {"io",
+         {{"type", "IOURING"},
+          {"queue_depth", 512},
+          {"base_offset_bytes", 0}}}}},
+      {"value",
+       {{"type", "DRAM_VALUE_STORE"},
+        {"path", value_dir + "/value"},
+        {"default_value_size_hint", 128},
+        {"dram_allocator",
+         {{"type", "PERSIST_LOOP_SLAB"}, {"capacity_bytes", 1024 * 128}}}}}};
+  for (const char* index_type : {"SSD_EXTENDIBLE_HASH", "SSD"}) {
+    cfg.json_config_["index"]["type"]    = index_type;
+    cfg.json_config_["index"]["recover"] = true;
+    try {
+      CreateCompositeEngine(cfg);
+      FAIL() << "expected SSD index recovery to be rejected for " << index_type;
+    } catch (const std::invalid_argument& e) {
+      EXPECT_NE(std::string(e.what()).find("checkpoint tracker"),
+                std::string::npos);
+    }
+  }
+
+  cfg.json_config_["index"]["recover"] = false;
+  cfg.json_config_["recover_index"]    = true;
+  EXPECT_THROW(CreateCompositeEngine(cfg), std::invalid_argument);
+  cfg.json_config_.erase("recover_index");
+
+  ASSERT_EQ(setenv("RECSTORE_CCEH_RECOVER", "1", 1), 0);
+  EXPECT_THROW(CreateCompositeEngine(cfg), std::invalid_argument);
+  ASSERT_EQ(unsetenv("RECSTORE_CCEH_RECOVER"), 0);
+
+  std::string reason;
+  if (!test_utils::CanUseIoUring(&reason)) {
+    std::filesystem::remove_all(test_dir);
+    std::filesystem::remove_all(value_dir);
+    GTEST_SKIP() << reason;
+  }
+  EXPECT_NO_THROW({
+    std::unique_ptr<BaseKV> engine = CreateCompositeEngine(cfg);
+    EXPECT_NE(engine, nullptr);
+  });
+  std::filesystem::remove_all(test_dir);
+  std::filesystem::remove_all(value_dir);
+}
+
 TEST(KVEngineTableValueSizeTest, RegisteredTagBoundsReadsAndWrites) {
   const std::string test_dir =
       "/dev/shm/test_kv_table_value_size_" + std::to_string(getpid());
@@ -3453,4 +3534,88 @@ TEST(KVEngineFlatReadTest, DramRowsMissingPositionsEmptyBatchColdAndWarm) {
   test.SetUp();
   ASSERT_NE(test.engine_, nullptr);
   test.EmptyBatchSucceedsBeforeAndAfterLookup();
+}
+
+TEST(KVEngineCompositeBatchPutTest,
+     SsdExtendibleHashBatchPutUpdatesValuesAndRetiresHandles) {
+  std::string reason;
+  if (!test_utils::CanUseIoUring(&reason))
+    GTEST_SKIP() << reason;
+
+  const std::string test_dir =
+      "/tmp/test_kv_engine_ssd_batchput_" + std::to_string(getpid());
+  std::filesystem::remove_all(test_dir);
+  std::filesystem::create_directories(test_dir);
+
+  BaseKVConfig cfg;
+  cfg.num_threads_ = 4;
+  cfg.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 4096},
+      {"index",
+       {{"type", "SSD_EXTENDIBLE_HASH"},
+        {"path", test_dir + "/index_pages.db"},
+        {"io",
+         {{"type", "IOURING"},
+          {"queue_depth", 512},
+          {"base_offset_bytes", 0}}}}},
+      {"value",
+       {{"type", "SSD_VALUE_STORE"},
+        {"default_value_size_hint", 128},
+        {"path", test_dir + "/value_pages.db"},
+        {"ssd_allocator",
+         {{"type", "SSD_SLAB"},
+          {"capacity_bytes", 128 * 1024 * 1024},
+          {"size_classes", {128, 256, 512, 1024, 4096}},
+          {"io",
+           {{"type", "IOURING"},
+            {"queue_depth", 512},
+            {"base_offset_bytes", 4096}}}}}}}};
+
+  std::unique_ptr<BaseKV> engine = CreateCompositeEngine(cfg);
+  ASSERT_NE(engine, nullptr);
+
+  constexpr size_t kKeys      = 256;
+  constexpr int kFloatsPerRow = 32;
+  constexpr int kRounds       = 8;
+  std::vector<uint64_t> keys(kKeys);
+  for (size_t i = 0; i < kKeys; ++i)
+    keys[i] = 5000 + i;
+
+  auto make_rows = [&](int round, std::vector<std::vector<float>>& storage) {
+    storage.assign(kKeys, std::vector<float>(kFloatsPerRow, 0.0f));
+    for (size_t i = 0; i < kKeys; ++i)
+      for (int j = 0; j < kFloatsPerRow; ++j)
+        storage[i][j] = static_cast<float>(round * 100000 + i * 100 + j);
+  };
+
+  for (int round = 0; round < kRounds; ++round) {
+    std::vector<std::vector<float>> storage;
+    make_rows(round, storage);
+    std::vector<base::ConstArray<float>> rows;
+    rows.reserve(kKeys);
+    for (const auto& row : storage)
+      rows.emplace_back(row.data(), static_cast<int>(row.size()));
+
+    // Every round overwrites all keys through BatchPut, which reaches the
+    // index through CCEH::BatchPutWithOld and retires the replaced handles.
+    engine->BatchPut(
+        base::ConstArray<uint64_t>(keys.data(), keys.size()), &rows, 0);
+
+    std::vector<base::ConstArray<float>> out;
+    engine->BatchGet(
+        base::ConstArray<uint64_t>(keys.data(), keys.size()), &out, 0);
+    ASSERT_EQ(out.size(), kKeys);
+    for (size_t i = 0; i < kKeys; ++i) {
+      ASSERT_EQ(out[i].Size(), kFloatsPerRow) << "key=" << keys[i];
+      for (int j = 0; j < kFloatsPerRow; ++j)
+        ASSERT_FLOAT_EQ(out[i][j], storage[i][j])
+            << "round=" << round << " key=" << keys[i] << " idx=" << j;
+    }
+  }
+
+  EXPECT_EQ(engine->ActiveKeyCount(), static_cast<uint64_t>(kKeys));
+
+  engine.reset();
+  std::filesystem::remove_all(test_dir);
 }
