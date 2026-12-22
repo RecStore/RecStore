@@ -2704,9 +2704,9 @@ private:
           break;
         }
         for (size_t i = 0; i < count; ++i) {
-          const uint64_t key      = keys[begin + i];
-          const size_t expected   = TableValueBytes(key);
-          const auto& data        = results[i].data;
+          const uint64_t key    = keys[begin + i];
+          const size_t expected = TableValueBytes(key);
+          const auto& data      = results[i].data;
           if (expected != 0 && data.size() < expected) {
             LOG(ERROR)
                 << "KVEngine checkpoint read returned fewer bytes than the "
