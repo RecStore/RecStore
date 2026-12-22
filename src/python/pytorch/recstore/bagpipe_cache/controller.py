@@ -393,6 +393,29 @@ class BagPipeCacheController(
         """Drop compact ids beyond the bookkeeping space (unknown table / out-of-range row; should not occur)."""
         return compact[compact < self._latest_dev.numel()]
 
+    def _host_scalars(self, *values: torch.Tensor) -> Tuple:
+        """Read several scalars back from the device in one host transfer.
+
+        Every independent ``.item()`` blocks the host until the device queue
+        drains, so a path that needs two counts pays the round-trip twice.
+        Stacking them into one tensor issues a single device->host copy.  The
+        result keeps the source kind: integer counters stay ``int``, floating
+        accumulators stay ``float``.
+        """
+        if not values:
+            return ()
+        if len(values) == 1:
+            return (values[0].item(),)
+        dtype = (
+            torch.float64
+            if any(value.dtype.is_floating_point for value in values)
+            else torch.int64
+        )
+        packed = torch.stack(
+            [value.reshape(()).to(dtype=dtype) for value in values]
+        )
+        return tuple(packed.tolist())
+
     def _hot_add(self, key: str, count: torch.Tensor) -> None:
         """Hot-path counter accumulation: GPU scalar when available (no synchronization), host float otherwise."""
         acc = self._hot_stats_dev.get(key)
@@ -441,10 +464,15 @@ class BagPipeCacheController(
 
     def _refresh_count_snapshots(self) -> int:
         """Refresh exact counts during a cleanup run, never on skipped steps."""
-        self._cached_count_exact = self._cached_count()
+        # Both counts come from one device drain: two independent readbacks
+        # would each block on the same queue.
+        cached, dirty = self._host_scalars(
+            self._cached_dev.sum(), self._dirty_dev.sum()
+        )
+        self._cached_count_exact = cached
         self._cached_insert_attempts = 0
         self._cached_removed = 0
-        self._dirty_count_snapshot = self._dirty_count()
+        self._dirty_count_snapshot = dirty
         self._dirty_mark_attempts = 0
         self._dirty_cleared = 0
         return self._cached_count_exact
