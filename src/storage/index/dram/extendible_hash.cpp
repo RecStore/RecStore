@@ -261,7 +261,7 @@ Block** Block::Split(void) {
 #endif
 }
 
-bool Block::Delete(Key_t& key) {
+bool Block::Delete(Key_t& key, Value_t* old_value) {
   if (sema == -1)
     return false;
 
@@ -277,6 +277,8 @@ bool Block::Delete(Key_t& key) {
   bool found = false;
   for (unsigned i = 0; i < kNumSlot; ++i) {
     if (_[i].key == key) {
+      if (old_value != nullptr)
+        *old_value = _[i].value;
       _[i].key = INVALID;
       found    = true;
       break;
@@ -531,17 +533,17 @@ bool ExtendibleHash::InsertOnly(Key_t& key, Value_t value) {
   return false;
 }
 
-DeleteStatus ExtendibleHash::Delete(Key_t& key) {
+DeleteStatus ExtendibleHash::Delete(Key_t& key, Value_t* old_value) {
   auto key_hash = h(&key, sizeof(key));
   std::shared_lock<std::shared_mutex> lock(ShardFor(key_hash));
   auto x        = DirectoryIndex(key_hash);
   Block* target = dir._[x];
-  bool success  = target->Delete(key);
+  bool success  = target->Delete(key, old_value);
 
   if (!success && target->sema == -1) {
     std::this_thread::yield();
     x       = (key_hash % dir.capacity);
-    success = dir._[x]->Delete(key);
+    success = dir._[x]->Delete(key, old_value);
   }
   return success ? DeleteStatus::kDeleted : DeleteStatus::kNotFound;
 }

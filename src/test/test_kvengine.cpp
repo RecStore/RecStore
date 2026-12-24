@@ -156,10 +156,13 @@ public:
     }
   }
 
-  DeleteStatus Delete(Key_t& key) override {
+  DeleteStatus Delete(Key_t& key, Value_t* old_value = nullptr) override {
     const auto it = entries_.find(key);
     if (it == entries_.end()) {
       return DeleteStatus::kNotFound;
+    }
+    if (old_value != nullptr) {
+      *old_value = it->second;
     }
     entries_.erase(it);
     return DeleteStatus::kDeleted;
@@ -3615,6 +3618,106 @@ TEST(KVEngineCompositeBatchPutTest,
   }
 
   EXPECT_EQ(engine->ActiveKeyCount(), static_cast<uint64_t>(kKeys));
+
+  engine.reset();
+  std::filesystem::remove_all(test_dir);
+}
+
+TEST(KVEngineCompositeBatchPutTest,
+     SsdExtendibleHashBatchDeleteRemovesRowsAndFreesValueSlots) {
+  std::string reason;
+  if (!test_utils::CanUseIoUring(&reason))
+    GTEST_SKIP() << reason;
+
+  const std::string test_dir =
+      "/tmp/test_kv_engine_ssd_delete_" + std::to_string(getpid());
+  std::filesystem::remove_all(test_dir);
+  std::filesystem::create_directories(test_dir);
+
+  BaseKVConfig cfg;
+  cfg.num_threads_ = 2;
+  cfg.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 4096},
+      {"index",
+       {{"type", "SSD_EXTENDIBLE_HASH"},
+        {"path", test_dir + "/index_pages.db"},
+        {"io",
+         {{"type", "IOURING"},
+          {"queue_depth", 512},
+          {"base_offset_bytes", 0}}}}},
+      {"value",
+       {{"type", "SSD_VALUE_STORE"},
+        {"default_value_size_hint", 64},
+        {"path", test_dir + "/value_pages.db"},
+        {"ssd_allocator",
+         {{"type", "SSD_BUDDY"},
+          {"capacity_bytes", 128 * 32},
+          {"min_block_size", 128},
+          {"max_block_size", 128},
+          {"io",
+           {{"type", "IOURING"},
+            {"queue_depth", 512},
+            {"base_offset_bytes", 4096}}}}}}}};
+
+  std::unique_ptr<BaseKV> engine = CreateCompositeEngine(cfg);
+  ASSERT_NE(engine, nullptr);
+
+  constexpr size_t kKeys      = 16;
+  constexpr int kFloatsPerRow = 16;
+  auto make_row               = [](float base) {
+    std::vector<float> row(kFloatsPerRow);
+    for (int i = 0; i < kFloatsPerRow; ++i)
+      row[i] = base + static_cast<float>(i);
+    return row;
+  };
+
+  std::vector<uint64_t> keys(kKeys);
+  for (size_t i = 0; i < kKeys; ++i) {
+    keys[i]        = 7000 + i;
+    const auto row = make_row(static_cast<float>(i * 100));
+    engine->Put(keys[i],
+                std::string_view(reinterpret_cast<const char*>(row.data()),
+                                 row.size() * sizeof(float)),
+                0);
+  }
+  EXPECT_EQ(engine->ActiveKeyCount(), static_cast<uint64_t>(kKeys));
+  EXPECT_NE(engine->ExtraResultFields().find(" ssd_live_allocs=16 "),
+            std::string::npos)
+      << engine->ExtraResultFields();
+
+  EXPECT_EQ(engine->BatchDelete(
+                base::ConstArray<uint64_t>(keys.data(), keys.size()), 0),
+            static_cast<uint64_t>(kKeys));
+  EXPECT_EQ(engine->ActiveKeyCount(), 0u);
+  for (uint64_t key : keys)
+    EXPECT_FALSE(engine->Exists(key, 0)) << "key=" << key;
+  EXPECT_NE(engine->ExtraResultFields().find(" ssd_live_allocs=0 "),
+            std::string::npos)
+      << engine->ExtraResultFields();
+
+  // The freed value slots must be reusable: the buddy pool only holds 31
+  // slots of this size, so filling it again would fail if slots leaked.
+  for (size_t i = 0; i < kKeys; ++i) {
+    const auto row = make_row(static_cast<float>(i * 100 + 50));
+    engine->Put(keys[i],
+                std::string_view(reinterpret_cast<const char*>(row.data()),
+                                 row.size() * sizeof(float)),
+                0);
+  }
+  EXPECT_EQ(engine->ActiveKeyCount(), static_cast<uint64_t>(kKeys));
+  EXPECT_NE(engine->ExtraResultFields().find(" ssd_live_allocs=16 "),
+            std::string::npos)
+      << engine->ExtraResultFields();
+  std::vector<base::ConstArray<float>> out;
+  engine->BatchGet(
+      base::ConstArray<uint64_t>(keys.data(), keys.size()), &out, 0);
+  ASSERT_EQ(out.size(), kKeys);
+  for (size_t i = 0; i < kKeys; ++i) {
+    ASSERT_EQ(out[i].Size(), kFloatsPerRow);
+    for (int j = 0; j < kFloatsPerRow; ++j)
+      EXPECT_FLOAT_EQ(out[i][j], static_cast<float>(i * 100 + 50 + j));
+  }
 
   engine.reset();
   std::filesystem::remove_all(test_dir);

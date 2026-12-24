@@ -78,8 +78,11 @@ public:
   BatchGet(base::ConstArray<Key_t> keys, Value_t* pointers, unsigned tid) = 0;
   // kNotFound and kUnsupported must stay distinct: callers retire a value
   // handle only on kDeleted, and kUnsupported says the index cannot delete at
-  // all instead of pretending the key was already missing.
-  virtual DeleteStatus Delete(Key_t& key) = 0;
+  // all instead of pretending the key was already missing. On kDeleted,
+  // *old_value (when provided) receives the handle that was removed, so callers
+  // do not need a separate Get to learn what to retire. Implementations may
+  // rewrite key.
+  virtual DeleteStatus Delete(Key_t& key, Value_t* old_value = nullptr) = 0;
   // False when Delete() would always report kUnsupported, so callers can skip
   // a per-key Delete/Get scan and log one clear error instead.
   virtual bool SupportsDelete() const { return true; }

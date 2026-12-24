@@ -63,9 +63,10 @@ public:
 
   uint64_t Alloc(size_t size) override {
     const uint64_t handle = allocator_->Alloc(size);
-    return handle == SsdBlockAllocator::kInvalidHandle
-             ? kValueHandleNone
-             : handle;
+    if (handle == SsdBlockAllocator::kInvalidHandle)
+      return kValueHandleNone;
+    live_allocs_.fetch_add(1, std::memory_order_relaxed);
+    return handle;
   }
 
   void Write(uint64_t handle, const void* data, size_t size) override {
@@ -78,9 +79,10 @@ public:
   uint64_t AllocAndWrite(const void* data, size_t size) override {
     payload_written_bytes_.fetch_add(size, std::memory_order_relaxed);
     const uint64_t handle = allocator_->AllocAndWrite(data, size);
-    return handle == SsdBlockAllocator::kInvalidHandle
-             ? kValueHandleNone
-             : handle;
+    if (handle == SsdBlockAllocator::kInvalidHandle)
+      return kValueHandleNone;
+    live_allocs_.fetch_add(1, std::memory_order_relaxed);
+    return handle;
   }
 
   size_t Read(uint64_t handle, void* out_buf, size_t buf_size) override {
@@ -95,6 +97,7 @@ public:
   void Free(uint64_t handle) override {
     if (handle != kValueHandleNone) {
       allocator_->Free(handle);
+      live_allocs_.fetch_sub(1, std::memory_order_relaxed);
     }
   }
 
@@ -184,9 +187,12 @@ public:
               specs[i].size, std::memory_order_relaxed);
         }
         for (uint64_t handle : chunk_handles) {
-          handles.push_back(handle == SsdBlockAllocator::kInvalidHandle
-                                ? kValueHandleNone
-                                : handle);
+          if (handle == SsdBlockAllocator::kInvalidHandle) {
+            handles.push_back(kValueHandleNone);
+          } else {
+            live_allocs_.fetch_add(1, std::memory_order_relaxed);
+            handles.push_back(handle);
+          }
         }
       }
     } catch (...) {
@@ -217,7 +223,8 @@ public:
     const auto stats  = io_backend_->GetReadStats();
     const auto writes = io_backend_->GetWriteStats();
     std::ostringstream out;
-    out << " layout_strategy=plain" << " layout_page_reads=" << stats.page_reads
+    out << " ssd_live_allocs=" << live_allocs_.load(std::memory_order_relaxed)
+        << " layout_strategy=plain" << " layout_page_reads=" << stats.page_reads
         << " layout_bytes_read=" << stats.bytes_read
         << " layout_page_writes=" << writes.page_writes
         << " layout_bytes_written=" << writes.bytes_written
@@ -237,6 +244,7 @@ private:
   std::unique_ptr<SsdBlockAllocator> allocator_;
   std::atomic<uint64_t> payload_read_bytes_{0};
   std::atomic<uint64_t> payload_written_bytes_{0};
+  std::atomic<uint64_t> live_allocs_{0};
 };
 
 FACTORY_REGISTER(

@@ -735,7 +735,7 @@ public:
     LOG(FATAL) << "dict OOM";
     return nullptr;
   }
-  bool Delete(const KeyT& key) {
+  bool Delete(const KeyT& key, ValueT* old_value = nullptr) {
   RETRY:
     const uint64_t hash_value = Hash(key);
     const auto sign           = Sign(hash_value);
@@ -748,6 +748,8 @@ public:
         goto RETRY;
       const int id = chunk->Find(key, sign);
       if (id != -1) {
+        if (old_value != nullptr)
+          *old_value = chunk->Get(id)->second;
         DeleteLocked(pos, id);
         return true;
       }
