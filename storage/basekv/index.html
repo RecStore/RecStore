@@ -3114,7 +3114,7 @@
 </tr>
 <tr>
 <td><code>BatchDelete</code></td>
-<td>返回真正删除的 key 数；索引不支持删除时（CCEH）恒为 0，并记 <code>event=delete_unsupported</code> 日志，行留在原地</td>
+<td>返回真正删除的 key 数；索引不支持删除时恒为 0，并记 <code>event=delete_unsupported</code> 日志，行留在原地（当前内置索引均支持删除）</td>
 </tr>
 <tr>
 <td><code>BulkLoad</code></td>
