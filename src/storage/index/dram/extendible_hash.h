@@ -60,7 +60,7 @@ struct Block {
   void Insert4split(Key_t&, Value_t);
   bool Put(Key_t&, Value_t, size_t);
   Block** Split(void);
-  bool Delete(Key_t&);
+  bool Delete(Key_t&, Value_t* old_value = nullptr);
 
   void operator delete[](void* p) noexcept { std::free(p); }
   void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
@@ -135,7 +135,7 @@ class ExtendibleHash : public Index {
 public:
   ExtendibleHash(const BaseKVConfig& config);
   ~ExtendibleHash();
-  DeleteStatus Delete(Key_t&) override;
+  DeleteStatus Delete(Key_t&, Value_t* old_value = nullptr) override;
   // Diagnostic: number of distinct blocks reachable from the directory.
   size_t UniqueBlocks() const;
   double Utilization(void) override;

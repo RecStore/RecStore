@@ -214,21 +214,126 @@ TEST_F(CCEHTest, SimpleInsertAndGet) {
   EXPECT_EQ(ret_val, NONE);
 }
 
-TEST_F(CCEHTest, DeleteIsExplicitlyUnsupported) {
+TEST_F(CCEHTest, DeleteTombstonesSlotAndAllowsReuse) {
   CCEH cceh(config);
-  Key_t key = 100;
-  // The SSD index has no page-free path; it must report "unsupported" rather
-  // than "not found" so callers do not retire a value handle, and clear() must
-  // not abort the process.
-  EXPECT_FALSE(cceh.SupportsDelete());
-  EXPECT_EQ(cceh.Delete(key), DeleteStatus::kUnsupported);
-  EXPECT_EQ(cceh.DeleteUnsupportedCalls(), 1u);
+  EXPECT_TRUE(cceh.SupportsDelete());
+
+  Key_t key     = 100;
+  Value_t value = 200;
+  cceh.Put(key, value, 0);
+
+  Value_t old = NONE;
+  EXPECT_EQ(cceh.Delete(key, &old), DeleteStatus::kDeleted);
+  EXPECT_EQ(old, value);
+
+  Value_t got = 0;
+  cceh.Get(key, got, 0);
+  EXPECT_EQ(got, NONE);
+  EXPECT_EQ(cceh.Delete(key), DeleteStatus::kNotFound);
+
+  // The tombstoned slot is reusable by a later Put.
+  cceh.Put(key, 300, 0);
+  cceh.Get(key, got, 0);
+  EXPECT_EQ(got, static_cast<Value_t>(300));
+
+  Key_t missing = 987654;
+  EXPECT_EQ(cceh.Delete(missing), DeleteStatus::kNotFound);
 }
 
-TEST_F(CCEHTest, SsdIndexWrapperForwardsDeleteSupport) {
-  // KVEngineComposite only ever sees the factory wrapper, so the engine's
-  // delete-unsupported fast path depends on the wrapper forwarding
-  // SupportsDelete() instead of inheriting the "true" default.
+TEST_F(CCEHTest, DeleteAcrossSplitsPreservesOtherKeys) {
+  CCEH cceh(config);
+
+  const int num_keys = kSplitKeys;
+  for (int i = 0; i < num_keys; ++i) {
+    Key_t key = static_cast<Key_t>(i);
+    cceh.Put(key, static_cast<Value_t>(key * 3 + 1), 0);
+  }
+
+  for (int i = 0; i < num_keys; i += 2) {
+    Key_t key   = static_cast<Key_t>(i);
+    Value_t old = NONE;
+    EXPECT_EQ(cceh.Delete(key, &old), DeleteStatus::kDeleted) << "key " << i;
+    EXPECT_EQ(old, static_cast<Value_t>(key * 3 + 1)) << "key " << i;
+  }
+
+  // More inserts force further splits; tombstones must not be relocated and
+  // surviving entries must keep their values.
+  for (int i = 0; i < 2000; ++i) {
+    Key_t key = static_cast<Key_t>(10000 + i);
+    cceh.Put(key, static_cast<Value_t>(key * 5 + 2), 0);
+  }
+
+  for (int i = 0; i < num_keys; ++i) {
+    Key_t key   = static_cast<Key_t>(i);
+    Value_t got = 0;
+    cceh.Get(key, got, 0);
+    if (i % 2 == 0) {
+      EXPECT_EQ(got, NONE) << "deleted key " << i;
+      EXPECT_EQ(cceh.Delete(key), DeleteStatus::kNotFound) << "key " << i;
+    } else {
+      EXPECT_EQ(got, static_cast<Value_t>(key * 3 + 1)) << "key " << i;
+    }
+  }
+  for (int i = 0; i < 2000; ++i) {
+    Key_t key   = static_cast<Key_t>(10000 + i);
+    Value_t got = 0;
+    cceh.Get(key, got, 0);
+    EXPECT_EQ(got, static_cast<Value_t>(key * 5 + 2)) << "key " << key;
+  }
+}
+
+TEST_F(CCEHTest, ConcurrentDisjointPutDeleteGet) {
+  CCEH cceh(config);
+
+  constexpr int kThreads       = 8;
+  constexpr int kKeysPerThread = 256;
+  std::atomic<int> failures{0};
+
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      const Key_t base = static_cast<Key_t>(t * kKeysPerThread);
+      for (int i = 0; i < kKeysPerThread; ++i) {
+        Key_t key = base + static_cast<Key_t>(i);
+        cceh.Put(
+            key, static_cast<Value_t>(key * 2 + 1), static_cast<unsigned>(t));
+      }
+      for (int i = 0; i < kKeysPerThread; i += 2) {
+        Key_t key   = base + static_cast<Key_t>(i);
+        Value_t old = NONE;
+        if (cceh.Delete(key, &old) != DeleteStatus::kDeleted ||
+            old != static_cast<Value_t>(key * 2 + 1))
+          failures.fetch_add(1, std::memory_order_relaxed);
+      }
+      for (int i = 1; i < kKeysPerThread; i += 2) {
+        Key_t key   = base + static_cast<Key_t>(i);
+        Value_t got = 0;
+        cceh.Get(key, got, 0);
+        if (got != static_cast<Value_t>(key * 2 + 1))
+          failures.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (auto& thread : threads)
+    thread.join();
+
+  EXPECT_EQ(failures.load(), 0);
+  for (int t = 0; t < kThreads; ++t) {
+    for (int i = 0; i < kKeysPerThread; ++i) {
+      Key_t key   = static_cast<Key_t>(t * kKeysPerThread + i);
+      Value_t got = 0;
+      cceh.Get(key, got, 0);
+      if (i % 2 == 0)
+        EXPECT_EQ(got, NONE) << "key " << key;
+      else
+        EXPECT_EQ(got, static_cast<Value_t>(key * 2 + 1)) << "key " << key;
+    }
+  }
+}
+
+TEST_F(CCEHTest, SsdIndexWrapperForwardsDelete) {
+  // KVEngineComposite only ever sees the factory wrapper, so deletion must
+  // reach CCEH through it and report SupportsDelete().
   BaseKVConfig wrapper_config{
       0,
       {{"index",
@@ -242,9 +347,15 @@ TEST_F(CCEHTest, SsdIndexWrapperForwardsDeleteSupport) {
   std::remove(path.c_str());
   {
     SsdExtendibleHashIndex index(wrapper_config);
-    EXPECT_FALSE(index.SupportsDelete());
+    EXPECT_TRUE(index.SupportsDelete());
     Key_t key = 7;
-    EXPECT_EQ(index.Delete(key), DeleteStatus::kUnsupported);
+    index.Put(key, 11, 0);
+    Value_t old = NONE;
+    EXPECT_EQ(index.Delete(key, &old), DeleteStatus::kDeleted);
+    EXPECT_EQ(old, static_cast<Value_t>(11));
+    Value_t got = 0;
+    index.Get(key, got, 0);
+    EXPECT_EQ(got, NONE);
   }
   std::remove(path.c_str());
 }
