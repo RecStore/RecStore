@@ -111,7 +111,7 @@ base_kv_.reset(base::Factory<BaseKV, const BaseKVConfig&>::NewInstance(
 }
 ```
 
-`BatchGet` 行为受 gflag `prefetch_method` 控制：`0` 逐 key `Get`，`1` 走 `PetMultiKV::BatchGet`。
+`BatchGet` 行为受 gflag `prefetch_method` 控制：`0` 逐 key `Get`，`1` 走 `PetMultiKV::BatchGet`。内部 `PetHash` 共享内存字典带头部格式版本；布局或哈希变更后旧映像会在启动时被拒绝并重建，升级需清理旧 shm 目录。
 
 ---
 

@@ -82,6 +82,8 @@ graph TD
 | `SSD_EXTENDIBLE_HASH` | `SsdExtendibleHashIndex` | `index.path`、`index.io` | CCEH；别名 `SSD` |
 | `SSD` | 同上 | 同上 | 与 `SSD_EXTENDIBLE_HASH` 相同 |
 
+`DRAM_PET_HASH` 的桶映射由 `PetHash::Hash()` 混合全部 64 位 key 决定。`PetKV` 复用的持久化模式 `PetHash<..., Persistence=true>` 头部带格式版本（`kFormatVersion`）；布局或哈希变更后旧共享内存映像会被 `Valid()` 拒绝，`PetKV` 重建字典并清空旧 value 池，升级时需清理旧 shm 目录。
+
 SSD 索引创建 `IOBackend` 前的配置映射：
 
 | 嵌套字段 | 映射到 `BaseKVConfig` |
