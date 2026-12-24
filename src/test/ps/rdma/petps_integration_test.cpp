@@ -42,6 +42,7 @@ DECLARE_int32(rdma_lane_rebuild_cooldown_ms);
 DECLARE_int32(rdma_lane_rebuild_wait_ms);
 DECLARE_int32(rdma_rc_server_fail_completion_count);
 DECLARE_int32(rdma_rc_slots_per_qp);
+DECLARE_int32(rdma_cq_harvest_interval_ms);
 DECLARE_int32(rdma_wait_timeout_ms);
 DECLARE_string(rdma_get_response_mode);
 DECLARE_bool(rdma_lane_rebuild_enabled);
@@ -188,6 +189,16 @@ struct PetPSClientTestAccess {
     const auto& lane = client.qps_.at(static_cast<std::size_t>(qp_index));
     return lane.dirty.load(std::memory_order_relaxed) ||
            lane.rebuilding.load(std::memory_order_relaxed);
+  }
+
+  // Marks a lane dirty as rebuildable and starts the background worker while
+  // holding mu_, mirroring the lazy rebuild path without waiting for an
+  // acquire to observe the dirty flag.
+  static bool ForceAsyncRebuild(PetPSClient& client, int qp_index) {
+    std::lock_guard<std::mutex> guard(client.mu_);
+    client.MarkLaneDirty(
+        qp_index, "test_forced_async", nullptr, 0, /*rebuildable=*/true);
+    return client.BeginLaneRebuildLocked(qp_index, /*schedule_async=*/true);
   }
 
   static int LaneRebuildAttempts(PetPSClient& client, int qp_index) {
@@ -1706,6 +1717,127 @@ TEST(PetPSIntegrationTest, RebuildDropsInflightAsyncRpcRepro) {
   EXPECT_EQ(correct, 0u);
   client.RevokeRPCResource(rpc_id);
   printf("RECSTORE_REPRO failed_as_expected\n");
+}
+
+// Regression test for P-C04: a waiter harvesting its lane CQ while the
+// background rebuild worker owns the lane QP must see the rebuild and fail
+// fast instead of racing HarvestLaneCompletion with RebuildLane's lane-memory
+// reset. Needs both --rdma_lane_rebuild_enabled and
+// --rdma_rc_slots_per_qp > 1 so several waiters share one lane.
+TEST(PetPSIntegrationTest, LaneRebuildHarvestRaceSingleShard) {
+  if (!FLAGS_rdma_lane_rebuild_enabled) {
+    GTEST_SKIP() << "requires --rdma_lane_rebuild_enabled on server and client";
+  }
+  if (FLAGS_rdma_rc_slots_per_qp <= 1) {
+    GTEST_SKIP() << "requires --rdma_rc_slots_per_qp > 1";
+  }
+  ASSERT_GT(FLAGS_rdma_rc_qps_per_client_per_shard, 0);
+  const int embedding_dim = FLAGS_value_size / sizeof(float);
+  auto& client            = SingleShardClient();
+
+  std::vector<std::uint64_t> keys;
+  for (int i = 0; i < 16; ++i) {
+    keys.push_back(9200001ULL + static_cast<std::uint64_t>(i));
+  }
+  const auto values = MakeValues(keys, embedding_dim);
+  ASSERT_EQ(client.PutParameter(keys, values), 0);
+
+  // Keep the harvest path hot and let test-forced rebuilds cycle quickly; the
+  // lane is still serviced between rebuilds so waiters reach the CQ harvest
+  // branch with real pending RPCs.
+  FLAGS_rdma_cq_harvest_interval_ms    = 1;
+  FLAGS_rdma_lane_rebuild_max_attempts = 1000000;
+  FLAGS_rdma_lane_rebuild_cooldown_ms  = 0;
+
+  const std::size_t expected_floats =
+      keys.size() * static_cast<std::size_t>(embedding_dim);
+  std::atomic<bool> stop{false};
+  std::atomic<long> success{0};
+  std::atomic<long> failed{0};
+  std::atomic<long> wrong{0};
+  std::atomic<long> rebuilds{0};
+
+  const auto worker = [&]() {
+    while (!stop.load(std::memory_order_relaxed)) {
+      auto* recv = static_cast<float*>(
+          client.GetReceiveBuffer(client.ResponseBufferBytes(keys.size())));
+      int rpc_id = -1;
+      try {
+        rpc_id = client.GetParameter(
+            base::ConstArray<std::uint64_t>(keys),
+            recv,
+            /*isAsync=*/true);
+        const std::int32_t status = client.WaitRPCFinish(rpc_id);
+        if (status == static_cast<std::int32_t>(petps::RpcStatus::kOk)) {
+          const float* want = values.data_as<float>();
+          bool matches      = true;
+          for (std::size_t i = 0; i < expected_floats; ++i) {
+            if (recv[i] != want[i]) {
+              matches = false;
+              break;
+            }
+          }
+          if (matches) {
+            success.fetch_add(1, std::memory_order_relaxed);
+          } else {
+            wrong.fetch_add(1, std::memory_order_relaxed);
+          }
+        } else {
+          failed.fetch_add(1, std::memory_order_relaxed);
+        }
+        client.RevokeRPCResource(rpc_id);
+      } catch (const std::exception&) {
+        failed.fetch_add(1, std::memory_order_relaxed);
+        if (rpc_id > 0) {
+          client.RevokeRPCResource(rpc_id);
+        }
+      }
+      client.ReturnGetReceiveBuffer(recv);
+    }
+  };
+
+  const int lanes = FLAGS_rdma_rc_qps_per_client_per_shard;
+  std::thread rebuilder([&]() {
+    while (!stop.load(std::memory_order_relaxed)) {
+      // Leave a short clean window for new waiters before forcing the next
+      // rebuild so in-flight RPCs span the background worker's lane reset.
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      for (int qp = 0; qp < lanes; ++qp) {
+        if (petps::PetPSClientTestAccess::ForceAsyncRebuild(client, qp)) {
+          rebuilds.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (std::chrono::steady_clock::now() < deadline) {
+        bool recovering = false;
+        for (int qp = 0; qp < lanes; ++qp) {
+          recovering |=
+              petps::PetPSClientTestAccess::LaneRecovering(client, qp);
+        }
+        if (!recovering) {
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+  });
+
+  const int worker_count = FLAGS_rdma_rc_slots_per_qp;
+  std::vector<std::thread> workers;
+  for (int i = 0; i < worker_count; ++i) {
+    workers.emplace_back(worker);
+  }
+  std::this_thread::sleep_for(std::chrono::seconds(5));
+  stop.store(true, std::memory_order_relaxed);
+  for (auto& thread : workers) {
+    thread.join();
+  }
+  rebuilder.join();
+
+  EXPECT_EQ(wrong.load(), 0);
+  EXPECT_GT(rebuilds.load(), 0) << "no background rebuild was scheduled";
+  EXPECT_GT(success.load(), 0) << "the lane never served a request";
 }
 
 // Regression test for the review finding: server-side QP rebuild (RESET + CQ

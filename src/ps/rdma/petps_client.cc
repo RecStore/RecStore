@@ -320,7 +320,8 @@ bool PetPSClient::HasAvailableSlots(std::size_t required) const {
   for (const auto& qp : qps_) {
     // Drain old GETs before an acquire can rebuild a lane and invalidate them.
     if (qp.dead.load(std::memory_order_relaxed) ||
-        qp.dirty.load(std::memory_order_relaxed)) {
+        qp.dirty.load(std::memory_order_acquire) ||
+        qp.rebuilding.load(std::memory_order_acquire)) {
       return false;
     }
     for (const auto& slot : qp.slots) {
@@ -345,13 +346,15 @@ PetPSClient::SlotHandle PetPSClient::AcquireIdleSlot() {
       ++dead_lanes;
       continue;
     }
-    if (qp.dirty.load(std::memory_order_relaxed)) {
+    const bool qp_dirty = qp.dirty.load(std::memory_order_acquire);
+    if (qp_dirty || qp.rebuilding.load(std::memory_order_acquire)) {
       // A degraded lane is rebuilt lazily, but the rebuild itself runs on the
       // worker thread so this acquire never holds mu_ across the bilateral
       // handshake. The cooldown keeps a sustained outage from burning the
-      // budget on every acquire; a non-rebuildable lane stays retired.
+      // budget on every acquire; a non-rebuildable lane stays retired. A lane
+      // whose rebuild is in flight is skipped until the worker finishes.
       const auto now = std::chrono::steady_clock::now();
-      if (FLAGS_rdma_lane_rebuild_enabled &&
+      if (qp_dirty && FLAGS_rdma_lane_rebuild_enabled &&
           qp.rebuildable.load(std::memory_order_relaxed) &&
           now >= qp.next_rebuild_at) {
         BeginLaneRebuildLocked(static_cast<int>(qp_index),
@@ -645,14 +648,16 @@ std::int32_t PetPSClient::WaitForStatusWord(
   std::int64_t next_harvest_ms = FLAGS_rdma_cq_harvest_interval_ms;
   while (!StatusWordDone(*status, seq)) {
     const auto& lane = qps_[static_cast<std::size_t>(qp_index)];
-    if (lane.dirty.load(std::memory_order_relaxed)) {
+    if (lane.rebuilding.load(std::memory_order_acquire) ||
+        lane.dirty.load(std::memory_order_acquire)) {
       // A sibling request already retired this lane (health verdict or lost
-      // completion): fail fast instead of waiting for the full wait budget.
+      // completion) or the background worker owns its QP: fail fast instead
+      // of waiting for the full wait budget.
       throw ShardUnreachableError(
           "shard " + std::to_string(shard_) + " unreachable: lane " +
           std::to_string(qp_index) + " retired");
     }
-    if (lane.epoch.load(std::memory_order_relaxed) != lane_epoch) {
+    if (lane.epoch.load(std::memory_order_acquire) != lane_epoch) {
       // The lane was rebuilt while this RPC was in flight: its slot was freed
       // and may already belong to another request, so this response will never
       // arrive. Fail fast instead of blocking on the reused slot.
@@ -686,7 +691,22 @@ std::int32_t PetPSClient::WaitForStatusWord(
       bool lane_failed = false;
       {
         // Harvest under the client mutex so it serializes with submit drains.
+        // The lane state was checked outside mu_: recheck it here so a rebuild
+        // that started (or finished) while this waiter spun is never harvested
+        // concurrently with RebuildLane owning the lane memory without mu_.
         std::lock_guard<std::mutex> guard(mu_);
+        const auto& locked_lane = qps_[static_cast<std::size_t>(qp_index)];
+        if (locked_lane.rebuilding.load(std::memory_order_acquire) ||
+            locked_lane.dirty.load(std::memory_order_acquire)) {
+          throw ShardUnreachableError(
+              "shard " + std::to_string(shard_) + " unreachable: lane " +
+              std::to_string(qp_index) + " retired");
+        }
+        if (locked_lane.epoch.load(std::memory_order_acquire) != lane_epoch) {
+          throw ShardUnreachableError(
+              "shard " + std::to_string(shard_) + " unreachable: lane " +
+              std::to_string(qp_index) + " rebuilt during wait");
+        }
         try {
           lane_failed =
               transport_->HarvestLaneCompletion(qp_index, &completion_error);
@@ -1334,9 +1354,10 @@ void PetPSClient::RevokeRPCResource(int rpc_id) {
     VLOG(1) << "component=rdma_rc_client event=revoke_skipped_failed_rpc"
             << " shard=" << shard_ << " lane=" << it->second.qp_index
             << " slot=" << it->second.slot_in_qp;
-  } else if (qp.dirty.load(std::memory_order_relaxed)) {
-    // A retired lane never hands its slots back: the server may still read the
-    // request payload, or the completion may still arrive later.
+  } else if (qp.dirty.load(std::memory_order_acquire) ||
+             qp.rebuilding.load(std::memory_order_acquire)) {
+    // A retired or rebuilding lane never hands its slots back: the server may
+    // still read the request payload, or the completion may still arrive later.
     VLOG(1) << "component=rdma_rc_client event=revoke_skipped_dirty_lane"
             << " shard=" << shard_ << " lane=" << it->second.qp_index
             << " slot=" << it->second.slot_in_qp;
