@@ -559,6 +559,106 @@ TEST_F(KVEngineCheckpointTest, DumpPublishesMixedRowSgdUpdatesCopyOnWrite) {
   EXPECT_EQ(actual, initial);
 }
 
+TEST_F(KVEngineCheckpointTest, SgdRangeSerializesWithWritesDuringRetention) {
+  const std::filesystem::path value_path = root_ / "range-race" / "value";
+  std::filesystem::create_directories(value_path.parent_path());
+  BaseKVConfig config;
+  config.num_threads_ = 2;
+  config.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 1024},
+      {"index", {{"type", "DRAM_PET_HASH"}}},
+      {"value",
+       {{"type", "DRAM_VALUE_STORE"},
+        {"path", value_path.string()},
+        {"default_value_size_hint", 4 * sizeof(float)},
+        {"dram_allocator",
+         {{"type", "PERSIST_LOOP_SLAB"}, {"capacity_bytes", 1024 * 1024}}}}}};
+
+  auto store = std::make_unique<BlockingDramValueStore>(config);
+  BlockingDramValueStore* store_ptr = store.get();
+  auto source                       = std::make_unique<KVEngineComposite>(
+      std::make_unique<DramPetHashIndex>(config),
+      std::move(store),
+      /*num_threads=*/2,
+      /*read_epochs=*/false,
+      /*retired_rows_limit=*/65536,
+      /*value_size_hint=*/4 * sizeof(float));
+
+  const std::string initial = FloatBytes(std::array<float, 4>{1, 1, 1, 1});
+  for (uint64_t key = 0; key < 8; ++key)
+    source->Put(key, initial, 0);
+
+  const std::filesystem::path checkpoint = root_ / "range-retention.ckpt";
+  store_ptr->BlockNextRead();
+  std::atomic<bool> saved{false};
+  std::thread dump([&] {
+    saved.store(source->SaveCheckpoint(checkpoint.string(), "range-race"));
+  });
+  store_ptr->WaitForRead();
+
+  // Retention is active and the dump no longer holds online_mu_; the range
+  // update and point/batch writers must still serialize with each other.
+  std::atomic<int> failures{0};
+  std::thread range_writer([&] {
+    const std::array<uint64_t, 1> keys = {1};
+    const std::array<float, 4> grads   = {10, 10, 10, 10};
+    for (int round = 0; round < 8; ++round) {
+      if (!source->ApplySgdUpdateFlatRange(
+              base::ConstArray<uint64_t>(keys.data(), keys.size()),
+              grads.data(),
+              1,
+              4,
+              0,
+              4,
+              0.5f,
+              0)) {
+        failures.fetch_add(1);
+      }
+    }
+  });
+  std::thread point_writer([&] {
+    const std::string updated = FloatBytes(std::array<float, 4>{2, 2, 2, 2});
+    for (int round = 0; round < 8; ++round) {
+      source->Put(2, updated, 0);
+      const std::array<uint64_t, 2> keys             = {3, 4};
+      const std::array<std::array<float, 4>, 2> rows = {
+          std::array<float, 4>{3, 3, 3, 3}, std::array<float, 4>{4, 4, 4, 4}};
+      std::vector<base::ConstArray<float>> values = {
+          base::ConstArray<float>(rows[0].data(), 4),
+          base::ConstArray<float>(rows[1].data(), 4)};
+      source->BatchPut(
+          base::ConstArray<uint64_t>(keys.data(), keys.size()), &values, 0);
+    }
+  });
+  range_writer.join();
+  point_writer.join();
+
+  store_ptr->NotifyPutDone();
+  dump.join();
+  ASSERT_TRUE(saved.load());
+  EXPECT_EQ(failures.load(), 0);
+
+  std::string live;
+  source->Get(1, live, 0);
+  EXPECT_EQ(live, FloatBytes(std::array<float, 4>{-39, -39, -39, -39}));
+  source->Get(2, live, 0);
+  EXPECT_EQ(live, FloatBytes(std::array<float, 4>{2, 2, 2, 2}));
+  source->Get(3, live, 0);
+  EXPECT_EQ(live, FloatBytes(std::array<float, 4>{3, 3, 3, 3}));
+  source->Get(4, live, 0);
+  EXPECT_EQ(live, FloatBytes(std::array<float, 4>{4, 4, 4, 4}));
+  source.reset();
+
+  auto restored = MakeEngine("range-retention-restored");
+  ASSERT_TRUE(restored->LoadCheckpoint(checkpoint.string(), "range-race"));
+  for (uint64_t key = 0; key < 8; ++key) {
+    std::string actual;
+    restored->Get(key, actual, 0);
+    EXPECT_EQ(actual, initial) << "key " << key;
+  }
+}
+
 TEST_F(KVEngineCheckpointTest, RejectsMetadataMismatchAndMalformedFiles) {
   const std::string metadata =
       R"({"run_id":"hstu-test","step":10,"shard_id":0})";
