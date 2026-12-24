@@ -3248,8 +3248,8 @@ private:
   uint64_t DeleteKeysLocked(base::ConstArray<uint64_t> keys, unsigned tid) {
     (void)tid;
     if (!index_->SupportsDelete()) {
-      // CCEH has no page-free path: deleting is impossible, not "already
-      // missing". Skip the per-key scan and make the no-op visible.
+      // An index that cannot delete must report unsupported rather than
+      // "already missing". Skip the per-key scan and make the no-op visible.
       RECSTORE_LOG_EVERY_MS(ERROR, 60000)
           << "engine=kv_composite event=delete_unsupported requested="
           << keys.Size()
@@ -3258,16 +3258,14 @@ private:
     }
     uint64_t deleted = 0;
     for (int i = 0; i < keys.Size(); ++i) {
-      Value_t handle = kValueHandleNone;
-      index_->Get(keys[i], handle);
-      if (handle == kValueHandleNone) {
-        continue;
-      }
       uint64_t key = keys[i];
       // Index::Delete may rewrite the key it is given, so erase the tracked
-      // copy instead of the mutated argument.
+      // copy instead of the mutated argument. The removed handle comes back
+      // from the same locked lookup as the delete, so a concurrent Put of the
+      // same key cannot make us retire a handle that is no longer in the index.
       const uint64_t tracked_key = key;
-      if (index_->Delete(key) != DeleteStatus::kDeleted) {
+      Value_t handle             = kValueHandleNone;
+      if (index_->Delete(key, &handle) != DeleteStatus::kDeleted) {
         continue;
       }
       RetireHandle(handle);

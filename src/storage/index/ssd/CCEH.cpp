@@ -145,26 +145,36 @@ private:
   void* page_;
 };
 
-bool ProbeSegment(Segment* segment, const Key_t& key, Value_t* value) {
+// Scans both fixed probe windows of a segment. The scan never stops at INVALID
+// because cuckoo displacement and relocation can leave holes inside a window.
+bool FindSegmentSlot(Segment* segment, const Key_t& key, size_t* loc) {
   auto f_hash = hash_funcs[0](&key, sizeof(Key_t), f_seed);
   auto f_idx  = (f_hash % Segment::kNumGroups) * kNumPairPerCacheLine;
   for (int i = 0; i < kNumPairPerCacheLine * kNumCacheLine; ++i) {
-    auto loc = (f_idx + i) % Segment::kNumSlot;
-    if (segment->bucket[loc].key == key) {
-      *value = segment->bucket[loc].value;
+    const size_t slot = (f_idx + i) % Segment::kNumSlot;
+    if (segment->bucket[slot].key == key) {
+      *loc = slot;
       return true;
     }
   }
   auto s_hash = hash_funcs[2](&key, sizeof(Key_t), s_seed);
   auto s_idx  = (s_hash % Segment::kNumGroups) * kNumPairPerCacheLine;
   for (int i = 0; i < kNumPairPerCacheLine * kNumCacheLine; ++i) {
-    auto loc = (s_idx + i) % Segment::kNumSlot;
-    if (segment->bucket[loc].key == key) {
-      *value = segment->bucket[loc].value;
+    const size_t slot = (s_idx + i) % Segment::kNumSlot;
+    if (segment->bucket[slot].key == key) {
+      *loc = slot;
       return true;
     }
   }
   return false;
+}
+
+bool ProbeSegment(Segment* segment, const Key_t& key, Value_t* value) {
+  size_t loc = 0;
+  if (!FindSegmentSlot(segment, key, &loc))
+    return false;
+  *value = segment->bucket[loc].value;
+  return true;
 }
 
 struct PageKeyGroup {
@@ -1086,17 +1096,53 @@ Value_t CCEH::Put(Key_t key, Value_t value, unsigned tid) {
   }
 }
 
-DeleteStatus CCEH::Delete(Key_t& key) {
-  // The SSD index has no page-free path yet, so the row cannot be removed.
-  // Report "unsupported" instead of "not found": the caller must not retire a
-  // value handle, and must be able to tell that delete is unavailable rather
-  // than that the key was already missing. Aborting here would kill the PS on
-  // every CLEAR_PS / BatchDelete round.
-  (void)key;
-  delete_unsupported_calls_.fetch_add(1, std::memory_order_relaxed);
-  RECSTORE_LOG_EVERY_MS(ERROR, 60000)
-      << "CCEH::Delete is not implemented; the row is left in place";
-  return DeleteStatus::kUnsupported;
+DeleteStatus CCEH::Delete(Key_t& key, Value_t* old_value) {
+  // Tombstone delete: clear the matching slot so later Gets miss it and Puts
+  // can reuse it. Segment and directory pages are not reclaimed; the SSD
+  // backend has no free-page path yet and one segment may be aliased by
+  // several directory entries after a split. The caller still retires the
+  // value slot once kDeleted is reported.
+  ExponentialBackoff backoff;
+  while (true) {
+    PageID_t target_page_id;
+    size_t x     = 0;
+    size_t depth = 0;
+    {
+      std::shared_lock<std::shared_mutex> dir_rd_lock(dir_mutex);
+      target_page_id = lookupSegmentLocked(key, x, depth);
+    }
+    if (target_page_id == INVALID_PAGE || target_page_id == 0) {
+      backoff.wait();
+      continue;
+    }
+
+    std::unique_lock<std::shared_mutex> seg_lock(
+        get_segment_lock(target_page_id));
+    {
+      std::shared_lock<std::shared_mutex> dir_rd_lock(dir_mutex);
+      size_t check_x     = 0;
+      size_t check_depth = 0;
+      if (lookupSegmentLocked(key, check_x, check_depth) != target_page_id ||
+          check_x != x) {
+        backoff.wait();
+        continue;
+      }
+    }
+
+    auto target_ptr = (Segment*)io_backend->GetPage(target_page_id);
+    size_t loc      = 0;
+    if (!FindSegmentSlot(target_ptr, key, &loc)) {
+      io_backend->Unpin(target_page_id, target_ptr, false);
+      return DeleteStatus::kNotFound;
+    }
+    if (old_value != nullptr)
+      *old_value = target_ptr->bucket[loc].value;
+    target_ptr->bucket[loc].value = NONE;
+    std::atomic_thread_fence(std::memory_order_release);
+    target_ptr->bucket[loc].key = INVALID;
+    io_backend->Unpin(target_page_id, target_ptr, true);
+    return DeleteStatus::kDeleted;
+  }
 }
 
 void CCEH::Get(coroutine<void>::push_type& sink,

@@ -29,7 +29,7 @@ class BaseKV {
 | `Get` | 未命中时清空 `value` |
 | `BatchGet` | 恰好 `keys.Size()` 项、顺序与输入一致；未命中为空 `ConstArray<float>`（size 0）。返回视图由引擎持有、寿命不超过本次调用，见下节 |
 | `Put` / `BatchPut` | `KVEngineComposite` 支持变长 value；FasterKV / HPS 等常为固定 `value_size` |
-| `BatchDelete` | 返回真正删除的 key 数；索引不支持删除时（CCEH）恒为 0，并记 `event=delete_unsupported` 日志，行留在原地 |
+| `BatchDelete` | 返回真正删除的 key 数；索引不支持删除时恒为 0，并记 `event=delete_unsupported` 日志，行留在原地（当前内置索引均支持删除） |
 | `BulkLoad` | 需配置固定 value 字节数（Composite 用 `value.default_value_size_hint`） |
 | `tid` | 保留给调用方；Composite 主要依赖组件内部同步，勿假设 `tid` 全局唯一 |
 

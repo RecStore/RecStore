@@ -148,7 +148,7 @@ public:
   Put(coroutine<void>::push_type& sink, int index, Key_t, Value_t, unsigned tid)
       override;
   Value_t Put(Key_t, Value_t, unsigned tid) override;
-  DeleteStatus Delete(Key_t&) override;
+  DeleteStatus Delete(Key_t&, Value_t* old_value = nullptr) override;
   void Get(coroutine<void>::push_type& sink,
            int index,
            Key_t,
@@ -169,15 +169,12 @@ public:
   bool crashed = true;
   std::unique_ptr<IOBackend> io_backend;
 
-  // Visible failure counters instead of only stderr: an over-cap Put throws,
-  // and Delete reports kUnsupported. Both are per index instance.
+  // Visible failure counter instead of only stderr: an over-cap Put throws.
+  // Per index instance.
   uint64_t ExpansionLimitHits() const {
     return expansion_limit_hits_.load(std::memory_order_relaxed);
   }
-  uint64_t DeleteUnsupportedCalls() const {
-    return delete_unsupported_calls_.load(std::memory_order_relaxed);
-  }
-  bool SupportsDelete() const override { return false; }
+  bool SupportsDelete() const override { return true; }
 
 private:
   // DRAM mirror of the directory header and the directory pages. It is limited
@@ -273,7 +270,6 @@ private:
   mutable std::unordered_map<PageID_t, std::unique_ptr<std::shared_mutex>>
       segment_locks;
   std::atomic<uint64_t> expansion_limit_hits_{0};
-  std::atomic<uint64_t> delete_unsupported_calls_{0};
   // Test-only: RECSTORE_CCEH_MAX_DEPTH clamps the directory depth so tests can
   // reach the cap without inserting ~33M keys.
   size_t max_depth_ = DirectoryHeader::kMaxDepth;

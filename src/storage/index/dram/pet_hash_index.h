@@ -81,9 +81,10 @@ public:
     impl_->BatchSetNew(keys, pointers);
   }
 
-  DeleteStatus Delete(Key_t& key) override {
-    return impl_->Delete(key) ? DeleteStatus::kDeleted
-                              : DeleteStatus::kNotFound;
+  DeleteStatus Delete(Key_t& key, Value_t* old_value = nullptr) override {
+    return impl_->Delete(key, old_value)
+             ? DeleteStatus::kDeleted
+             : DeleteStatus::kNotFound;
   }
   size_t Capacity() override { return impl_->Capacity(); }
 
