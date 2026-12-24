@@ -1380,15 +1380,18 @@ bool LocalShmPSClient::WaitForSlot(uint32_t slot_id, uint64_t request_id) {
       std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
   auto* header = region_.slot_header(slot_id);
   while (std::chrono::steady_clock::now() < deadline) {
-    const uint32_t state = header->state.load();
+    // Load the doorbell before the state so a completion published between
+    // the two loads cannot make the futex wait observe the new doorbell value
+    // for a state that was read as still running.
+    const uint32_t observed =
+        header->completion_doorbell.load(std::memory_order_acquire);
+    const uint32_t state = header->state.load(std::memory_order_acquire);
     if (header->request_id == request_id &&
         (state == static_cast<uint32_t>(LocalSlotState::kDone) ||
          state == static_cast<uint32_t>(LocalSlotState::kError))) {
       return true;
     }
 
-    const uint32_t observed =
-        header->completion_doorbell.load(std::memory_order_acquire);
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) {
       break;
@@ -1398,14 +1401,13 @@ bool LocalShmPSClient::WaitForSlot(uint32_t slot_id, uint64_t request_id) {
     FutexWaitUntilValueChange(
         &header->completion_doorbell, observed, remaining);
   }
-  LOG(ERROR)
-      << "LocalShmPSClient::WaitForSlot timeout request_id=" << request_id
-      << " slot_id=" << slot_id << " state=" << header->state.load()
-      << " status_code=" << header->status_code
-      << " output_bytes=" << header->output_bytes << " completion_doorbell="
-      << header->completion_doorbell.load(std::memory_order_acquire)
-      << " server_epoch=" << region_.control()->server_epoch;
-  header->status_code = static_cast<uint32_t>(LocalStatusCode::kTimeout);
+  LOG(ERROR) << "LocalShmPSClient::WaitForSlot timeout request_id="
+             << request_id << " slot_id=" << slot_id
+             << " state=" << header->state.load() << " completion_doorbell="
+             << header->completion_doorbell.load(std::memory_order_acquire)
+             << " server_epoch=" << region_.control()->server_epoch;
+  // The server still owns status_code until it publishes a terminal state;
+  // the timeout is a local observation only.
   return false;
 }
 

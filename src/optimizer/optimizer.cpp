@@ -347,36 +347,55 @@ void SGD::UpdateFlat(
 
   std::vector<uint64_t> key_vec(keys.Data(), keys.Data() + keys.Size());
   const auto batch_get_start = std::chrono::steady_clock::now();
-  std::vector<base::ConstArray<float>> current_values;
-  it->second->BatchGet(key_vec, &current_values, tid);
+  const auto current_values  = FetchOwnedRows(it->second, key_vec, tid);
   recstore::ReportLocalShmStageMetric(
       "sgd_update_batch_get_us", recstore::LocalShmElapsedUs(batch_get_start));
+
+  for (size_t row = 0; row < current_values.size(); ++row) {
+    if (!current_values[row].empty() &&
+        static_cast<int64_t>(current_values[row].size()) != embedding_dim) {
+      throw std::runtime_error(
+          "SGD::UpdateFlat embedding_dim mismatch for table " + table);
+    }
+  }
 
   const auto apply_start = std::chrono::steady_clock::now();
   int64_t missing_rows   = 0;
   for (int64_t row = 0; row < num_rows; ++row) {
-    const float* row_grad = grads + row * embedding_dim;
-    const auto& current   = current_values[static_cast<size_t>(row)];
-    if (current.Size() == 0) {
+    if (current_values[static_cast<size_t>(row)].empty())
       ++missing_rows;
-      std::vector<float> zero_init(static_cast<size_t>(embedding_dim));
-#pragma omp simd
-      for (int64_t col = 0; col < embedding_dim; ++col)
-        zero_init[static_cast<size_t>(col)] = -learning_rate_ * row_grad[col];
-      std::string val_str(reinterpret_cast<char*>(zero_init.data()),
-                          zero_init.size() * sizeof(float));
-      it->second->Put(keys[static_cast<size_t>(row)], val_str, tid);
-      continue;
-    }
-    if (static_cast<int64_t>(current.Size()) != embedding_dim) {
-      throw std::runtime_error(
-          "SGD::UpdateFlat embedding_dim mismatch for table " + table);
-    }
+  }
 
-    float* data = const_cast<float*>(current.Data());
+  // BatchGet returns copies for read-epoch and non-DRAM paths, so accumulate
+  // duplicate keys per group and publish every row once with a batched write.
+  const KeyGroups groups = BuildKeyGroups(key_vec);
+  const size_t dim       = static_cast<size_t>(embedding_dim);
+  std::vector<float> group_params(groups.keys.size() * dim, 0.0f);
+  for (size_t group = 0; group < groups.keys.size(); ++group) {
+    const size_t first = groups.first_row[group];
+    if (!current_values[first].empty()) {
+      std::memcpy(group_params.data() + group * dim,
+                  current_values[first].data(),
+                  dim * sizeof(float));
+    }
+  }
+  for (int64_t row = 0; row < num_rows; ++row) {
+    const size_t group    = groups.row_group[static_cast<size_t>(row)];
+    const float* row_grad = grads + row * embedding_dim;
+    float* param          = group_params.data() + group * dim;
 #pragma omp simd
     for (int64_t col = 0; col < embedding_dim; ++col)
-      data[col] -= learning_rate_ * row_grad[col];
+      param[col] -= learning_rate_ * row_grad[col];
+  }
+
+  std::vector<base::ConstArray<float>> updated_params;
+  updated_params.reserve(groups.keys.size());
+  for (size_t group = 0; group < groups.keys.size(); ++group) {
+    updated_params.emplace_back(
+        group_params.data() + group * dim, static_cast<int>(dim));
+  }
+  if (!groups.keys.empty()) {
+    it->second->BatchPut(groups.keys, &updated_params, tid);
   }
   recstore::ReportLocalShmStageMetric(
       "sgd_update_apply_us", recstore::LocalShmElapsedUs(apply_start));

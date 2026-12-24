@@ -1,8 +1,10 @@
 #include "framework/cache/gpu_embedding_cache.h"
 #include "framework/cache/cache_aware_op.h"
+#include "storage/gpu_cache/nv_gpu_cache.hpp"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 
@@ -78,6 +80,65 @@ TEST_F(GpuCacheCore, QueryAndNoEvictMasksUseCallerBuffers) {
   cache::ContainsGpuCache(keys.data, 3, mask.data, context);
   Check(cudaStreamSynchronize(first));
   EXPECT_FALSE(mask[0] || mask[1] || mask[2]);
+}
+
+TEST_F(GpuCacheCore, TombstoneProbeDoesNotDuplicateResidentKey) {
+  // One set, two 32-slot slabs. Fill slab 0 with even keys, spill key 66 to
+  // slab 1, tombstone one slab-0 key, then Replace(66). Probing must still
+  // reach slab 1 and refresh the resident row instead of inserting a duplicate
+  // in slab 0 (which would resurrect the stale slab-1 value after Remove).
+  ASSERT_TRUE(cache::EnableGpuCache(1, 4, 0));
+  constexpr int64_t kSlots = 32;
+  Buffer<int64_t> slab0_keys(kSlots);
+  Buffer<float> values(kSlots * 4);
+  for (int64_t i = 0; i < kSlots; ++i) {
+    slab0_keys[i] = (i + 1) * 2;
+    for (int j = 0; j < 4; ++j)
+      values[i * 4 + j] = static_cast<float>(i * 4 + j);
+  }
+  cache::FillGpuCache(slab0_keys.data, kSlots, values.data, 4, context);
+  Check(cudaStreamSynchronize(first));
+
+  Buffer<int64_t> spilled_key(1);
+  Buffer<float> spilled_value(4), refreshed_value(4), output(4);
+  Buffer<bool> mask(1);
+  spilled_key[0] = 66;
+  for (int j = 0; j < 4; ++j) {
+    spilled_value[j] = static_cast<float>(j);
+    refreshed_value[j] = 42.0f + static_cast<float>(j);
+  }
+  cache::FillGpuCache(
+      spilled_key.data, 1, spilled_value.data, 4, context);
+  Check(cudaStreamSynchronize(first));
+
+  // Tombstone slot 0 of slab 0.
+  Buffer<int64_t> tombstoned_key(1);
+  tombstoned_key[0] = 2;
+  cache::InvalidateGpuCache(tombstoned_key.data, 1, context);
+  Check(cudaStreamSynchronize(first));
+
+  cache::FillGpuCache(
+      spilled_key.data, 1, refreshed_value.data, 4, context);
+  cache::UpdateGpuCache(
+      spilled_key.data, 1, refreshed_value.data, 4, context);
+  cache::LookupGpuCacheAssumingHits(
+      spilled_key.data, 1, 4, output.data, mask.data, context);
+  Check(cudaStreamSynchronize(first));
+  EXPECT_FALSE(mask[0]);
+  for (int j = 0; j < 4; ++j)
+    EXPECT_FLOAT_EQ(output[j], refreshed_value[j]);
+
+  cache::InvalidateGpuCache(spilled_key.data, 1, context);
+  cache::ContainsGpuCache(spilled_key.data, 1, mask.data, context);
+  Check(cudaStreamSynchronize(first));
+  EXPECT_FALSE(mask[0]);
+}
+
+TEST_F(GpuCacheCore, RejectsInvalidConstructorArguments) {
+  using Cache =
+      gpu_cache::gpu_cache<int64_t, uint64_t, std::numeric_limits<int64_t>::max(), 2, 32>;
+  EXPECT_THROW(Cache(0, 4), std::invalid_argument);
+  EXPECT_THROW(Cache(1, 0), std::invalid_argument);
 }
 
 TEST_F(GpuCacheCore, StrictSgdSumsDuplicatesAndRejectsPartialHits) {

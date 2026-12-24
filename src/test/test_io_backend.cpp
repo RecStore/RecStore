@@ -276,4 +276,114 @@ TEST_F(IOBackendTest, BatchReadWorkDrainsExceptionsAndReusesRing) {
   }
 }
 
+TEST_F(IOBackendTest, AllocateBufferZeroFillsReusedMemory) {
+  if (backend_ == "SPDK") {
+    GTEST_SKIP() << "zero-fill test targets the io_uring allocator";
+  }
+  std::vector<char*> dirty;
+  for (int i = 0; i < 8; ++i) {
+    char* buf = backend_impl_->AllocateBuffer(1);
+    ASSERT_NE(buf, nullptr);
+    std::memset(buf, static_cast<char>(0xA5), PAGE_SIZE);
+    dirty.push_back(buf);
+  }
+  for (char* buf : dirty)
+    backend_impl_->FreeBuffer(buf);
+
+  for (int i = 0; i < 8; ++i) {
+    char* buf = backend_impl_->AllocateBuffer(1);
+    ASSERT_NE(buf, nullptr);
+    for (size_t off = 0; off < PAGE_SIZE; ++off) {
+      ASSERT_EQ(buf[off], 0) << "buffer=" << i << " offset=" << off;
+    }
+    backend_impl_->FreeBuffer(buf);
+  }
+}
+
+TEST_F(IOBackendTest, ReadPastEofZeroFillsBuffers) {
+  if (backend_ == "SPDK") {
+    GTEST_SKIP() << "EOF zero-fill test targets the io_uring backend";
+  }
+  char* buf = backend_impl_->AllocateBuffer(2);
+  ASSERT_NE(buf, nullptr);
+  std::memset(buf, 0x5A, 2 * PAGE_SIZE);
+  constexpr PageID_t kBeyondEof = 1ULL << 24;
+  backend_impl_->BatchReadPages({{kBeyondEof, buf, 2}});
+  for (size_t off = 0; off < 2 * PAGE_SIZE; ++off) {
+    ASSERT_EQ(buf[off], 0) << "offset=" << off;
+  }
+  backend_impl_->FreeBuffer(buf);
+}
+
+TEST_F(IOBackendTest, SmallQueueRingIsReusedSafelyByLargerQueueRequest) {
+  if (backend_ == "SPDK") {
+    GTEST_SKIP() << "thread ring reuse test targets the io_uring backend";
+  }
+  constexpr int kPages = 40;
+  const std::string path =
+      "/tmp/test_io_ring_reuse_" + std::to_string(getpid()) + ".db";
+  std::filesystem::remove(path);
+  std::exception_ptr thread_error;
+  std::thread worker([&] {
+    try {
+      auto make_backend = [&](int queue_cnt) {
+        auto config                      = MakeConfig("IOURING", path);
+        config.json_config_["queue_cnt"] = queue_cnt;
+        auto instance                    = std::unique_ptr<IOBackend>(
+            base::Factory<IOBackend, const BaseKVConfig&>::NewInstance(
+                "IOURING", config));
+        instance->init();
+        return instance;
+      };
+
+      // First use on this thread initializes a 4-entry thread-local ring.
+      auto small    = make_backend(4);
+      PageID_t page = small->AllocatePage();
+      char* buf     = small->AllocateBuffer(1);
+      std::memset(buf, 0x11, PAGE_SIZE);
+      small->BatchWritePages({{page, buf, 1}});
+      std::memset(buf, 0, PAGE_SIZE);
+      small->BatchReadPages({{page, buf, 1}});
+      for (size_t off = 0; off < PAGE_SIZE; ++off)
+        ASSERT_EQ(buf[off], 0x11);
+      small->FreeBuffer(buf);
+      small.reset();
+
+      // A larger queue_cnt on the same thread must stay within the live ring.
+      auto large = make_backend(64);
+      std::vector<IOBackend::IOEntry> writes;
+      std::vector<IOBackend::IOEntry> reads;
+      std::vector<char*> buffers;
+      buffers.reserve(kPages);
+      for (int i = 0; i < kPages; ++i) {
+        PageID_t page_id = large->AllocatePage();
+        char* source     = large->AllocateBuffer(1);
+        char* target     = large->AllocateBuffer(1);
+        std::memset(source, static_cast<char>(i + 1), PAGE_SIZE);
+        buffers.push_back(source);
+        buffers.push_back(target);
+        writes.push_back({page_id, source, 1});
+        reads.push_back({page_id, target, 1});
+      }
+      large->BatchWritePages(writes);
+      large->BatchReadPages(reads);
+      for (int i = 0; i < kPages; ++i) {
+        for (size_t off = 0; off < PAGE_SIZE; ++off) {
+          ASSERT_EQ(reads[static_cast<size_t>(i)].buffer[off],
+                    static_cast<char>(i + 1));
+        }
+      }
+      for (char* buffer : buffers)
+        large->FreeBuffer(buffer);
+      large.reset();
+    } catch (...) {
+      thread_error = std::current_exception();
+    }
+  });
+  worker.join();
+  std::filesystem::remove(path);
+  if (thread_error)
+    std::rethrow_exception(thread_error);
+}
+
 } // namespace

@@ -21,8 +21,27 @@ struct FlatItemCompressReader {
     return sizeof(FlatItemCompressReader) + size * sizeof(int) + offset(size);
   }
   bool Valid(int expect_bytes) const {
-    return expect_bytes >= sizeof(FlatItemCompressReader) &&
-           byte_size() == expect_bytes;
+    if (expect_bytes < 0)
+      return false;
+    const size_t total  = static_cast<size_t>(expect_bytes);
+    const size_t header = sizeof(FlatItemCompressReader);
+    if (total < header)
+      return false;
+    if (size < 0)
+      return false;
+    const size_t count = static_cast<size_t>(size);
+    if (count > (total - header) / sizeof(int))
+      return false;
+    const size_t payload_bytes = total - header - count * sizeof(int);
+    int previous               = 0;
+    const int* item_offsets    = offsets();
+    for (size_t i = 0; i < count; ++i) {
+      const int current = item_offsets[i];
+      if (current < 0 || current < previous)
+        return false;
+      previous = current;
+    }
+    return static_cast<size_t>(previous) == payload_bytes;
   }
 };
 static_assert(sizeof(FlatItemCompressReader<int>) == sizeof(int), "size check");
@@ -41,9 +60,24 @@ struct FlatKVCompressReader {
            value_reader()->byte_size();
   }
   bool Valid(int expect_bytes) const {
-    return expect_bytes >= sizeof(FlatKVCompressReader) &&
-           byte_size() == expect_bytes &&
-           this->item_size() == value_reader()->item_size();
+    if (expect_bytes < 0)
+      return false;
+    const size_t total  = static_cast<size_t>(expect_bytes);
+    const size_t header = sizeof(FlatKVCompressReader);
+    if (total < header)
+      return false;
+    if (size < 0)
+      return false;
+    const size_t count = static_cast<size_t>(size);
+    if (count > (total - header) / sizeof(uint64_t))
+      return false;
+    const size_t remaining = total - header - count * sizeof(uint64_t);
+    if (remaining < sizeof(ValueReader))
+      return false;
+    const ValueReader* reader = value_reader();
+    if (reader->item_size() != size)
+      return false;
+    return reader->Valid(static_cast<int>(remaining));
   }
 
   const uint64_t* keys() const {
