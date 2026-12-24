@@ -33,7 +33,8 @@ class BagPipeEvictionMixin:
     ``_lookahead_adjust_interval``, ``cleanup_batch_proportion``,
     ``cleanup_interval``, ``_cached_count()``, ``_is_distributed()``,
     ``_get_rank()``, ``_capacity_watermark``, ``_max_evict_per_cleanup``,
-    ``_to_compact()``, ``_to_fused()``, ``_compact_in_range()``.
+    ``_to_compact()``, ``_to_fused()``, ``_compact_in_range()``,
+    ``_host_scalars()``.
     """
 
     def schedule_cleanup(self, current_batch: int) -> None:

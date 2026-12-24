@@ -541,6 +541,53 @@ class TestCleanupScheduling(unittest.TestCase):
         finally:
             ctrl._cleanup_queue.put(None)
 
+    def test_refresh_count_snapshots_drains_the_device_once(self):
+        ctrl = self._controller(cache_capacity=10)
+        try:
+            ctrl._cached_dev[torch.arange(4)] = True
+            ctrl._dirty_dev[torch.arange(2)] = True
+            ctrl._cached_insert_attempts = 3
+            ctrl._dirty_mark_attempts = 5
+            reads = []
+
+            real_host_scalars = ctrl._host_scalars
+
+            def counting_host_scalars(*values):
+                reads.append(len(values))
+                return real_host_scalars(*values)
+
+            ctrl._host_scalars = counting_host_scalars
+
+            exact = ctrl._refresh_count_snapshots()
+
+            # One call carries both counts; a second readback would be a
+            # second device drain.
+            self.assertEqual(reads, [2])
+            self.assertEqual(exact, 4)
+            self.assertEqual(ctrl._dirty_count_snapshot, 2)
+            self.assertEqual(ctrl._cached_insert_attempts, 0)
+            self.assertEqual(ctrl._dirty_mark_attempts, 0)
+        finally:
+            ctrl._cleanup_queue.put(None)
+
+    def test_host_scalars_reads_every_value_in_one_transfer(self):
+        ctrl = self._controller(cache_capacity=10)
+        try:
+            ints = ctrl._host_scalars(
+                torch.tensor(3), torch.tensor(True), torch.tensor(9)
+            )
+            self.assertEqual(ints, (3, 1, 9))
+            floats = ctrl._host_scalars(
+                torch.tensor(2), torch.tensor(0.5, dtype=torch.float64)
+            )
+            self.assertEqual(floats, (2.0, 0.5))
+            self.assertEqual(ctrl._host_scalars(), ())
+            single = ctrl._host_scalars(torch.tensor(7))
+            self.assertEqual(single, (7,))
+            self.assertIsInstance(single[0], int)
+        finally:
+            ctrl._cleanup_queue.put(None)
+
     def test_pressure_cleanup_does_not_evict_current_batch_hits(self):
         ctrl = self._controller(cache_capacity=1)
         try:
