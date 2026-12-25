@@ -47,7 +47,8 @@ bool CanUseGpuCache(const torch::Tensor& keys, int64_t dim) {
          gpu::CanUseGpuCache(keys.get_device(), dim);
 }
 
-GpuCacheLookupResult QueryGpuCache(const torch::Tensor& keys, int64_t dim) {
+GpuCacheLookupResult QueryGpuCache(
+    const torch::Tensor& keys, int64_t dim, bool copy_positions_to_cpu) {
   const auto context = Context(keys);
   TORCH_CHECK(dim > 0, "embedding dimension must be positive");
   auto values =
@@ -65,8 +66,23 @@ GpuCacheLookupResult QueryGpuCache(const torch::Tensor& keys, int64_t dim) {
        missing.data_ptr<int64_t>(),
        reinterpret_cast<size_t*>(count.data_ptr<int64_t>())},
       context);
-  return {
-      values, missing.slice(0, 0, n).cpu(), positions.slice(0, 0, n).cpu(), n};
+  auto missing_gpu   = missing.slice(0, 0, n);
+  auto positions_gpu = positions.slice(0, 0, n);
+  auto missing_cpu =
+      n ? torch::empty({n},
+                       torch::TensorOptions()
+                           .device(torch::kCPU)
+                           .dtype(torch::kInt64)
+                           .pinned_memory(true))
+        : torch::empty(
+              {0},
+              torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64));
+  if (n) {
+    missing_cpu.copy_(missing_gpu, /*non_blocking=*/false);
+  }
+  auto positions_cpu =
+      copy_positions_to_cpu ? positions_gpu.cpu() : torch::Tensor();
+  return {values, missing_cpu, positions_cpu, missing_gpu, positions_gpu, n};
 }
 std::tuple<torch::Tensor, torch::Tensor>
 LookupGpuCacheAssumingHits(const torch::Tensor& keys, int64_t dim) {

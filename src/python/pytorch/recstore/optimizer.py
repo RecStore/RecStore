@@ -166,6 +166,29 @@ def _process_dist_embedding_module(
     updated_weights = current_weights - scaled_grads
     mod.weight[unique_ids] = updated_weights
 
+def _collect_traces_with_uniqueness(
+    mod: Any,
+) -> Tuple[Dict[str, List[Tuple[torch.Tensor, torch.Tensor]]], Dict[str, bool]]:
+    traces_by_name: Dict[str, List[Tuple[torch.Tensor, torch.Tensor]]] = {}
+    unique_by_name: Dict[str, bool] = {}
+    for entry in mod._trace:
+        is_unique = False
+        if isinstance(entry, dict):
+            name = entry["name"]
+            ids = entry["ids"]
+            is_unique = bool(entry.get("is_unique", False))
+            if "grads" in entry:
+                grads = entry["grads"]
+            else:
+                grads = entry["grad"].unsqueeze(0).expand(int(entry["count"]), -1)
+        else:
+            name, ids, grads = entry
+        existing = traces_by_name.setdefault(name, [])
+        existing.append((ids, grads))
+        unique_by_name[name] = len(existing) == 1 and is_unique
+    return traces_by_name, unique_by_name
+
+
 def _process_generic_module_with_trace(
     mod: Any, lr: float, kv_client: Any, keep_ratio: float = 1.0
 ):
@@ -173,18 +196,7 @@ def _process_generic_module_with_trace(
     if not mod._trace:
         return []
 
-    traces_by_name: Dict[str, List[Tuple[torch.Tensor, torch.Tensor]]] = {}
-    for entry in mod._trace:
-        if isinstance(entry, dict):
-            name = entry["name"]
-            ids = entry["ids"]
-            if "grads" in entry:
-                grads = entry["grads"]
-            else:
-                grads = entry["grad"].unsqueeze(0).expand(int(entry["count"]), -1)
-        else:
-            name, ids, grads = entry
-        traces_by_name.setdefault(name, []).append((ids, grads))
+    traces_by_name, unique_by_name = _collect_traces_with_uniqueness(mod)
 
     module_kv_client = getattr(mod, "kv_client", None) or kv_client
     backend_name = _get_sparse_backend_name(
@@ -204,16 +216,22 @@ def _process_generic_module_with_trace(
         trace_started = perf_counter()
         if len(entries) == 1:
             all_ids, all_grads = entries[0]
+            if unique_by_name.get(name, False):
+                update_ids, update_grads = all_ids, all_grads
+            else:
+                update_ids, update_grads = _aggregate_ids_and_grads(
+                    all_ids, all_grads
+                )
         else:
             all_ids = torch.cat([ids for ids, _ in entries], dim=0)
             all_grads = torch.cat([grads for _, grads in entries], dim=0)
-        # Aggregate duplicate ids before the backend update on every transport.
-        # The RDMA direct path used to send the raw trace: duplicate ids each
-        # read the same old value, compute independently and Put back, so all
-        # but the last gradient were silently dropped. That is only equivalent
-        # for additive SGD; AdamW/AdaGrad diverged. Aggregating first keeps the
-        # four backends consistent.
-        update_ids, update_grads = _aggregate_ids_and_grads(all_ids, all_grads)
+            # Aggregate duplicate ids before the backend update on every transport.
+            # The RDMA direct path used to send the raw trace: duplicate ids each
+            # read the same old value, compute independently and Put back, so all
+            # but the last gradient were silently dropped. That is only equivalent
+            # for additive SGD; AdamW/AdaGrad diverged. Aggregating first keeps the
+            # four backends consistent.
+            update_ids, update_grads = _aggregate_ids_and_grads(all_ids, all_grads)
         if should_compress:
             update_ids, update_grads = select_topk_rows(
                 update_ids, update_grads, keep_ratio
@@ -376,11 +394,20 @@ def _process_generic_module_with_trace_single_node_distributed(
         module_kv_client.set_ps_backend(backend)
 
     payloads: List[Dict[str, Any]] = []
-    traces_by_name = _collect_traces_by_name(mod)
+    traces_by_name, unique_by_name = _collect_traces_with_uniqueness(mod)
     for name, entries in traces_by_name.items():
-        all_ids = torch.cat([ids for ids, _ in entries], dim=0)
-        all_grads = torch.cat([grads for _, grads in entries], dim=0)
-        unique_ids, summed_grads = _aggregate_ids_and_grads(all_ids, all_grads)
+        if len(entries) == 1:
+            all_ids, all_grads = entries[0]
+            if unique_by_name.get(name, False):
+                unique_ids, summed_grads = all_ids, all_grads
+            else:
+                unique_ids, summed_grads = _aggregate_ids_and_grads(
+                    all_ids, all_grads
+                )
+        else:
+            all_ids = torch.cat([ids for ids, _ in entries], dim=0)
+            all_grads = torch.cat([grads for _, grads in entries], dim=0)
+            unique_ids, summed_grads = _aggregate_ids_and_grads(all_ids, all_grads)
 
         if keep_ratio < 1.0:
             unique_ids, summed_grads = select_topk_rows(

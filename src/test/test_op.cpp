@@ -158,20 +158,24 @@ public:
 class InjectedClientOpTest : public ::testing::Test {
 protected:
   void SetUp() override {
-    previous_ps_client_ = recstore::KVClientOp::ps_client_;
-    previous_ps_client_holder_ =
-        std::move(recstore::KVClientOp::ps_client_holder_);
+    {
+      std::lock_guard<std::mutex> lock(recstore::KVClientOp::ps_client_mutex_);
+      previous_ps_client_ = recstore::KVClientOp::ps_client_;
+      previous_ps_client_holder_ =
+          std::move(recstore::KVClientOp::ps_client_holder_);
 
-    auto client = std::make_unique<RecordingPSClient>();
-    client_     = client.get();
-    recstore::KVClientOp::ps_client_holder_ = std::move(client);
-    recstore::KVClientOp::ps_client_        = client_;
+      auto client = std::make_shared<RecordingPSClient>();
+      client_     = client.get();
+      recstore::KVClientOp::ps_client_holder_ = std::move(client);
+      recstore::KVClientOp::ps_client_        = client_;
+    }
     op_                   = std::make_unique<recstore::KVClientOp>();
     op_->ps_backend_name_ = "grpc";
   }
 
   void TearDown() override {
     op_.reset();
+    std::lock_guard<std::mutex> lock(recstore::KVClientOp::ps_client_mutex_);
     recstore::KVClientOp::ps_client_holder_.reset();
     recstore::KVClientOp::ps_client_holder_ =
         std::move(previous_ps_client_holder_);
@@ -181,7 +185,7 @@ protected:
   std::unique_ptr<recstore::KVClientOp> op_;
   RecordingPSClient* client_                  = nullptr;
   recstore::BasePSClient* previous_ps_client_ = nullptr;
-  std::unique_ptr<recstore::BasePSClient> previous_ps_client_holder_;
+  std::shared_ptr<recstore::BasePSClient> previous_ps_client_holder_;
 };
 
 base::RecTensor UInt64Tensor(std::vector<uint64_t>* values) {

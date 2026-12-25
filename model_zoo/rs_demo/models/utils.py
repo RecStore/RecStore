@@ -47,8 +47,6 @@ def prepare_hybrid_dlrm_input(
     detach_sparse: bool,
     synchronize: bool = True,
 ):
-    if synchronize:
-        sync_device(torch, device)
     dense_features = dense_batch.to(device, non_blocking=True)
     embedded_sparse = embedded_sparse_source.to(device, non_blocking=True)
     if detach_sparse:

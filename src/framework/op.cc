@@ -173,6 +173,7 @@ std::shared_ptr<CommonOp> GetKVClientOp() {
 namespace recstore {
 
 KVClientOp::KVClientOp() {
+  std::lock_guard<std::mutex> lock(ps_client_mutex_);
   if (!ps_client_) {
     try {
       json config      = GetGlobalConfig();
@@ -195,8 +196,9 @@ KVClientOp::KVClientOp() {
       } else {
         ConfigureLogging();
       }
-      ps_client_holder_ = create_ps_client_from_config(config);
-      ps_client_        = ps_client_holder_.get();
+      ps_client_holder_ =
+          std::shared_ptr<BasePSClient>(create_ps_client_from_config(config));
+      ps_client_ = ps_client_holder_.get();
 
       LOG(INFO) << "PS client initialized successfully.";
     } catch (const std::exception& e) {
@@ -206,10 +208,17 @@ KVClientOp::KVClientOp() {
   }
 }
 
+std::mutex KVClientOp::ps_client_mutex_;
 BasePSClient* KVClientOp::ps_client_ = nullptr;
-std::unique_ptr<BasePSClient> KVClientOp::ps_client_holder_;
+std::shared_ptr<BasePSClient> KVClientOp::ps_client_holder_;
+
+std::shared_ptr<BasePSClient> KVClientOp::SnapshotPSClient() {
+  std::lock_guard<std::mutex> lock(ps_client_mutex_);
+  return ps_client_holder_;
+}
 
 void KVClientOp::SetPSConfig(const std::string& host, int port) {
+  std::lock_guard<std::mutex> lock(ps_client_mutex_);
   if (IsHierKVBackendName(ps_backend_name_)) {
     LOG(INFO) << "HierKV backend ignores set_ps_config host=" << host
               << " port=" << port;
@@ -248,9 +257,10 @@ void KVClientOp::SetPSConfig(const std::string& host, int port) {
   config["client"]["port"]  = final_port;
   config["client"]["shard"] = 0;
 
-  ps_client_holder_ = create_ps_client_from_config(config);
-  ps_client_        = ps_client_holder_.get();
-  ps_backend_name_  = ResolveBackendNameWithHierKV(config);
+  ps_client_holder_ =
+      std::shared_ptr<BasePSClient>(create_ps_client_from_config(config));
+  ps_client_       = ps_client_holder_.get();
+  ps_backend_name_ = ResolveBackendNameWithHierKV(config);
   LOG(INFO) << "Re-initialized PS client with host=" << final_host
             << " port=" << final_port;
 }
@@ -261,6 +271,7 @@ void KVClientOp::SetPSBackend(const std::string& backend) {
   }
 
   const std::string normalized_backend = NormalizeBackendName(backend);
+  std::lock_guard<std::mutex> lock(ps_client_mutex_);
   if (IsHierKVBackendName(normalized_backend)) {
     ps_client_holder_.reset();
     ps_client_       = nullptr;
@@ -276,10 +287,11 @@ void KVClientOp::SetPSBackend(const std::string& backend) {
   config["cache_ps"]["ps_type"] = NormalizePSType(backend);
 
   ps_client_holder_.reset();
-  ps_client_        = nullptr;
-  ps_client_holder_ = create_ps_client_from_config(config);
-  ps_client_        = ps_client_holder_.get();
-  ps_backend_name_  = ResolveBackendNameWithHierKV(config);
+  ps_client_ = nullptr;
+  ps_client_holder_ =
+      std::shared_ptr<BasePSClient>(create_ps_client_from_config(config));
+  ps_client_       = ps_client_holder_.get();
+  ps_backend_name_ = ResolveBackendNameWithHierKV(config);
   LOG(INFO) << "Re-initialized PS client with backend=" << ps_backend_name_;
 }
 

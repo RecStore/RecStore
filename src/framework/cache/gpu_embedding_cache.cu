@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <thrust/copy.h>
-#include <thrust/device_vector.h>
+#include <thrust/device_ptr.h>
 #include <thrust/execution_policy.h>
 #include <thrust/sequence.h>
 #include <thrust/sort.h>
@@ -44,8 +44,59 @@ using CacheImpl =
                          std::numeric_limits<int64_t>::max(),
                          SET_ASSOCIATIVITY,
                          SLAB_SIZE>;
+template <typename T>
+struct DeviceBuffer {
+  T* ptr          = nullptr;
+  size_t capacity = 0;
+
+  void Ensure(size_t n, cudaEvent_t last_op) {
+    if (n <= capacity)
+      return;
+    if (ptr) {
+      if (last_op)
+        Check(cudaEventSynchronize(last_op));
+      Check(cudaFree(ptr));
+      ptr      = nullptr;
+      capacity = 0;
+    }
+    Check(cudaMalloc(&ptr, n * sizeof(T)));
+    capacity = n;
+  }
+
+  void Release() noexcept {
+    if (ptr) {
+      cudaFree(ptr);
+      ptr      = nullptr;
+      capacity = 0;
+    }
+  }
+
+  ~DeviceBuffer() { Release(); }
+};
+
+struct SgdScratch {
+  DeviceBuffer<int64_t> sorted;
+  DeviceBuffer<int64_t> order;
+  DeviceBuffer<int64_t> unique;
+  DeviceBuffer<float> values;
+  DeviceBuffer<uint64_t> positions;
+  DeviceBuffer<int64_t> missing_keys;
+  DeviceBuffer<size_t> missing_count;
+
+  void Release() noexcept {
+    sorted.Release();
+    order.Release();
+    unique.Release();
+    values.Release();
+    positions.Release();
+    missing_keys.Release();
+    missing_count.Release();
+  }
+};
+
 std::mutex g_mu;
 std::unique_ptr<CacheImpl> g_cache;
+SgdScratch g_sgd_scratch;
 int64_t g_capacity = 0, g_dim = 0;
 int g_device          = -1;
 cudaEvent_t g_last_op = nullptr;
@@ -68,6 +119,7 @@ void ReleaseLocked() {
   }
   // Destroy on the host after all streams finish. Cache destructors call CUDA
   // and must never run from a cudaLaunchHostFunc callback.
+  g_sgd_scratch.Release();
   g_cache.reset();
 }
 
@@ -128,13 +180,9 @@ size_t QueryLocked(CacheImpl& cache,
   return missing;
 }
 
-template <typename T>
-T* Data(thrust::device_vector<T>& v) {
-  return thrust::raw_pointer_cast(v.data());
-}
-
-// One thread per unique row/column, summing duplicates in input order. Keep
-// multiply and subtract separate, as in the previous tensor implementation.
+// One block per unique row: binary-search the sorted key range once per row
+// in thread 0 instead of repeating it for every embedding column. Keep multiply
+// and subtract separate, as in the previous tensor implementation.
 __global__ void SumGradientsAndUpdate(
     const int64_t* sorted_keys,
     const int64_t* order,
@@ -145,21 +193,36 @@ __global__ void SumGradientsAndUpdate(
     int64_t dim,
     float lr,
     float* values) {
-  for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < unique_count * dim;
-       i += size_t(blockDim.x) * gridDim.x) {
-    const int64_t key = unique_keys[i / dim];
-    size_t lo = 0, hi = count;
-    while (lo < hi) {
-      const size_t mid = lo + (hi - lo) / 2;
-      if (sorted_keys[mid] < key)
-        lo = mid + 1;
-      else
-        hi = mid;
+  __shared__ size_t row_lo;
+  __shared__ size_t row_hi;
+  for (size_t row = blockIdx.x; row < unique_count; row += gridDim.x) {
+    if (threadIdx.x == 0) {
+      const int64_t key = unique_keys[row];
+      size_t lo = 0, hi = count;
+      while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (sorted_keys[mid] < key)
+          lo = mid + 1;
+        else
+          hi = mid;
+      }
+      size_t end = lo;
+      while (end < count && sorted_keys[end] == key)
+        ++end;
+      row_lo = lo;
+      row_hi = end;
     }
-    float sum = 0;
-    for (size_t j = lo; j < count && sorted_keys[j] == key; ++j)
-      sum += grads[order[j] * dim + i % dim];
-    values[i] = __fsub_rn(values[i], __fmul_rn(sum, lr));
+    __syncthreads();
+    const size_t lo   = row_lo;
+    const size_t end  = row_hi;
+    const size_t base = row * dim;
+    for (int64_t col = threadIdx.x; col < dim; col += blockDim.x) {
+      float sum = 0;
+      for (size_t j = lo; j < end; ++j)
+        sum += grads[order[j] * dim + col];
+      values[base + col] = __fsub_rn(values[base + col], __fmul_rn(sum, lr));
+    }
+    __syncthreads();
   }
 }
 } // namespace
@@ -355,47 +418,53 @@ bool ApplySgdUpdateGpuCache(
   bool updated = false;
   WithCache(context, dim, true, [&](CacheImpl& cache) {
     auto policy = thrust::cuda::par.on(context.stream);
-    thrust::device_vector<int64_t> sorted(count), order(count), unique(count);
-    thrust::copy_n(policy, keys, count, sorted.begin());
-    thrust::sequence(policy, order.begin(), order.end());
+    auto& s     = g_sgd_scratch;
+    s.sorted.Ensure(count, g_last_op);
+    s.order.Ensure(count, g_last_op);
+    s.unique.Ensure(count, g_last_op);
+    auto sorted_ptr = thrust::device_pointer_cast(s.sorted.ptr);
+    auto order_ptr  = thrust::device_pointer_cast(s.order.ptr);
+    auto unique_ptr = thrust::device_pointer_cast(s.unique.ptr);
+    thrust::copy_n(policy, keys, count, sorted_ptr);
+    thrust::sequence(policy, order_ptr, order_ptr + count);
     thrust::stable_sort_by_key(
-        policy, sorted.begin(), sorted.end(), order.begin());
+        policy, sorted_ptr, sorted_ptr + count, order_ptr);
     const size_t n =
         thrust::unique_copy(
-            policy, sorted.begin(), sorted.end(), unique.begin()) -
-        unique.begin();
-    thrust::device_vector<float> values(n * dim);
-    thrust::device_vector<uint64_t> positions(n);
-    thrust::device_vector<int64_t> missing_keys(n);
-    thrust::device_vector<size_t> missing_count(1);
+            policy, sorted_ptr, sorted_ptr + count, unique_ptr) -
+        unique_ptr;
+    s.values.Ensure(n * dim, g_last_op);
+    s.positions.Ensure(n, g_last_op);
+    s.missing_keys.Ensure(n, g_last_op);
+    s.missing_count.Ensure(1, g_last_op);
     if (QueryLocked(
             cache,
-            Data(unique),
+            s.unique.ptr,
             n,
-            {Data(values),
-             Data(positions),
-             Data(missing_keys),
-             Data(missing_count)},
+            {s.values.ptr,
+             s.positions.ptr,
+             s.missing_keys.ptr,
+             s.missing_count.ptr},
             context.stream)) {
       cache.Remove(keys, count, context.stream);
     } else {
-      const auto blocks =
-          static_cast<unsigned>(std::min<size_t>((n * dim + 255) / 256, 65535));
-      SumGradientsAndUpdate<<<blocks, 256, 0, context.stream>>>(
-          Data(sorted),
-          Data(order),
+      const auto blocks = static_cast<unsigned>(std::min<size_t>(n, 65535));
+      const unsigned threads = static_cast<unsigned>(std::min<int64_t>(
+          256, std::max<int64_t>(32, ((dim + 31) / 32) * 32)));
+      SumGradientsAndUpdate<<<blocks, threads, 0, context.stream>>>(
+          s.sorted.ptr,
+          s.order.ptr,
           count,
-          Data(unique),
+          s.unique.ptr,
           n,
           grads,
           dim,
           float(lr),
-          Data(values));
+          s.values.ptr);
       Check(cudaGetLastError());
-      cache.Update(Data(unique), n, Data(values), context.stream);
+      cache.Update(s.unique.ptr, n, s.values.ptr, context.stream);
       updated = true;
     }
-    Check(cudaStreamSynchronize(context.stream));
   });
   return updated;
 }

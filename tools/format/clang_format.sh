@@ -55,32 +55,32 @@ cd "$repo_root"
 if [[ "$scope" == "staged" ]]; then
   mapfile -t files < <(
     git diff --cached --name-only --diff-filter=ACMR \
-      | grep -E '^src/.*\.(cc|cpp|h)$' || true
+      | grep -E '^src/.*\.(cc|cpp|cu|cuh|h|hpp)$' || true
   )
 elif [[ "$scope" == "changed" ]]; then
   base_ref="${FORMAT_BASE_REF:-}"
   if [[ -n "$base_ref" && ! "$base_ref" =~ ^0+$ ]]; then
     mapfile -t files < <(
       git diff --name-only --diff-filter=ACMR "$base_ref"...HEAD \
-        | grep -E '^src/.*\.(cc|cpp|h)$' || true
+        | grep -E '^src/.*\.(cc|cpp|cu|cuh|h|hpp)$' || true
     )
   elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
     mapfile -t files < <(
       git diff --name-only --diff-filter=ACMR HEAD^..HEAD \
-        | grep -E '^src/.*\.(cc|cpp|h)$' || true
+        | grep -E '^src/.*\.(cc|cpp|cu|cuh|h|hpp)$' || true
     )
   else
     mapfile -t files < <(
       {
         git diff --name-only --diff-filter=ACMR
         git diff --cached --name-only --diff-filter=ACMR
-      } | sort -u | grep -E '^src/.*\.(cc|cpp|h)$' || true
+      } | sort -u | grep -E '^src/.*\.(cc|cpp|cu|cuh|h|hpp)$' || true
     )
   fi
 else
   mapfile -t files < <(
-    git ls-files 'src/*.cc' 'src/*.cpp' 'src/*.h' \
-      'src/**/*.cc' 'src/**/*.cpp' 'src/**/*.h'
+    git ls-files 'src/*.cc' 'src/*.cpp' 'src/*.cu' 'src/*.cuh' 'src/*.h' 'src/*.hpp' \
+      'src/**/*.cc' 'src/**/*.cpp' 'src/**/*.cu' 'src/**/*.cuh' 'src/**/*.h' 'src/**/*.hpp'
   )
 fi
 

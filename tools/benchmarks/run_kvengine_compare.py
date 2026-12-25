@@ -601,14 +601,14 @@ def split_engine_props(items: list[str]) -> dict[str, dict[str, str]]:
     return out
 
 
-def ensure_build(enable_third_party_engines: bool) -> None:
+def ensure_build(enable_third_party_engines: bool, build_dir: Path) -> None:
     subprocess.run(
         [
             "cmake",
             "-S",
             ".",
             "-B",
-            "build",
+            str(build_dir),
             "-DRECSTORE_ENABLE_THIRD_PARTY_ENGINES="
             + ("ON" if enable_third_party_engines else "OFF"),
         ],
@@ -616,7 +616,14 @@ def ensure_build(enable_third_party_engines: bool) -> None:
         check=True,
     )
     subprocess.run(
-        ["cmake", "--build", "build", "--target", "benchmark_kv_engine", "-j"],
+        [
+            "cmake",
+            "--build",
+            str(build_dir),
+            "--target",
+            "benchmark_kv_engine",
+            "-j",
+        ],
         cwd=ROOT,
         check=True,
     )
@@ -828,10 +835,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--ssd-capacity-bytes", type=int, default=0)
     parser.add_argument(
+        "--build-dir",
+        type=Path,
+        default=ROOT / "build",
+        help="CMake build directory containing bin/benchmark_kv_engine (default: <repo>/build).",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("../../results/ycsb_kvengine"),
-        help="Directory to write results (default: ../../results/ycsb_kvengine).",
+        default=ROOT / "results/ycsb_kvengine",
+        help="Directory to write results (default: <repo>/results/ycsb_kvengine).",
     )
     parser.add_argument("--keep-data", action="store_true")
     parser.add_argument("--skip-load", action="store_true")
@@ -887,8 +900,11 @@ def _cmd_draw(args: argparse.Namespace) -> int:
 
 def _cmd_benchmark(args: argparse.Namespace) -> int:
     """Run the full benchmark suite and emit results."""
+    build_dir = args.build_dir.expanduser().resolve()
     if args.build:
-        ensure_build(bool(set(args.engines) & THIRD_PARTY_ENGINES))
+        ensure_build(bool(set(args.engines) & THIRD_PARTY_ENGINES), build_dir)
+    global BENCHMARK_BIN
+    BENCHMARK_BIN = build_dir / "bin/benchmark_kv_engine"
     if not BENCHMARK_BIN.exists():
         raise FileNotFoundError(
             f"{BENCHMARK_BIN} does not exist; build target benchmark_kv_engine first"

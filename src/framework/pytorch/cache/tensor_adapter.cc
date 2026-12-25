@@ -140,7 +140,8 @@ std::tuple<torch::Tensor, torch::Tensor> CachedReadTorch(
   torch::Tensor miss_keys, miss_values, inserted;
   io.usable = torch_cache::CanUseGpuCache(keys, dim);
   io.query  = [&] {
-    cached = torch_cache::QueryGpuCache(keys, dim);
+    cached =
+        torch_cache::QueryGpuCache(keys, dim, /*copy_positions_to_cpu=*/false);
     output = cached.values;
     return cached.missing_count;
   };
@@ -148,8 +149,10 @@ std::tuple<torch::Tensor, torch::Tensor> CachedReadTorch(
     auto begin  = SteadyNow();
     auto values = read(cached.missing_keys_cpu.contiguous(), torch::kCPU);
     gpu::AddGpuCacheBackendLookupMs(ElapsedMs(begin));
-    miss_keys   = cached.missing_keys_cpu.to(keys.device());
-    miss_values = values.to(keys.device());
+    miss_keys   = cached.missing_keys_gpu;
+    miss_values = values.device() == keys.device()
+                    ? values
+                    : values.to(keys.device(), /*non_blocking=*/true);
   };
   io.fill = [&] {
     if (no_evict)
@@ -158,11 +161,10 @@ std::tuple<torch::Tensor, torch::Tensor> CachedReadTorch(
       torch_cache::FillGpuCache(miss_keys, miss_values);
   };
   io.scatter = [&] {
-    torch_cache::ScatterMissValues(
-        &output, cached.missing_positions_cpu, miss_values);
+    if (miss_values.numel())
+      output.index_copy_(0, cached.missing_positions_gpu, miss_values);
     if (no_evict)
-      resident.index_put_(
-          {cached.missing_positions_cpu.to(keys.device())}, inserted);
+      resident.index_put_({cached.missing_positions_gpu}, inserted);
   };
   io.clear = [] {
     torch_cache::ClearGpuCache();
