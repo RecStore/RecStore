@@ -1,9 +1,13 @@
 #pragma once
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <queue>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "base/base.h"
@@ -88,53 +92,169 @@ private:
 };
 
 class ThreadSafeDelayedRecycle : public ShmBaseRecycle {
+private:
+  struct ThreadRecycle {
+    ~ThreadRecycle() { DCHECK(recycle_ptr_.empty()); }
+
+    void RecycleLocked(MallocApi* malloc, void* ptr, int64 delay_ts) {
+      char* data = reinterpret_cast<char*>(ptr);
+      if (ptr) {
+        recycle_ptr_.push(std::make_pair(base::GetTimestamp(), data));
+      }
+      int64 recycle_ts = base::GetTimestamp() - delay_ts;
+      while (!recycle_ptr_.empty() && recycle_ptr_.front().first < recycle_ts) {
+        CHECK(malloc->Free(recycle_ptr_.front().second))
+            << recycle_ptr_.front().second;
+        recycle_ptr_.pop();
+      }
+    }
+
+    void DrainLocked(MallocApi* malloc) {
+      while (!recycle_ptr_.empty()) {
+        CHECK(malloc->Free(recycle_ptr_.front().second))
+            << recycle_ptr_.front().second;
+        recycle_ptr_.pop();
+      }
+    }
+
+    std::mutex mu;
+    std::queue<std::pair<int64, char*>> recycle_ptr_;
+    int64 delay_ts = 1000000;
+  };
+
+  struct SharedState {
+    explicit SharedState(MallocApi* malloc) : malloc(malloc) {}
+    MallocApi* malloc;
+    std::atomic<bool> alive{true};
+    std::mutex mu;
+    std::vector<std::shared_ptr<ThreadRecycle>> entries;
+  };
+
+  // Owned by each thread's TLS map and referenced by SharedState so the
+  // recycler owner can reach and drain every thread's pending queue.
+  struct TlsEntry {
+    ~TlsEntry() {
+      if (!state || !recycler) {
+        return;
+      }
+      std::lock_guard<std::mutex> state_lock(state->mu);
+      if (!state->alive.load(std::memory_order_acquire)) {
+        return;
+      }
+      auto& entries = state->entries;
+      entries.erase(
+          std::remove(entries.begin(), entries.end(), recycler), entries.end());
+      std::lock_guard<std::mutex> recycler_lock(recycler->mu);
+      recycler->DrainLocked(state->malloc);
+    }
+
+    std::shared_ptr<SharedState> state;
+    std::shared_ptr<ThreadRecycle> recycler;
+  };
+
+  using TlsMap = std::unordered_map<uint64_t, std::unique_ptr<TlsEntry>>;
+
+  static uint64_t NextInstanceId() {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  static TlsMap& LocalRecyclers() {
+    thread_local TlsMap recyclers;
+    return recyclers;
+  }
+
 public:
   explicit ThreadSafeDelayedRecycle(MallocApi* malloc)
-      : malloc_(malloc), delay_ts_(1000000) {}
+      : ThreadSafeDelayedRecycle(malloc, 1000000) {}
   ThreadSafeDelayedRecycle(MallocApi* malloc, int64 delay_ts)
-      : malloc_(malloc), delay_ts_(delay_ts) {}
-  ~ThreadSafeDelayedRecycle() override { LocalRecyclers().erase(this); }
+      : state_(std::make_shared<SharedState>(malloc)),
+        instance_id_(NextInstanceId()),
+        delay_ts_(delay_ts) {}
+  ~ThreadSafeDelayedRecycle() override {
+    std::vector<std::shared_ptr<ThreadRecycle>> entries;
+    {
+      std::lock_guard<std::mutex> state_lock(state_->mu);
+      state_->alive.store(false, std::memory_order_release);
+      entries.swap(state_->entries);
+    }
+    for (auto& entry : entries) {
+      std::lock_guard<std::mutex> recycler_lock(entry->mu);
+      entry->DrainLocked(state_->malloc);
+    }
+    state_->malloc = nullptr;
+  }
 
-  void Recycle(void* ptr) override { LocalRecycle().Recycle(ptr); }
+  void Recycle(void* ptr) override {
+    ThreadRecycle* recycler = LocalRecycle();
+    if (!recycler) {
+      return;
+    }
+    std::lock_guard<std::mutex> g(recycler->mu);
+    if (!state_->alive.load(std::memory_order_acquire)) {
+      return;
+    }
+    recycler->RecycleLocked(state_->malloc, ptr, recycler->delay_ts);
+  }
 
   int64 GetPendingNum() const {
     auto& recyclers = LocalRecyclers();
-    auto it         = recyclers.find(this);
-    return it == recyclers.end() ? 0 : it->second->GetPendingNum();
+    auto it         = recyclers.find(instance_id_);
+    if (it == recyclers.end()) {
+      return 0;
+    }
+    auto& entry = it->second;
+    std::lock_guard<std::mutex> g(entry->recycler->mu);
+    if (!entry->state->alive.load(std::memory_order_acquire)) {
+      return 0;
+    }
+    return entry->recycler->recycle_ptr_.size();
   }
 
   void SetDelayTs(int delay_ts) {
     delay_ts_.store(delay_ts, std::memory_order_relaxed);
     auto& recyclers = LocalRecyclers();
-    auto it         = recyclers.find(this);
-    if (it != recyclers.end()) {
-      it->second->SetDelayTs(delay_ts);
+    auto it         = recyclers.find(instance_id_);
+    if (it == recyclers.end()) {
+      return;
+    }
+    auto& entry = it->second;
+    std::lock_guard<std::mutex> g(entry->recycler->mu);
+    if (entry->state->alive.load(std::memory_order_acquire)) {
+      entry->recycler->delay_ts = delay_ts;
     }
   }
 
 private:
-  using RecyclerMap = std::unordered_map<const ThreadSafeDelayedRecycle*,
-                                         std::unique_ptr<DelayedRecycle>>;
-
-  static RecyclerMap& LocalRecyclers() {
-    thread_local RecyclerMap recyclers;
-    return recyclers;
-  }
-
-  DelayedRecycle& LocalRecycle() const {
+  ThreadRecycle* LocalRecycle() const {
     auto& recyclers = LocalRecyclers();
-    auto it         = recyclers.find(this);
-    if (it == recyclers.end()) {
-      it = recyclers
-               .emplace(this,
-                        std::make_unique<DelayedRecycle>(
-                            malloc_, delay_ts_.load(std::memory_order_relaxed)))
-               .first;
+    auto it         = recyclers.find(instance_id_);
+    if (it != recyclers.end()) {
+      return it->second->recycler.get();
     }
-    return *it->second;
+    for (auto entry = recyclers.begin(); entry != recyclers.end();) {
+      if (!entry->second->state->alive.load(std::memory_order_acquire)) {
+        entry = recyclers.erase(entry);
+      } else {
+        ++entry;
+      }
+    }
+    auto recycler      = std::make_shared<ThreadRecycle>();
+    recycler->delay_ts = delay_ts_.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> state_lock(state_->mu);
+    if (!state_->alive.load(std::memory_order_acquire)) {
+      return nullptr;
+    }
+    state_->entries.push_back(recycler);
+    auto entry      = std::make_unique<TlsEntry>();
+    entry->state    = state_;
+    entry->recycler = recycler;
+    recyclers.emplace(instance_id_, std::move(entry));
+    return recycler.get();
   }
 
-  MallocApi* malloc_;
+  std::shared_ptr<SharedState> state_;
+  uint64_t instance_id_;
   std::atomic<int64> delay_ts_;
 };
 

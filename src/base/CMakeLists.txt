@@ -12,7 +12,15 @@ if(USE_PERF_REPORT)
   target_link_libraries(report PUBLIC curl nlohmann_json::nlohmann_json glog)
 endif()
 
-add_library(base base.cc pprint.cc shm_helper.cc bind_core.cc counter.cc)
+add_library(
+    base
+    base.cc
+    pprint.cc
+    shm_helper.cc
+    bind_core.cc
+    counter.cc
+    simd_update.cc
+)
 target_link_libraries(base PUBLIC ${CITYHASH_LIBRARIES} gflags glog fmt)
 target_include_directories(base PUBLIC ${CITYHASH_INCLUDE_DIRS})
 target_link_libraries(base PUBLIC protobuf::libprotobuf protobuf::libprotobuf-lite nlohmann_json::nlohmann_json)

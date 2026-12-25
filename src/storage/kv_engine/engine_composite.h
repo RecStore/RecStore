@@ -26,6 +26,7 @@
 #include <folly/synchronization/Rcu.h>
 
 #include "base/factory.h"
+#include "base/simd_update.h"
 #include "storage/index/dram/extendible_hash_index.h"
 #include "storage/index/dram/pet_hash_index.h"
 #include "storage/index/dram/unordered_map_index.h"
@@ -1050,7 +1051,8 @@ public:
     missing_keys.clear();
     missing_values.clear();
     missing_positions.clear();
-    const size_t row_dim = static_cast<size_t>(embedding_dim);
+    const size_t row_dim  = static_cast<size_t>(embedding_dim);
+    const auto sgd_update = base::SelectSgdRowUpdate();
     for (int64_t r = 0; r < num_rows; ++r) {
       const auto& row   = rows[static_cast<size_t>(r)];
       const float* grad = grads + r * embedding_dim;
@@ -1062,16 +1064,12 @@ public:
           missing_values.resize(missing_values.size() + row_dim, 0.0f);
         }
         float* value = missing_values.data() + inserted.first->second * row_dim;
-#pragma omp simd
-        for (int64_t c = 0; c < embedding_dim; ++c)
-          value[c] -= learning_rate * grad[c];
+        sgd_update(value, grad, embedding_dim, learning_rate);
         continue;
       }
 
       float* value = reinterpret_cast<float*>(const_cast<char*>(row.data));
-#pragma omp simd
-      for (int64_t c = 0; c < embedding_dim; ++c)
-        value[c] -= learning_rate * grad[c];
+      sgd_update(value, grad, embedding_dim, learning_rate);
     }
     if (stats != nullptr) {
       // Miss inserts are timed in the publication loop below.
@@ -1181,6 +1179,8 @@ public:
       return false;
     }
 
+    WaitForRetirementBudget();
+    auto online_lock = LockOnlineWrite();
     std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     thread_local std::vector<DirectFixedRow> rows;
     if (!BatchGetDirectFixedRows(keys, num_rows, row_dim, tid, &rows)) {
@@ -1206,19 +1206,19 @@ public:
           learning_rate,
           row_bytes,
           tid);
+      BumpOnlineGeneration();
       return true;
     }
+    const auto sgd_update = base::SelectSgdRowUpdate();
     for (int64_t row = 0; row < num_rows; ++row) {
       float* value =
           reinterpret_cast<float*>(
               const_cast<char*>(rows[static_cast<size_t>(row)].data)) +
           update_offset;
       const float* grad = grads + row * update_dim;
-#pragma omp simd
-      for (int64_t column = 0; column < update_dim; ++column) {
-        value[column] -= learning_rate * grad[column];
-      }
+      sgd_update(value, grad, update_dim, learning_rate);
     }
+    BumpOnlineGeneration();
     return true;
   }
 
@@ -1304,6 +1304,10 @@ public:
       for (size_t group = 0; group < groups; ++group)
         tagged_keys[tensor * groups + group] = tag | unique_keys[group];
     }
+    for (uint64_t key : tagged_keys) {
+      if (TableValueBytes(key) != row_bytes)
+        return false;
+    }
 
     // The four guards match ApplySgdUpdateFlat's publication order; with
     // read_epochs_ and online_store_ false on this path they are no-ops today,
@@ -1347,7 +1351,7 @@ public:
       const char* direct =
           retained ? nullptr : value_store_->DirectPtr(handles[i]);
       if (direct != nullptr) {
-        if (value_store_->SlotCapacity(handles[i]) != row_bytes)
+        if (value_store_->SlotCapacity(handles[i]) < row_bytes)
           return false;
         continue;
       }
@@ -1381,27 +1385,25 @@ public:
     }
 
     const float decay = 1.0f - params.learning_rate * params.weight_decay;
-    const float one_minus_beta1 = 1.0f - params.beta1;
-    const float one_minus_beta2 = 1.0f - params.beta2;
+    const base::AdamWRowParams row_params{
+        params.beta1,
+        1.0f - params.beta1,
+        params.beta2,
+        1.0f - params.beta2,
+        params.correction1,
+        params.correction2,
+        decay,
+        params.learning_rate,
+        params.epsilon};
+    const auto row_update = base::SelectAdamWRowUpdate();
     for (int64_t row = 0; row < num_rows; ++row) {
       const size_t group = row_group[static_cast<size_t>(row)];
-      float* param       = pointers[group];
-      float* moment1     = pointers[groups + group];
-      float* moment2     = pointers[2 * groups + group];
-      const float* grad  = grads + row * embedding_dim;
-#pragma omp simd
-      for (int64_t column = 0; column < embedding_dim; ++column) {
-        const float value = grad[column];
-        moment1[column] =
-            params.beta1 * moment1[column] + one_minus_beta1 * value;
-        moment2[column] =
-            params.beta2 * moment2[column] + one_minus_beta2 * value * value;
-        const float m_hat = moment1[column] * params.correction1;
-        const float v_hat = moment2[column] * params.correction2;
-        param[column] =
-            decay * param[column] -
-            params.learning_rate * m_hat / (std::sqrt(v_hat) + params.epsilon);
-      }
+      row_update(grads + row * embedding_dim,
+                 pointers[group],
+                 pointers[groups + group],
+                 pointers[2 * groups + group],
+                 embedding_dim,
+                 row_params);
     }
 
     // In-place rows need no writeback. Copies are one batched store write when
@@ -1409,12 +1411,15 @@ public:
     // published as fresh allocations instead.
     std::vector<uint64_t> write_handles;
     std::vector<ValueStore::WriteSpec> writes;
+    std::vector<uint64_t> publish_keys;
+    std::vector<ValueStore::WriteSpec> publish_specs;
     for (size_t i = 0; i < handles.size(); ++i) {
       if (row_state[i] == 0)
         continue;
       const void* value = pointers[i];
       if (row_state[i] == 2 || retained) {
-        PutInternal(tagged_keys[i], value, row_bytes, tid, false);
+        publish_keys.push_back(tagged_keys[i]);
+        publish_specs.push_back({value, row_bytes});
       } else {
         write_handles.push_back(handles[i]);
         writes.push_back({value, row_bytes});
@@ -1422,6 +1427,48 @@ public:
     }
     if (!write_handles.empty())
       value_store_->BatchWrite(write_handles, writes);
+    if (!publish_keys.empty()) {
+      auto new_handles =
+          value_store_->BatchAllocAndWrite(publish_keys, publish_specs);
+      if (new_handles.size() != publish_keys.size()) {
+        LOG(FATAL) << "KVEngine AdamW batch allocation result size mismatch";
+      }
+      for (Value_t handle : new_handles) {
+        if (handle == kValueHandleNone) {
+          LOG(FATAL) << "KVEngine AdamW batch value allocation failed";
+        }
+      }
+      std::vector<Value_t> old_handles(publish_keys.size(), kValueHandleNone);
+      try {
+        index_->BatchPutWithOld(
+            base::ConstArray<uint64_t>(publish_keys),
+            new_handles.data(),
+            old_handles.data(),
+            tid);
+      } catch (...) {
+        for (size_t i = 0; i < publish_keys.size(); ++i) {
+          Value_t current = kValueHandleNone;
+          index_->Get(publish_keys[i], current, tid);
+          if (current != new_handles[i]) {
+            RetireHandle(new_handles[i]);
+            continue;
+          }
+          if (old_handles[i] == kValueHandleNone) {
+            TrackKey(publish_keys[i], tid);
+          } else if (old_handles[i] != new_handles[i]) {
+            RetireHandle(old_handles[i]);
+          }
+        }
+        throw;
+      }
+      for (size_t i = 0; i < publish_keys.size(); ++i) {
+        const Value_t old_handle = old_handles[i];
+        if (old_handle == kValueHandleNone)
+          TrackKey(publish_keys[i], tid);
+        if (old_handle != kValueHandleNone && old_handle != new_handles[i])
+          RetireHandle(old_handle);
+      }
+    }
     return true;
   }
 
@@ -2209,41 +2256,42 @@ private:
     for (size_t row = 0; row < rows; ++row) {
       const char* param = value_store_->DirectPtr(handles[row]);
       const char* acc   = value_store_->DirectPtr(handles[rows + row]);
-      if (param == nullptr || acc == nullptr ||
-          value_store_->SlotCapacity(handles[row]) != row_bytes ||
-          value_store_->SlotCapacity(handles[rows + row]) != acc_bytes) {
+      const size_t param_expected = TableValueBytes(tagged_keys[row]);
+      const size_t acc_expected   = TableValueBytes(tagged_keys[rows + row]);
+      if (param == nullptr || acc == nullptr || row_bytes != param_expected ||
+          acc_bytes != acc_expected ||
+          value_store_->SlotCapacity(handles[row]) < row_bytes ||
+          value_store_->SlotCapacity(handles[rows + row]) < acc_bytes) {
         return false;
       }
       param_rows[row] = reinterpret_cast<float*>(const_cast<char*>(param));
       acc_rows[row]   = reinterpret_cast<float*>(const_cast<char*>(acc));
     }
 
+    const auto row_wise_update = base::SelectRowWiseAdaGradRowUpdate();
+    const auto adagrad_update  = base::SelectAdaGradRowUpdate();
     for (int64_t row = 0; row < num_rows; ++row) {
       const size_t index    = static_cast<size_t>(row);
       const float* row_grad = grad_rows[index];
       float* param          = param_rows[index];
       float* acc            = acc_rows[index];
       if (row_wise) {
-        float grad_square_mean = 0.0f;
-#pragma omp simd reduction(+ : grad_square_mean)
-        for (int64_t col = 0; col < embedding_dim; ++col)
-          grad_square_mean += row_grad[col] * row_grad[col];
-        grad_square_mean /= static_cast<float>(embedding_dim);
-        acc[0] += grad_square_mean;
-        const float adaptive_lr =
-            params.learning_rate / (std::sqrt(acc[0]) + params.epsilon);
-#pragma omp simd
-        for (int64_t col = 0; col < embedding_dim; ++col)
-          param[col] -= adaptive_lr * row_grad[col];
+        row_wise_update(
+            row_grad,
+            param,
+            acc,
+            embedding_dim,
+            params.learning_rate,
+            params.epsilon);
         continue;
       }
-#pragma omp simd
-      for (int64_t col = 0; col < embedding_dim; ++col) {
-        acc[col] += row_grad[col] * row_grad[col];
-        const float adaptive_lr =
-            params.learning_rate / (std::sqrt(acc[col]) + params.epsilon);
-        param[col] -= adaptive_lr * row_grad[col];
-      }
+      adagrad_update(
+          row_grad,
+          param,
+          acc,
+          embedding_dim,
+          params.learning_rate,
+          params.epsilon);
     }
     return true;
   }

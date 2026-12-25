@@ -1,14 +1,11 @@
 #include "optimizer.h"
+#include "base/simd_update.h"
 #include "ps/local_shm/local_shm_stage_report.h"
 #include "storage/index/dram/extendible_hash.h"
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-
-#if defined(__x86_64__) || defined(__i386__)
-#  include <immintrin.h>
-#endif
 
 namespace {
 
@@ -360,6 +357,7 @@ void SGD::UpdateFlat(
   }
 
   const auto apply_start = std::chrono::steady_clock::now();
+  const auto sgd_update  = base::SelectSgdRowUpdate();
   int64_t missing_rows   = 0;
   for (int64_t row = 0; row < num_rows; ++row) {
     if (current_values[static_cast<size_t>(row)].empty())
@@ -383,9 +381,7 @@ void SGD::UpdateFlat(
     const size_t group    = groups.row_group[static_cast<size_t>(row)];
     const float* row_grad = grads + row * embedding_dim;
     float* param          = group_params.data() + group * dim;
-#pragma omp simd
-    for (int64_t col = 0; col < embedding_dim; ++col)
-      param[col] -= learning_rate_ * row_grad[col];
+    sgd_update(param, row_grad, embedding_dim, learning_rate_);
   }
 
   std::vector<base::ConstArray<float>> updated_params;
@@ -551,6 +547,7 @@ void AdaGrad::UpdateFlatRows(
                 dim * sizeof(float));
     present[group] = 1;
   }
+  const auto adagrad_update = base::SelectAdaGradRowUpdate();
   for (int64_t row = 0; row < num_rows; ++row) {
     const size_t group = groups.row_group[static_cast<size_t>(row)];
     if (!present[group])
@@ -558,13 +555,13 @@ void AdaGrad::UpdateFlatRows(
     const float* row_grad = grad_rows[row];
     float* param_data     = group_params.data() + group * dim;
     float* acc_data       = group_accumulators.data() + group * dim;
-#pragma omp simd
-    for (int64_t col = 0; col < embedding_dim; ++col) {
-      acc_data[col] += row_grad[col] * row_grad[col];
-      const float adaptive_lr =
-          learning_rate_ / (std::sqrt(acc_data[col]) + epsilon_);
-      param_data[col] -= adaptive_lr * row_grad[col];
-    }
+    adagrad_update(
+        row_grad,
+        param_data,
+        acc_data,
+        embedding_dim,
+        learning_rate_,
+        epsilon_);
   }
 
   // BatchGet returns copies for SSD and read-epoch rows; persist every
@@ -729,25 +726,18 @@ void RowWiseAdaGrad::UpdateFlatRows(
       group_accumulators[group] = accumulators[first];
   }
 
+  const auto row_wise_update = base::SelectRowWiseAdaGradRowUpdate();
   for (int64_t row = 0; row < num_rows; ++row) {
-    const size_t group     = groups.row_group[static_cast<size_t>(row)];
-    const float* row_grad  = grad_rows[row];
-    float grad_square_mean = 0.0f;
-#pragma omp simd reduction(+ : grad_square_mean)
-    for (int64_t col = 0; col < embedding_dim; ++col) {
-      grad_square_mean += row_grad[col] * row_grad[col];
-    }
-    grad_square_mean /= static_cast<float>(embedding_dim);
-
-    float& accumulated_grad = group_accumulators[group][0];
-    accumulated_grad += grad_square_mean;
-    const float adaptive_lr =
-        learning_rate_ / (std::sqrt(accumulated_grad) + epsilon_);
-    float* param_data = group_params[group].data();
-#pragma omp simd
-    for (int64_t col = 0; col < embedding_dim; ++col) {
-      param_data[col] -= adaptive_lr * row_grad[col];
-    }
+    const size_t group    = groups.row_group[static_cast<size_t>(row)];
+    const float* row_grad = grad_rows[row];
+    float* param_data     = group_params[group].data();
+    row_wise_update(
+        row_grad,
+        param_data,
+        &group_accumulators[group][0],
+        embedding_dim,
+        learning_rate_,
+        epsilon_);
   }
 
   std::vector<uint64_t> updated_keys;
@@ -868,108 +858,6 @@ void AdamW::UpdateFlat(
   UpdateRows(table, keys.Data(), grads, num_rows, embedding_dim, tid);
 }
 
-struct AdamWRowParams {
-  float beta1;
-  float one_minus_beta1;
-  float beta2;
-  float one_minus_beta2;
-  float correction1;
-  float correction2;
-  float decay;
-  float learning_rate;
-  float epsilon;
-};
-
-void AdamWRowUpdateScalar(
-    const float* grads,
-    float* param,
-    float* first,
-    float* second,
-    int64_t dim,
-    const AdamWRowParams& q) {
-  for (int64_t col = 0; col < dim; ++col) {
-    const float grad  = grads[col];
-    first[col]        = q.beta1 * first[col] + q.one_minus_beta1 * grad;
-    second[col]       = q.beta2 * second[col] + q.one_minus_beta2 * grad * grad;
-    const float m_hat = first[col] * q.correction1;
-    const float v_hat = second[col] * q.correction2;
-    param[col]        = q.decay * param[col] -
-                 q.learning_rate * m_hat / (std::sqrt(v_hat) + q.epsilon);
-  }
-}
-
-#if defined(__x86_64__) || defined(__i386__)
-// Default-on AVX2/FMA path. The scalar version stays available for CPUs
-// without AVX2 and for A/B runs via RECSTORE_OPTIMIZER_AVX2=0.
-__attribute__((target("avx2,fma"), noinline)) void AdamWRowUpdateAvx2(
-    const float* grads,
-    float* param,
-    float* first,
-    float* second,
-    int64_t dim,
-    const AdamWRowParams& q) {
-  const __m256 vbeta1       = _mm256_set1_ps(q.beta1);
-  const __m256 vone_minus_1 = _mm256_set1_ps(q.one_minus_beta1);
-  const __m256 vbeta2       = _mm256_set1_ps(q.beta2);
-  const __m256 vone_minus_2 = _mm256_set1_ps(q.one_minus_beta2);
-  const __m256 vcorr1       = _mm256_set1_ps(q.correction1);
-  const __m256 vcorr2       = _mm256_set1_ps(q.correction2);
-  const __m256 vdecay       = _mm256_set1_ps(q.decay);
-  const __m256 vlr          = _mm256_set1_ps(q.learning_rate);
-  const __m256 veps         = _mm256_set1_ps(q.epsilon);
-
-  int64_t col = 0;
-  for (; col + 8 <= dim; col += 8) {
-    const __m256 grad = _mm256_loadu_ps(grads + col);
-    const __m256 p    = _mm256_loadu_ps(param + col);
-    __m256 m1         = _mm256_loadu_ps(first + col);
-    __m256 m2         = _mm256_loadu_ps(second + col);
-    m1 = _mm256_fmadd_ps(vbeta1, m1, _mm256_mul_ps(vone_minus_1, grad));
-    m2 = _mm256_fmadd_ps(
-        vbeta2, m2, _mm256_mul_ps(vone_minus_2, _mm256_mul_ps(grad, grad)));
-    const __m256 m_hat   = _mm256_mul_ps(m1, vcorr1);
-    const __m256 v_hat   = _mm256_mul_ps(m2, vcorr2);
-    const __m256 denom   = _mm256_add_ps(_mm256_sqrt_ps(v_hat), veps);
-    const __m256 updated = _mm256_fmsub_ps(
-        vdecay, p, _mm256_div_ps(_mm256_mul_ps(vlr, m_hat), denom));
-    _mm256_storeu_ps(first + col, m1);
-    _mm256_storeu_ps(second + col, m2);
-    _mm256_storeu_ps(param + col, updated);
-  }
-  for (; col < dim; ++col) {
-    const float grad  = grads[col];
-    first[col]        = q.beta1 * first[col] + q.one_minus_beta1 * grad;
-    second[col]       = q.beta2 * second[col] + q.one_minus_beta2 * grad * grad;
-    const float m_hat = first[col] * q.correction1;
-    const float v_hat = second[col] * q.correction2;
-    param[col]        = q.decay * param[col] -
-                 q.learning_rate * m_hat / (std::sqrt(v_hat) + q.epsilon);
-  }
-}
-#endif
-
-using AdamWRowUpdateFn = void (*)(
-    const float*, float*, float*, float*, int64_t, const AdamWRowParams&);
-
-AdamWRowUpdateFn SelectAdamWRowUpdate() {
-#if defined(__x86_64__) || defined(__i386__)
-  static const AdamWRowUpdateFn selected = [] {
-    const char* disable = std::getenv("RECSTORE_OPTIMIZER_AVX2");
-    if (disable != nullptr && std::strcmp(disable, "0") == 0) {
-      return &AdamWRowUpdateScalar;
-    }
-    __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
-      return &AdamWRowUpdateAvx2;
-    }
-    return &AdamWRowUpdateScalar;
-  }();
-  return selected;
-#else
-  return &AdamWRowUpdateScalar;
-#endif
-}
-
 void AdamW::UpdateRows(
     const std::string& table,
     const uint64_t* keys,
@@ -1077,7 +965,7 @@ void AdamW::UpdateRows(
   }
 
   const float decay = 1.0f - learning_rate_ * weight_decay_;
-  const AdamWRowParams row_params{
+  const base::AdamWRowParams row_params{
       beta1_,
       1.0f - beta1_,
       beta2_,
@@ -1087,7 +975,7 @@ void AdamW::UpdateRows(
       decay,
       learning_rate_,
       epsilon_};
-  const AdamWRowUpdateFn row_update = SelectAdamWRowUpdate();
+  const base::AdamWRowUpdateFn row_update = base::SelectAdamWRowUpdate();
   for (int64_t row = 0; row < num_rows; ++row) {
     const size_t group    = groups.row_group[static_cast<size_t>(row)];
     const float* row_grad = grads + row * embedding_dim;

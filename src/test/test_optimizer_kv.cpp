@@ -1224,10 +1224,10 @@ TEST_F(OptimizerKvTest, RowWiseAdaGradFlatPersistsOnSsd) {
 // requested byte length) for both UpdateFlat and Update reader paths with
 // duplicate keys.
 TEST_F(OptimizerKvTest, RowWiseAdaGradDramFastPathWorksAcrossAllocators) {
-  constexpr int64_t kDim      = 8;
+  constexpr int64_t kDim      = 10;
   constexpr uint64_t kTableId = 25;
   const std::vector<std::string> allocators{
-      "PERSIST_LOOP_SLAB", "CONCURRENT_SLAB_MEMORY_POOL"};
+      "PERSIST_LOOP_SLAB", "CONCURRENT_SLAB_MEMORY_POOL", "R2_SLAB"};
 
   for (const std::string& allocator : allocators) {
     SCOPED_TRACE("allocator=" + allocator);
@@ -1319,6 +1319,102 @@ TEST_F(OptimizerKvTest, RowWiseAdaGradDramFastPathWorksAcrossAllocators) {
     EXPECT_EQ(engine->row_wise_in_place, 2);
     EXPECT_EQ(store_ptr->allocations.load(), 0);
   }
+}
+
+// R2_SLAB rounds a 40 B (dim 10) row to jemalloc's 48 B class. The fast path
+// must compare against the registered table size, not the rounded slot size,
+// and batch-publish missing rows through one allocation/write pass.
+TEST_F(OptimizerKvTest, AdamWFlatUsesFastPathOnR2SlabNonSizeClassRows) {
+  constexpr int64_t kDim      = 10;
+  constexpr uint64_t kTableId = 27;
+  BaseKVConfig config         = DramConfig(32, kDim, "adamw-r2-dim10");
+  config.json_config_["value"]["dram_allocator"]["type"] = "R2_SLAB";
+  auto store      = std::make_unique<BlockingDramValueStore>(config);
+  auto* store_ptr = store.get();
+  auto engine     = std::make_unique<CountingComposite>(
+      std::make_unique<DramUnorderedMapIndex>(config),
+      std::move(store),
+      /*num_threads=*/2,
+      /*read_epochs=*/false,
+      /*retired_rows_limit=*/65536,
+      /*value_size_hint=*/static_cast<size_t>(kDim) * sizeof(float));
+
+  AdamW optimizer(kLearningRate, kBeta1, kBeta2, kEpsilon, kWeightDecay);
+  EmbeddingTableConfig table_config{32, static_cast<uint64_t>(kDim)};
+  table_config.table_id = kTableId;
+  optimizer.Init({"table"}, table_config, engine.get());
+  const AdamWKeys tags = MakeAdamWKeys(kTableId);
+
+  std::unordered_map<uint64_t, RowState> expected;
+  for (uint64_t key = 0; key < 4; ++key) {
+    RowState row;
+    row.param.assign(
+        static_cast<size_t>(kDim), 0.1f * static_cast<float>(key + 1));
+    row.first_moment.assign(static_cast<size_t>(kDim), 0.0f);
+    row.second_moment.assign(static_cast<size_t>(kDim), 0.0f);
+    expected.emplace(key, std::move(row));
+  }
+  SeedRows(engine.get(), tags, expected);
+
+  const std::vector<uint64_t> raw_keys{1, 1, 2, 5};
+  std::vector<uint64_t> tagged;
+  std::vector<float> grads(raw_keys.size() * static_cast<size_t>(kDim));
+  for (size_t row = 0; row < raw_keys.size(); ++row) {
+    tagged.push_back(TaggedKey(raw_keys[row], tags.param));
+    for (int64_t col = 0; col < kDim; ++col) {
+      grads[row * static_cast<size_t>(kDim) + static_cast<size_t>(col)] =
+          0.05f * static_cast<float>(row + 1) - 0.01f * static_cast<float>(col);
+    }
+  }
+
+  store_ptr->allocations.store(0);
+  optimizer.UpdateFlat("table", tagged, grads.data(), raw_keys.size(), kDim, 0);
+  for (size_t row = 0; row < raw_keys.size(); ++row) {
+    ApplyReferenceAdamW(
+        &expected,
+        raw_keys[row],
+        grads.data() + row * static_cast<size_t>(kDim),
+        kDim,
+        1.0f);
+  }
+  ExpectRowsMatch(expected, engine.get(), tags, kDim);
+  // Only the missing key's parameter and both moments plus the step scalar
+  // are allocated; existing rows are rewritten in place.
+  EXPECT_EQ(store_ptr->allocations.load(), 4);
+
+  store_ptr->allocations.store(0);
+  const std::vector<uint64_t> existing{0, 1, 2};
+  std::vector<uint64_t> existing_tagged;
+  std::vector<float> existing_grads(
+      existing.size() * static_cast<size_t>(kDim));
+  for (size_t row = 0; row < existing.size(); ++row) {
+    existing_tagged.push_back(TaggedKey(existing[row], tags.param));
+    for (int64_t col = 0; col < kDim; ++col) {
+      existing_grads[row * static_cast<size_t>(kDim) +
+                     static_cast<size_t>(col)] =
+          -0.02f * static_cast<float>(row + 1) +
+          0.005f * static_cast<float>(col);
+    }
+  }
+  optimizer.UpdateFlat(
+      "table",
+      existing_tagged,
+      existing_grads.data(),
+      existing.size(),
+      kDim,
+      0);
+  for (size_t row = 0; row < existing.size(); ++row) {
+    ApplyReferenceAdamW(
+        &expected,
+        existing[row],
+        existing_grads.data() + row * static_cast<size_t>(kDim),
+        kDim,
+        2.0f);
+  }
+  ExpectRowsMatch(expected, engine.get(), tags, kDim);
+  // Existing rows stay in place; only the step scalar is allocated.
+  EXPECT_EQ(store_ptr->allocations.load(), 1);
+  EXPECT_EQ(engine->calls, 2);
 }
 
 // Exercise AdamW::Update (reader path), empty batch step progression,
