@@ -8,9 +8,10 @@
 #include <cstddef>
 #include <cstring>
 #include <atomic>
+#include <memory>
 
 #ifndef JEMALLOC_NO_DEMANGLE
-#define JEMALLOC_NO_DEMANGLE
+#  define JEMALLOC_NO_DEMANGLE
 #endif
 #include <jemalloc/jemalloc.h>
 #include "allocator.hh"
@@ -19,20 +20,79 @@ namespace r2 {
 
 #ifndef container_of
 #  define container_of(ptr, type, member)                                      \
-    ((type*)((char*)(ptr)-offsetof(type, member)))
+    ((type*)((char*)(ptr) - offsetof(type, member)))
 #endif
 
 class AllocatorMaster {
+private:
+  struct ThreadAlloc {
+    explicit ThreadAlloc(Allocator* allocator) : allocator(allocator) {}
+    ~ThreadAlloc() { delete allocator; }
+    Allocator* allocator;
+  };
+
+  struct TlsEntry;
+
+  struct SharedState {
+    std::atomic<bool> alive{true};
+    std::mutex mu;
+    std::unordered_set<ThreadAlloc*> records;
+    std::unordered_set<TlsEntry*> tls_entries;
+  };
+
+  struct TlsEntry {
+    ~TlsEntry() {
+      std::lock_guard<std::mutex> g(state->mu);
+      state->tls_entries.erase(this);
+      if (!state->alive.load(std::memory_order_acquire) || !record) {
+        record = nullptr;
+        return;
+      }
+      state->records.erase(record);
+      delete record;
+      record = nullptr;
+    }
+
+    std::shared_ptr<SharedState> state;
+    ThreadAlloc* record = nullptr;
+  };
+
+  using TlsMap = std::unordered_map<uint64_t, std::unique_ptr<TlsEntry>>;
+
+  static uint64_t NextInstanceId() {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  static TlsMap& tls_allocs() {
+    static thread_local TlsMap m;
+    return m;
+  }
+
 public:
   AllocatorMaster() = default;
 
   ~AllocatorMaster() {
     shutting_down_.store(true, std::memory_order_release);
 
+    std::vector<ThreadAlloc*> records;
+    {
+      std::lock_guard<std::mutex> g(state_->mu);
+      state_->alive.store(false, std::memory_order_release);
+      records.assign(state_->records.begin(), state_->records.end());
+      state_->records.clear();
+      for (TlsEntry* entry : state_->tls_entries) {
+        entry->record = nullptr;
+      }
+      state_->tls_entries.clear();
+    }
+
     auto& tls = tls_allocs();
-    if (auto it = tls.find(this); it != tls.end()) {
-      delete it->second;
+    if (auto it = tls.find(instance_id_); it != tls.end()) {
       tls.erase(it);
+    }
+    for (ThreadAlloc* record : records) {
+      delete record;
     }
 
     (void)je_mallctl("thread.tcache.flush", nullptr, nullptr, nullptr, 0);
@@ -96,8 +156,9 @@ public:
 
   Allocator* get_thread_allocator() {
     auto& tls = tls_allocs();
-    if (auto it = tls.find(this); it != tls.end())
-      return it->second;
+    if (auto it = tls.find(instance_id_); it != tls.end()) {
+      return it->second->record ? it->second->record->allocator : nullptr;
+    }
     Allocator* al = get_allocator();
     if (!al) {
       // Fallback to an already-created arena so one failed arena creation
@@ -106,7 +167,27 @@ public:
     }
     if (!al)
       return nullptr;
-    tls.emplace(this, al);
+    for (auto entry = tls.begin(); entry != tls.end();) {
+      if (!entry->second->state->alive.load(std::memory_order_acquire)) {
+        entry = tls.erase(entry);
+      } else {
+        ++entry;
+      }
+    }
+    auto* record = new ThreadAlloc(al);
+    {
+      std::lock_guard<std::mutex> g(state_->mu);
+      if (!state_->alive.load(std::memory_order_acquire)) {
+        delete record;
+        return nullptr;
+      }
+      state_->records.insert(record);
+      auto tls_entry    = std::make_unique<TlsEntry>();
+      tls_entry->state  = state_;
+      tls_entry->record = record;
+      state_->tls_entries.insert(tls_entry.get());
+      tls.emplace(instance_id_, std::move(tls_entry));
+    }
     return al;
   }
 
@@ -178,6 +259,8 @@ private:
     created_.push_back(Entry{arena, tcache, pack, owns_arena});
   }
 
+  std::shared_ptr<SharedState> state_ = std::make_shared<SharedState>();
+  uint64_t instance_id_               = NextInstanceId();
   std::mutex created_mu_;
   std::vector<Entry> created_;
   bool shared_arena_created_{false};
@@ -255,13 +338,6 @@ private:
   static std::atomic<uint64_t>& zero_extent_requests() {
     static std::atomic<uint64_t> c{0};
     return c;
-  }
-
-  static thread_local std::unordered_map<const AllocatorMaster*, Allocator*>&
-  tls_allocs() {
-    static thread_local std::unordered_map<const AllocatorMaster*, Allocator*>
-        m;
-    return m;
   }
 
   static AllocatorMaster* owner_from_hooks(extent_hooks_t* eh) {

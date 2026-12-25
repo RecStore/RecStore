@@ -24,24 +24,7 @@ PetKV::PetKV(const std::string& shm_dir,
     : start_ts_(base::GetTimestamp()),
       shm_dir_(shm_dir),
       pre_known_value_size_(pre_known_value_size) {
-  ts_getter_ = &AsyncTimeHelper::GetTimestamp;
-#if 1
-  if (pre_known_value_size == 0)
-    shm_malloc_ = new PersistMemoryPool<false>(
-        shm_dir + "/value",
-        memory_size,
-        {8 + 32, 8 + 64, 8 + 128, 8 + 512, 8 + 1024});
-  else
-    shm_malloc_ = new PersistMemoryPool<true>(
-        shm_dir + "/value", memory_size, {pre_known_value_size});
-#else
-  shm_malloc_ = new PersistLoopShmMalloc(shm_dir + "/value", memory_size);
-#endif
-
-  // shm_recycle_ = new DirectRecycle (shm_malloc_);
-  // shm_recycle_ = new DelayedRecycle(shm_malloc_);
-  shm_recycle_ = new ShmEpochRecycle(shm_malloc_);
-
+  ts_getter_    = &AsyncTimeHelper::GetTimestamp;
   auto begin_ts = base::GetTimestamp() / 1000;
   LOG(INFO) << "PetKV " << shm_dir
             << " start initialize, pre_ms: " << (begin_ts - start_ts_ / 1000);
@@ -72,14 +55,35 @@ PetKV::PetKV(const std::string& shm_dir,
     valid_shm_file_ = base::ShmFile::New(base::ShmFile::ConfigForMedium(
         "DRAM", shm_dir + "/valid", valid_file_size));
     CHECK(valid_shm_file_);
-    shm_malloc_->Initialize();
   }
   auto valid_file_init_ts = base::GetTimestamp() / 1000;
 
   dict_ = reinterpret_cast<ShmKDoubleDict*>(dict_shm_file_->Data());
-  if (!dict_->Valid(dict_shm_file_->Size())) {
+  const bool recovered = dict_->Valid(dict_shm_file_->Size());
+  if (!recovered) {
+    // A rejected dictionary (including an older persisted format version)
+    // makes the old value pool unreachable; reset both halves together.
+    base::file_util::Delete(shm_dir + "/value", false);
     dict_->Initialize(dict_size, IGNORE_LOAD_FACTOR);
-  } else {
+  }
+
+#if 1
+  if (pre_known_value_size == 0)
+    shm_malloc_ = new PersistMemoryPool<false>(
+        shm_dir + "/value",
+        memory_size,
+        {8 + 32, 8 + 64, 8 + 128, 8 + 512, 8 + 1024});
+  else
+    shm_malloc_ = new PersistMemoryPool<true>(
+        shm_dir + "/value", memory_size, {pre_known_value_size});
+#else
+  shm_malloc_ = new PersistLoopShmMalloc(shm_dir + "/value", memory_size);
+#endif
+  // shm_recycle_ = new DirectRecycle (shm_malloc_);
+  // shm_recycle_ = new DelayedRecycle(shm_malloc_);
+  shm_recycle_ = new ShmEpochRecycle(shm_malloc_);
+
+  if (recovered) {
     LOG(INFO) << "Before recovery: [shm_malloc] " << shm_malloc_->GetInfo();
     dict_->Reload(
         dict_size, IGNORE_LOAD_FACTOR, [&](uint64 key, PetKVData value) {

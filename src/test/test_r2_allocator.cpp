@@ -1,7 +1,10 @@
 #include <jemalloc/jemalloc.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -64,6 +67,96 @@ TEST(R2AllocatorTest, SmallConcurrentAllocationsFitInTightBackingMemory) {
 
   EXPECT_EQ(failed_allocations.load(), 0);
   EXPECT_LE(master.total_managed_mem() - master.memory_usblae(), kBackingBytes);
+}
+
+TEST(R2AllocatorTest, WorkerTlsAllocatorsDetachedOnMasterDestruction) {
+  constexpr int kThreads = 8;
+  constexpr int kRounds  = 20;
+  alignas(r2::AllocatorMaster) unsigned char
+      master_storage[sizeof(r2::AllocatorMaster)];
+  std::vector<char> backing(8ULL << 20);
+
+  struct Control {
+    std::mutex mu;
+    std::condition_variable cv;
+    r2::AllocatorMaster* master = nullptr;
+    int generation              = 0;
+    int completed               = 0;
+    bool stop                   = false;
+  };
+  Control control;
+  std::atomic<int> failures{0};
+
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&]() {
+      int seen_generation = 0;
+      for (;;) {
+        r2::AllocatorMaster* master = nullptr;
+        int generation              = 0;
+        {
+          std::unique_lock<std::mutex> lock(control.mu);
+          control.cv.wait(lock, [&]() {
+            return control.stop || control.generation != seen_generation;
+          });
+          if (control.stop) {
+            return;
+          }
+          master     = control.master;
+          generation = control.generation;
+        }
+        seen_generation = generation;
+
+        r2::Allocator* allocator = master->get_thread_allocator();
+        if (!allocator) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          for (int i = 0; i < 4; ++i) {
+            void* ptr = allocator->alloc(128);
+            if (!ptr || !master->within_range(ptr)) {
+              failures.fetch_add(1, std::memory_order_relaxed);
+            }
+            allocator->dealloc(ptr);
+          }
+        }
+
+        {
+          std::lock_guard<std::mutex> lock(control.mu);
+          ++control.completed;
+          control.cv.notify_all();
+        }
+      }
+    });
+  }
+
+  for (int round = 0; round < kRounds; ++round) {
+    auto* master = new (master_storage) r2::AllocatorMaster();
+    master->init(backing.data(), backing.size());
+    {
+      std::lock_guard<std::mutex> lock(control.mu);
+      control.master    = master;
+      control.completed = 0;
+      control.generation++;
+      control.cv.notify_all();
+    }
+    {
+      std::unique_lock<std::mutex> lock(control.mu);
+      control.cv.wait(lock, [&]() { return control.completed == kThreads; });
+      control.master = nullptr;
+    }
+    master->~AllocatorMaster();
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(control.mu);
+    control.stop = true;
+    control.cv.notify_all();
+  }
+  for (auto& worker : workers) {
+    worker.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
 }
 
 } // namespace

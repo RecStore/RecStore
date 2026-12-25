@@ -8,6 +8,7 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -17,7 +18,9 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "base/json.h"
@@ -652,24 +655,35 @@ TEST(PetHashTest, InsertCanExpireAndEvictWhileHoldingChunkLock) {
   ASSERT_EQ(posix_memalign(&memory, alignof(Hash), memory_size), 0);
   auto* hash = new (memory) Hash();
   hash->Initialize(kCapacity, true);
-  // Even keys share a home chunk; the last two overflow into the other one.
-  for (uint64_t key = 2; key <= 32; key += 2)
+  // Two chunks of 14 slots. Keys chosen below share home chunk 0 so the
+  // first 14 fill it and the rest overflow into chunk 1.
+  std::vector<uint64_t> keys;
+  for (uint64_t key = 1; keys.size() < 26; ++key) {
+    if (hash->HomeChunk(key).second == 0)
+      keys.push_back(key);
+  }
+  for (uint64_t key : keys)
     hash->Set(key, key);
-  for (uint64_t key = 1; key <= 19; key += 2)
-    hash->Set(key, key);
-  hash->Set(34, 34, [](const auto& key, const auto&, const bool&) {
-    return key != 2;
+  uint64_t next_key = keys.back() + 1;
+  while (hash->HomeChunk(next_key).second != 0)
+    ++next_key;
+  const uint64_t expired_key = keys.front();
+  hash->Set(next_key, next_key, [&](const auto& key, const auto&, const bool&) {
+    return key != expired_key;
   });
-  EXPECT_FALSE(hash->Get(2).second);
-  EXPECT_TRUE(hash->Get(30).second);
-  EXPECT_TRUE(hash->Get(34).second);
+  EXPECT_FALSE(hash->Get(expired_key).second);
+  EXPECT_TRUE(hash->Get(keys.back()).second);
+  EXPECT_TRUE(hash->Get(next_key).second);
   EXPECT_EQ(hash->Size(), 26);
   EXPECT_TRUE(hash->Valid(memory_size));
 
-  uint64_t victim = 0;
+  uint64_t victim    = 0;
+  uint64_t force_key = next_key + 1;
+  while (hash->HomeChunk(force_key).second != 0)
+    ++force_key;
   hash->Set(
-      36,
-      36,
+      force_key,
+      force_key,
       [&](const auto& key, const auto&, const bool& force) {
         if (force)
           victim = key;
@@ -678,8 +692,168 @@ TEST(PetHashTest, InsertCanExpireAndEvictWhileHoldingChunkLock) {
       true);
   EXPECT_NE(victim, 0);
   EXPECT_FALSE(hash->Get(victim).second);
-  EXPECT_TRUE(hash->Get(36).second);
+  EXPECT_TRUE(hash->Get(force_key).second);
   EXPECT_EQ(hash->Size(), 26);
+  EXPECT_TRUE(hash->Valid(memory_size));
+  hash->~Hash();
+  free(memory);
+}
+
+TEST(PetHashTest, LayoutAlignmentAndCapacityContract) {
+  using Hash           = base::PetHash<uint64_t, uint64_t>;
+  using PersistentHash = base::PetHash<uint64_t, uint64_t, true>;
+  using Chunk          = base::F14Chunk<uint64_t, uint64_t>;
+  static_assert(
+      alignof(base::EntryT<uint64_t, uint64_t>) >= 8, "entry alignment");
+  static_assert(offsetof(Chunk, value_) == 64, "chunk value offset");
+  static_assert(sizeof(Chunk) == 320, "chunk size");
+  static_assert(sizeof(PersistentHash) == 64, "persistent header size");
+  static_assert(
+      std::is_same_v<decltype(std::declval<Hash&>().Capacity()), uint64_t>,
+      "Capacity must preserve the 64-bit capacity");
+
+  constexpr uint64_t kCapacity = 28;
+  const uint64_t memory_size   = Hash::MemorySize(kCapacity, true);
+  void* memory                 = nullptr;
+  ASSERT_EQ(posix_memalign(&memory, alignof(Hash), memory_size), 0);
+  auto* hash = new (memory) Hash();
+  hash->Initialize(kCapacity, true);
+  EXPECT_EQ(hash->Capacity(), kCapacity);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(hash->HomeChunk(1).first) % 64, 0u);
+  hash->~Hash();
+  free(memory);
+}
+
+TEST(PetHashTest, OverflowCountersSaturateUnderConcurrency) {
+  using Chunk = base::F14Chunk<uint64_t, uint64_t>;
+  Chunk chunk;
+  chunk.overflow_count_.store(0);
+  constexpr int kThreads    = 8;
+  constexpr int kIterations = 4096;
+  std::atomic<int> increments{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&] {
+      for (int i = 0; i < kIterations; ++i) {
+        if (chunk.IncOverflow())
+          increments.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (auto& thread : threads)
+    thread.join();
+  EXPECT_EQ(chunk.OverflowCount(), 255u);
+  EXPECT_EQ(increments.load(), 255);
+
+  threads.clear();
+  chunk.overflow_count_.store(64);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&] {
+      for (int i = 0; i < kIterations; ++i)
+        chunk.DecOverflow();
+    });
+  }
+  for (auto& thread : threads)
+    thread.join();
+  EXPECT_EQ(chunk.OverflowCount(), 0u);
+  chunk.overflow_count_.store(255);
+  chunk.DecOverflow();
+  EXPECT_EQ(chunk.OverflowCount(), 255u);
+}
+
+TEST(PetHashTest, HighOverflowChainKeepsEveryKeyVisible) {
+  using Hash                   = base::PetHash<uint64_t, uint64_t>;
+  constexpr uint64_t kCapacity = 1024;
+  constexpr size_t kKeys       = 300;
+  const uint64_t memory_size   = Hash::MemorySize(kCapacity, true);
+  void* memory                 = nullptr;
+  ASSERT_EQ(posix_memalign(&memory, alignof(Hash), memory_size), 0);
+  auto* hash = new (memory) Hash();
+  hash->Initialize(kCapacity, true);
+
+  std::vector<uint64_t> keys;
+  keys.reserve(kKeys);
+  for (uint64_t key = 1; keys.size() < kKeys; ++key) {
+    if (hash->HomeChunk(key).second == 0)
+      keys.push_back(key);
+  }
+  for (uint64_t key : keys)
+    hash->Set(key, key + 7);
+  EXPECT_EQ(hash->Size(), kKeys);
+  EXPECT_TRUE(hash->Valid(memory_size));
+  for (uint64_t key : keys) {
+    const auto [value, exists] = hash->Get(key);
+    EXPECT_TRUE(exists) << "key " << key;
+    EXPECT_EQ(value, key + 7);
+  }
+  for (size_t i = 0; i < keys.size(); i += 2)
+    EXPECT_TRUE(hash->Delete(keys[i]));
+  EXPECT_EQ(hash->Size(), kKeys / 2);
+  for (size_t i = 0; i < keys.size(); ++i)
+    EXPECT_EQ(hash->Get(keys[i]).second, (i % 2) == 1);
+  EXPECT_TRUE(hash->Valid(memory_size));
+  hash->~Hash();
+  free(memory);
+}
+
+TEST(PetHashTest, TagBitsSpreadAcrossHomeChunks) {
+  using Hash                   = base::PetHash<uint64_t, uint64_t>;
+  constexpr uint64_t kCapacity = 4096;
+  const uint64_t memory_size   = Hash::MemorySize(kCapacity);
+  void* memory                 = nullptr;
+  ASSERT_EQ(posix_memalign(&memory, alignof(Hash), memory_size), 0);
+  auto* hash = new (memory) Hash();
+  hash->Initialize(kCapacity);
+
+  constexpr uint64_t kRowId = 0x0000123456789ABCULL;
+  constexpr uint64_t kTags  = 78;
+  std::unordered_map<uint64_t, size_t> home_counts;
+  std::unordered_map<uint64_t, size_t> legacy_home_counts;
+  const uint64_t chunk_num = hash->Capacity() / Hash::kChunkSize;
+  for (uint64_t tag = 0; tag < kTags; ++tag) {
+    const uint64_t key = (tag << 56) | kRowId;
+    ++home_counts[hash->HomeChunk(key).second];
+    const uint64_t legacy = key * 0xc6a4a7935bd1e995ULL;
+    ++legacy_home_counts[legacy & (chunk_num - 1)];
+  }
+  EXPECT_EQ(legacy_home_counts.size(), 1u);
+  EXPECT_GT(home_counts.size(), 32u);
+  size_t max_home = 0;
+  for (const auto& entry : home_counts)
+    max_home = std::max(max_home, entry.second);
+  EXPECT_LE(max_home, 8u);
+  hash->~Hash();
+  free(memory);
+}
+
+TEST(PetHashTest, BatchSetPrefetchBoundsAndValues) {
+  using Hash                   = base::PetHash<uint64_t, uint64_t>;
+  constexpr uint64_t kCapacity = 128;
+  const uint64_t memory_size   = Hash::MemorySize(kCapacity);
+  void* memory                 = nullptr;
+  ASSERT_EQ(posix_memalign(&memory, alignof(Hash), memory_size), 0);
+  auto* hash = new (memory) Hash();
+  hash->Initialize(kCapacity);
+
+  std::vector<uint64_t> keys(24);
+  std::vector<uint64_t> values(24);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    keys[i]   = 1000 + i;
+    values[i] = 5000 + i;
+  }
+  hash->BatchSet(base::ConstArray<uint64_t>(keys), values.data());
+  for (size_t i = 0; i < keys.size(); ++i)
+    EXPECT_EQ(hash->Get(keys[i]).first, values[i]);
+
+  std::vector<uint64_t> new_keys(20);
+  std::vector<uint64_t> new_values(20);
+  for (size_t i = 0; i < new_keys.size(); ++i) {
+    new_keys[i]   = 2000 + i;
+    new_values[i] = 7000 + i;
+  }
+  hash->BatchSetNew(base::ConstArray<uint64_t>(new_keys), new_values.data());
+  for (size_t i = 0; i < new_keys.size(); ++i)
+    EXPECT_EQ(hash->Get(new_keys[i]).first, new_values[i]);
   EXPECT_TRUE(hash->Valid(memory_size));
   hash->~Hash();
   free(memory);
@@ -2934,6 +3108,131 @@ TEST(KVEngineTableValueSizeTest,
   engine->Get(key, value, 0);
   EXPECT_EQ(value.size(), 10 * sizeof(float));
 
+  engine.reset();
+  std::filesystem::remove_all(test_dir);
+}
+
+TEST(KVEngineSgdRangeConcurrencyTest,
+     SerializesWithPutsBatchPutsAndCheckpoints) {
+  const std::string test_dir =
+      "/dev/shm/test_kv_sgd_range_conc_" + std::to_string(getpid());
+  std::filesystem::remove_all(test_dir);
+  std::filesystem::create_directories(test_dir);
+
+  constexpr int64_t kDim   = 16;
+  constexpr uint64_t kRows = 64;
+  constexpr int64_t kBatch = 8;
+  BaseKVConfig config;
+  config.num_threads_ = 2;
+  config.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 1024},
+      {"index", {{"type", "DRAM_PET_HASH"}}},
+      {"value",
+       {{"type", "DRAM_VALUE_STORE"},
+        {"path", test_dir + "/value"},
+        {"default_value_size_hint", kDim * sizeof(float)},
+        {"dram_allocator",
+         {{"type", "PERSIST_LOOP_SLAB"}, {"capacity_bytes", 32ULL << 20}}}}}};
+  std::unique_ptr<BaseKV> engine = CreateCompositeEngine(config);
+  ASSERT_NE(engine, nullptr);
+
+  std::vector<float> initial(static_cast<size_t>(kDim), 1.0f);
+  const std::string initial_value(reinterpret_cast<const char*>(initial.data()),
+                                  initial.size() * sizeof(float));
+  for (uint64_t key = 0; key < kRows; ++key)
+    engine->Put(key, initial_value, 0);
+
+  std::atomic<bool> start{false};
+  std::atomic<int> failures{0};
+  std::atomic<bool> saved{true};
+  std::vector<std::thread> threads;
+
+  for (int id = 0; id < 2; ++id) {
+    threads.emplace_back([&, id] {
+      std::vector<uint64_t> batch_keys(static_cast<size_t>(kBatch));
+      std::vector<float> grads(static_cast<size_t>(kBatch * kDim));
+      while (!start.load(std::memory_order_acquire))
+        std::this_thread::yield();
+      for (int round = 0; round < 60; ++round) {
+        const uint64_t base =
+            static_cast<uint64_t>((round * 7 + id * 13) % kRows);
+        for (int64_t row = 0; row < kBatch; ++row) {
+          batch_keys[static_cast<size_t>(row)] =
+              (base + static_cast<uint64_t>(row)) % kRows;
+          for (int64_t col = 0; col < kDim; ++col) {
+            grads[static_cast<size_t>(row * kDim + col)] =
+                0.0005f * static_cast<float>((col + id + round) % 7 + 1);
+          }
+        }
+        if (!engine->ApplySgdUpdateFlatRange(
+                base::ConstArray<uint64_t>(batch_keys),
+                grads.data(),
+                kBatch,
+                kDim,
+                0,
+                kDim,
+                0.001f,
+                static_cast<unsigned>(id))) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (int id = 0; id < 2; ++id) {
+    threads.emplace_back([&, id] {
+      std::vector<float> replacement(static_cast<size_t>(kDim), 2.0f);
+      const std::string replacement_value(
+          reinterpret_cast<const char*>(replacement.data()),
+          replacement.size() * sizeof(float));
+      std::vector<uint64_t> batch_keys(static_cast<size_t>(kBatch));
+      std::vector<float> batch_rows(static_cast<size_t>(kBatch * kDim), 2.0f);
+      std::vector<base::ConstArray<float>> batch_values;
+      batch_values.reserve(static_cast<size_t>(kBatch));
+      for (int64_t row = 0; row < kBatch; ++row)
+        batch_values.emplace_back(batch_rows.data() + row * kDim, kDim);
+      while (!start.load(std::memory_order_acquire))
+        std::this_thread::yield();
+      for (int round = 0; round < 80; ++round) {
+        const uint64_t key =
+            static_cast<uint64_t>((round * 11 + id * 29) % kRows);
+        engine->Put(key, replacement_value, 0);
+        const uint64_t base =
+            static_cast<uint64_t>((round * 5 + id * 7) % kRows);
+        for (int64_t row = 0; row < kBatch; ++row)
+          batch_keys[static_cast<size_t>(row)] =
+              (base + static_cast<uint64_t>(row)) % kRows;
+        engine->BatchPut(
+            base::ConstArray<uint64_t>(batch_keys), &batch_values, 0);
+      }
+    });
+  }
+  threads.emplace_back([&] {
+    while (!start.load(std::memory_order_acquire))
+      std::this_thread::yield();
+    for (int round = 0; round < 2; ++round) {
+      const std::string checkpoint =
+          test_dir + "/sgd-range-" + std::to_string(round) + ".ckpt";
+      if (!engine->SaveCheckpoint(checkpoint, R"({"run_id":"range-race"})")) {
+        saved.store(false, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  start.store(true, std::memory_order_release);
+  for (auto& thread : threads)
+    thread.join();
+
+  EXPECT_EQ(failures.load(), 0);
+  EXPECT_TRUE(saved.load());
+  for (uint64_t key = 0; key < kRows; ++key) {
+    std::string value;
+    engine->Get(key, value, 0);
+    ASSERT_EQ(value.size(), static_cast<size_t>(kDim) * sizeof(float));
+    const float* floats = reinterpret_cast<const float*>(value.data());
+    for (int64_t col = 0; col < kDim; ++col)
+      EXPECT_TRUE(std::isfinite(floats[col])) << "key " << key;
+  }
   engine.reset();
   std::filesystem::remove_all(test_dir);
 }

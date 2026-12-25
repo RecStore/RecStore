@@ -718,15 +718,26 @@ bool RcShardClientTransport::RebuildLane(int qp_index) {
   // bumped generation so the server knows to rebuild its side too.
   lane.verbs->RebuildQp(server_node);
   // The rebuild drained the CQ and reset the QP, so no submit completion can
-  // still be parked for this lane; drop the stale bookkeeping.
+  // still be parked for this lane; drop the stale bookkeeping. Submits and CQ
+  // harvests skip a rebuilding lane, so no other thread touches these vectors.
   std::fill(lane.submit_completion_pending.begin(),
             lane.submit_completion_pending.end(),
             std::uint8_t{0});
   std::fill(lane.submit_completion_ready.begin(),
             lane.submit_completion_ready.end(),
             std::uint8_t{0});
-  // Response status/payload from the dead generation must not look done.
-  std::memset(lane.lane_base, 0, ClientLaneBytes(config_));
+  // Response status/payload from the dead generation must not look done, and
+  // stale commit words must not make a reused slot look ready. Clear only the
+  // atomic sync words with per-field stores: a waiter may still poll them
+  // without mu_ during the rebuild, so a bulk memset over the lane would race
+  // with those atomic loads and with the response payload copy.
+  for (int slot_in_qp = 0; slot_in_qp < config_.slots_per_qp; ++slot_in_qp) {
+    const RcClientQpView view = OpenSlot(qp_index, slot_in_qp);
+    view.status->seq.store(0, std::memory_order_release);
+    view.status->state.store(0, std::memory_order_release);
+    view.commit->seq.store(0, std::memory_order_release);
+    view.commit->state.store(0, std::memory_order_release);
+  }
   lane.generation = lane.verbs->AdvanceLaneGeneration(server_node);
 
   const int wait_ms = std::max(0, FLAGS_rdma_lane_rebuild_wait_ms);

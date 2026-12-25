@@ -4,10 +4,14 @@
 #include <folly/GLog.h>
 #include <nmmintrin.h> //NOLINT
 
+#include <atomic>
 #include <cmath>
+#include <cstddef>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "base/array.h"
@@ -16,8 +20,6 @@
 
 namespace base {
 
-#pragma pack(push)
-#pragma pack(2)
 template <class K, class T>
 struct EntryT {
   EntryT() : first(), second() {}
@@ -26,7 +28,6 @@ struct EntryT {
   K first;
   T second;
 };
-#pragma pack(pop)
 
 class SparseMaskIter {
 public:
@@ -52,9 +53,11 @@ struct F14Chunk {
   SparseMaskIter MatchTag(uint8_t tag) const {
     auto tag_vec = _mm_load_si128(static_cast<__m128i const*>( // NOLINT
         static_cast<const void*>(&tags_[0])));                 // NOLINT
-    auto cmp_val = _mm_set1_epi8(tag);                         // NOLINT
-    auto eq_vec  = _mm_cmpeq_epi8(tag_vec, cmp_val);           // NOLINT
-    auto mask    = _mm_movemask_epi8(eq_vec) & kFullMask;      // NOLINT
+    // Pair with the release fence around tag publication in Set().
+    std::atomic_thread_fence(std::memory_order_acquire);
+    auto cmp_val = _mm_set1_epi8(tag);                    // NOLINT
+    auto eq_vec  = _mm_cmpeq_epi8(tag_vec, cmp_val);      // NOLINT
+    auto mask    = _mm_movemask_epi8(eq_vec) & kFullMask; // NOLINT
     return SparseMaskIter{mask};
   }
 
@@ -81,28 +84,49 @@ struct F14Chunk {
   ItemT* Set(size_t i, uint8_t tag, const ItemT& val) {
     value_[i] = val;
     IF_Persistence(clflushopt_range(&value_[i], sizeof(ItemT)););
+    // Publish the value before the tag becomes visible to lock-free readers.
+    std::atomic_thread_fence(std::memory_order_release);
     tags_[i] = tag;
     return value_ + i;
   }
   ItemT* Get(size_t i) { return value_ + i; }
   bool IncOverflow() {
-    if (overflow_count_ == 255)
-      return false;
-    ++overflow_count_;
-    return true;
+    uint8_t old = overflow_count_.load(std::memory_order_relaxed);
+    while (old != 255) {
+      if (overflow_count_.compare_exchange_weak(
+              old,
+              static_cast<uint8_t>(old + 1),
+              std::memory_order_acq_rel,
+              std::memory_order_relaxed)) {
+        return true;
+      }
+    }
+    return false;
   }
   void DecOverflow() {
-    if (overflow_count_ != 255)
-      --overflow_count_;
+    uint8_t old = overflow_count_.load(std::memory_order_relaxed);
+    // 255 is the sticky saturation marker; 0 must not wrap to 255.
+    while (old != 0 && old != 255) {
+      if (overflow_count_.compare_exchange_weak(
+              old,
+              static_cast<uint8_t>(old - 1),
+              std::memory_order_acq_rel,
+              std::memory_order_relaxed)) {
+        return;
+      }
+    }
   }
   void Delete(size_t i) {
-    tags_[i]        = 0;
     value_[i].first = -1;
     IF_Persistence(
         clflushopt_range(&value_[i].first, sizeof(value_[i].first)););
+    std::atomic_thread_fence(std::memory_order_release);
+    tags_[i] = 0;
     size_--;
   }
-  inline size_t OverflowCount() { return overflow_count_; }
+  inline size_t OverflowCount() const {
+    return overflow_count_.load(std::memory_order_acquire);
+  }
 
   inline size_t Size() const { return size_; }
   bool InUse(size_t i) const { return tags_[i] != 0; }
@@ -116,8 +140,17 @@ struct F14Chunk {
   base::Lock lock_;
   std::atomic<uint8_t> overflow_count_;
   std::atomic<bool> is_migrating;
+  uint8_t pad_[6];
   ItemT value_[kMaxSize];
 } __attribute__((__aligned__(64)));
+
+using DefaultPetHashChunk = F14Chunk<uint64_t, uint64_t>;
+static_assert(alignof(EntryT<uint64_t, uint64_t>) >= 8,
+              "PetHash entries must be naturally aligned for atomic access");
+static_assert(offsetof(DefaultPetHashChunk, value_) == 64,
+              "PetHash values must start on a cache line boundary");
+static_assert(sizeof(DefaultPetHashChunk) == 320,
+              "PetHash chunk layout must stay five cache lines");
 
 // The basic structure is borrowed from F14 hash in Folly
 template <typename KeyT,
@@ -136,7 +169,22 @@ public:
   static const uint32_t kSignMask         = (1 << kSignBit) - 1;
   static const uint32_t kMaxLoadFactor    = 90;
   static constexpr size_t kSizeShardCount = Persistence ? 1 : 64;
+  // Persisted PetHash headers carry a version so layout or mapping changes
+  // never silently reuse an older image.
+  static constexpr uint64_t kFormatVersion = 0x5045544830303032ULL;
 
+private:
+  struct PlainSizeShard {
+    std::atomic<uint64_t> value{0};
+  };
+  struct alignas(64) PaddedSizeShard {
+    std::atomic<uint64_t> value{0};
+    uint8_t pad[64 - sizeof(std::atomic<uint64_t>)];
+  };
+  using SizeShardStorage =
+      std::conditional_t<Persistence, PlainSizeShard, PaddedSizeShard>;
+
+public:
   PetHash() = default;
 
   static int64_t OverFallChunkNum(uint64_t capacity) {
@@ -150,6 +198,7 @@ public:
     chunk_num_ = OverFallChunkNum(capacity);
     capacity_  = chunk_num_ * kChunkSize;
     ResetSize();
+    SetPersistenceFormatVersion(kFormatVersion);
     memset(chunk_table_, 0, chunk_num_ * sizeof(ChunkT));
     for (uint64_t i = 0; i < chunk_num_; i++) {
       chunk_table_[i].Initialize();
@@ -162,6 +211,8 @@ public:
               std::function<void(KeyT, ValueT)> mallocSetValid,
               const int kRecoveryThread = 4) {
     CHECK(Persistence) << "If not PMEM KV, dont use Reload";
+    CHECK_EQ(PersistenceFormatVersion(), kFormatVersion)
+        << "PetHash persisted image has an incompatible format version";
     if (!ignore_load_factor)
       capacity /= kMaxLoadFactor / 100.0;
     // chunk_num_ = Next2Power((capacity + kChunkSize - 1) / kChunkSize);
@@ -270,6 +321,13 @@ public:
   }
 
   bool Valid(int64_t memory_size) {
+    if constexpr (Persistence) {
+      if (PersistenceFormatVersion() != kFormatVersion) {
+        LOG(ERROR) << "PetHash persisted image has an incompatible format "
+                      "version";
+        return false;
+      }
+    }
     if (capacity_ == 0 && memory_size > 0) {
       LOG(ERROR) << "PetHash invalid. capacity_ == 0";
       return false;
@@ -527,9 +585,12 @@ public:
   void BatchSet(base::ConstArray<KeyT> keys,
                 const ValueT* values,
                 ValueT* old_values = nullptr) {
+    for (int i = 0; i < keys.Size() && i < kPrefetchDistance; ++i) {
+      HintPrefetch(keys[i]);
+    }
     for (int i = 0; i < keys.Size(); ++i) {
-      if (i + 1 < keys.Size()) {
-        HintPrefetch(keys[i + 1]);
+      if (i + kPrefetchDistance < keys.Size()) {
+        HintPrefetch(keys[i + kPrefetchDistance]);
       }
       Insert(keys[i],
              values[i],
@@ -542,9 +603,12 @@ public:
   // Caller guarantees every key is absent (deduplicated batch, serialized
   // writer). Skips the per-key existing-row probe.
   void BatchSetNew(base::ConstArray<KeyT> keys, const ValueT* values) {
+    for (int i = 0; i < keys.Size() && i < kPrefetchDistance; ++i) {
+      HintPrefetch(keys[i]);
+    }
     for (int i = 0; i < keys.Size(); ++i) {
-      if (i + 1 < keys.Size()) {
-        HintPrefetch(keys[i + 1]);
+      if (i + kPrefetchDistance < keys.Size()) {
+        HintPrefetch(keys[i + kPrefetchDistance]);
       }
       Insert(keys[i], values[i], nullptr, false, nullptr, true);
     }
@@ -788,11 +852,11 @@ public:
   uint64_t Size() const {
     uint64_t size = 0;
     for (const auto& shard : size_shards_)
-      size += shard.load(std::memory_order_relaxed);
+      size += shard.value.load(std::memory_order_relaxed);
     return size;
   }
 
-  uint32_t Capacity() { return capacity_; }
+  uint64_t Capacity() { return capacity_; }
 
   inline bool Full() { return Size() * 100 >= capacity_ * kMaxLoadFactor; }
 
@@ -813,16 +877,16 @@ private:
 
   void ResetSize() {
     for (auto& shard : size_shards_)
-      shard.store(0, std::memory_order_relaxed);
+      shard.value.store(0, std::memory_order_relaxed);
   }
 
   void IncrementSize(const KeyT& key) {
-    size_shards_[Hash(key) & (kSizeShardCount - 1)].fetch_add(
+    size_shards_[Hash(key) & (kSizeShardCount - 1)].value.fetch_add(
         1, std::memory_order_relaxed);
   }
 
   void DecrementSize(const KeyT& key) {
-    size_shards_[Hash(key) & (kSizeShardCount - 1)].fetch_sub(
+    size_shards_[Hash(key) & (kSizeShardCount - 1)].value.fetch_sub(
         1, std::memory_order_relaxed);
   }
 
@@ -836,11 +900,33 @@ private:
     return ((c >> 24) | 0x80) & kSignMask;
   }
 
-  static inline uint64_t Hash(uint64_t key) { return key * 0xc6a4a7935bd1e995; }
+  // Mix every key bit into the low bucket bits so table tags sharing a row id
+  // do not land in one home chunk.
+  static inline uint64_t Hash(uint64_t key) {
+    key ^= key >> 33;
+    key *= 0xff51afd7ed558ccdULL;
+    key ^= key >> 33;
+    return key;
+  }
 
+  void SetPersistenceFormatVersion(uint64_t version) {
+    if constexpr (Persistence) {
+      std::memcpy(not_use_, &version, sizeof(version));
+    }
+  }
+
+  uint64_t PersistenceFormatVersion() const {
+    uint64_t version = 0;
+    if constexpr (Persistence) {
+      std::memcpy(&version, not_use_, sizeof(version));
+    }
+    return version;
+  }
+
+  static constexpr int kPrefetchDistance = 16;
   uint64_t capacity_;
   uint64_t chunk_num_;
-  std::atomic<uint64_t> size_shards_[kSizeShardCount];
+  SizeShardStorage size_shards_[kSizeShardCount];
   uint8_t not_use_[Persistence ? 64 - 3 * sizeof(uint64_t) : 0];
   ChunkT chunk_table_[0];
 };

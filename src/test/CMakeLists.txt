@@ -264,6 +264,16 @@ target_link_libraries(test_persist_loop_slab_allocator PUBLIC
 )
 add_test(NAME test_persist_loop_slab_allocator COMMAND test_persist_loop_slab_allocator)
 
+add_executable(test_memory_tls_lifecycle test_memory_tls_lifecycle.cpp)
+target_link_libraries(test_memory_tls_lifecycle PUBLIC
+    base
+    base_memory
+    gtest
+    gtest_main
+    pthread
+)
+add_test(NAME test_memory_tls_lifecycle COMMAND test_memory_tls_lifecycle)
+
 set(RECSTORE_KVENGINE_TEST_DEFS)
 if(TARGET fasterkv_backend)
     list(APPEND RECSTORE_KVENGINE_TEST_DEFS RECSTORE_TEST_ENABLE_FASTERKV_ENGINE)
