@@ -9,6 +9,7 @@ thread_local std::vector<std::unique_ptr<coroutine<void>::pull_type>> coros;
 #include <deque>
 #include <fcntl.h>
 #include <liburing.h>
+#include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "base/factory.h"
@@ -317,7 +318,9 @@ private:
         const auto& e            = entries[index];
         struct io_uring_sqe* sqe = io_uring_get_sqe(ring);
         CHECK_NE(sqe, nullptr) << "Failed to get SQE for batch I/O";
-        const unsigned len = static_cast<unsigned>(remaining[index]);
+        const unsigned len = static_cast<unsigned>(std::min<size_t>(
+            remaining[index],
+            static_cast<size_t>(std::numeric_limits<unsigned>::max())));
         const uint64_t pos = e.page_id * PAGE_SIZE + offset[index];
         char* const data   = e.buffer + offset[index];
         if (write) {
