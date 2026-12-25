@@ -1499,8 +1499,6 @@ public:
     std::vector<ValueStore::WriteSpec> publish_specs;
     std::vector<uint64_t> write_handles;
     std::vector<ValueStore::WriteSpec> writes;
-    std::vector<uint64_t> publish_keys;
-    std::vector<ValueStore::WriteSpec> publish_specs;
     for (size_t i = 0; i < handles.size(); ++i) {
       if (row_state[i] == 0)
         continue;
@@ -1573,48 +1571,6 @@ public:
     }
     if (!write_handles.empty())
       value_store_->BatchWrite(write_handles, writes);
-    if (!publish_keys.empty()) {
-      auto new_handles =
-          value_store_->BatchAllocAndWrite(publish_keys, publish_specs);
-      if (new_handles.size() != publish_keys.size()) {
-        LOG(FATAL) << "KVEngine AdamW batch allocation result size mismatch";
-      }
-      for (Value_t handle : new_handles) {
-        if (handle == kValueHandleNone) {
-          LOG(FATAL) << "KVEngine AdamW batch value allocation failed";
-        }
-      }
-      std::vector<Value_t> old_handles(publish_keys.size(), kValueHandleNone);
-      try {
-        index_->BatchPutWithOld(
-            base::ConstArray<uint64_t>(publish_keys),
-            new_handles.data(),
-            old_handles.data(),
-            tid);
-      } catch (...) {
-        for (size_t i = 0; i < publish_keys.size(); ++i) {
-          Value_t current = kValueHandleNone;
-          index_->Get(publish_keys[i], current, tid);
-          if (current != new_handles[i]) {
-            RetireHandle(new_handles[i]);
-            continue;
-          }
-          if (old_handles[i] == kValueHandleNone) {
-            TrackKey(publish_keys[i], tid);
-          } else if (old_handles[i] != new_handles[i]) {
-            RetireHandle(old_handles[i]);
-          }
-        }
-        throw;
-      }
-      for (size_t i = 0; i < publish_keys.size(); ++i) {
-        const Value_t old_handle = old_handles[i];
-        if (old_handle == kValueHandleNone)
-          TrackKey(publish_keys[i], tid);
-        if (old_handle != kValueHandleNone && old_handle != new_handles[i])
-          RetireHandle(old_handle);
-      }
-    }
     return true;
   }
 
