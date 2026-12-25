@@ -3561,6 +3561,7 @@
 </tr>
 </tbody>
 </table>
+<p><code>DRAM_PET_HASH</code> 的桶映射由 <code>PetHash::Hash()</code> 混合全部 64 位 key 决定。<code>PetKV</code> 复用的持久化模式 <code>PetHash&lt;..., Persistence=true&gt;</code> 头部带格式版本（<code>kFormatVersion</code>）；布局或哈希变更后旧共享内存映像会被 <code>Valid()</code> 拒绝，<code>PetKV</code> 重建字典并清空旧 value 池，升级时需清理旧 shm 目录。</p>
 <p>SSD 索引创建 <code>IOBackend</code> 前的配置映射：</p>
 <table>
 <thead>

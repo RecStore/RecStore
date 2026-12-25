@@ -3264,7 +3264,7 @@
 <a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="w">  </span><span class="nt">"shard_num"</span><span class="p">:</span><span class="w"> </span><span class="mi">16</span>
 <a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a><span class="p">}</span>
 </code></pre></div>
-<p><code>BatchGet</code> 行为受 gflag <code>prefetch_method</code> 控制：<code>0</code> 逐 key <code>Get</code>，<code>1</code> 走 <code>PetMultiKV::BatchGet</code>。</p>
+<p><code>BatchGet</code> 行为受 gflag <code>prefetch_method</code> 控制：<code>0</code> 逐 key <code>Get</code>，<code>1</code> 走 <code>PetMultiKV::BatchGet</code>。内部 <code>PetHash</code> 共享内存字典带头部格式版本；布局或哈希变更后旧映像会在启动时被拒绝并重建，升级需清理旧 shm 目录。</p>
 <hr />
 <h2 id="kvenginefasterkv">KVEngineFasterKV<a class="headerlink" href="#kvenginefasterkv" title="Permanent link">&para;</a></h2>
 <p>Microsoft FASTER 单表适配；由 FASTER 内部管理。</p>
