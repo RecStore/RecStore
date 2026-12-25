@@ -1678,206 +1678,220 @@
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">    </span><span class="n">cached</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">torch_cache</span><span class="o">::</span><span class="n">QueryGpuCache</span><span class="p">(</span><span class="n">keys</span><span class="p">,</span><span class="w"> </span><span class="n">dim</span><span class="p">);</span></td>
+        <td class="src"><span class="w">    </span><span class="n">cached</span><span class="w"> </span><span class="o">=</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L144" href="#L144">144</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">    </span><span class="n">output</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">cached</span><span class="p">.</span><span class="n">values</span><span class="p">;</span></td>
+        <td class="src"><span class="w">        </span><span class="n">torch_cache</span><span class="o">::</span><span class="n">QueryGpuCache</span><span class="p">(</span><span class="n">keys</span><span class="p">,</span><span class="w"> </span><span class="n">dim</span><span class="p">,</span><span class="w"> </span><span class="cm">/*copy_positions_to_cpu=*/</span><span class="nb">false</span><span class="p">);</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L145" href="#L145">145</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">cached</span><span class="p">.</span><span class="n">missing_count</span><span class="p">;</span></td>
+        <td class="src"><span class="w">    </span><span class="n">output</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">cached</span><span class="p">.</span><span class="n">values</span><span class="p">;</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L146" href="#L146">146</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">  </span><span class="p">};</span></td>
+        <td class="src"><span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">cached</span><span class="p">.</span><span class="n">missing_count</span><span class="p">;</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L147" href="#L147">147</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">  </span><span class="n">io</span><span class="p">.</span><span class="n">read_missing</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="o">&amp;</span><span class="p">]</span><span class="w"> </span><span class="p">{</span></td>
+        <td class="src"><span class="w">  </span><span class="p">};</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L148" href="#L148">148</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">    </span><span class="k">auto</span><span class="w"> </span><span class="n">begin</span><span class="w">  </span><span class="o">=</span><span class="w"> </span><span class="n">SteadyNow</span><span class="p">();</span></td>
+        <td class="src"><span class="w">  </span><span class="n">io</span><span class="p">.</span><span class="n">read_missing</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="o">&amp;</span><span class="p">]</span><span class="w"> </span><span class="p">{</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L149" href="#L149">149</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">    </span><span class="k">auto</span><span class="w"> </span><span class="n">values</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">read</span><span class="p">(</span><span class="n">cached</span><span class="p">.</span><span class="n">missing_keys_cpu</span><span class="p">.</span><span class="n">contiguous</span><span class="p">(),</span><span class="w"> </span><span class="n">torch</span><span class="o">::</span><span class="n">kCPU</span><span class="p">);</span></td>
+        <td class="src"><span class="w">    </span><span class="k">auto</span><span class="w"> </span><span class="n">begin</span><span class="w">  </span><span class="o">=</span><span class="w"> </span><span class="n">SteadyNow</span><span class="p">();</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L150" href="#L150">150</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">    </span><span class="n">gpu</span><span class="o">::</span><span class="n">AddGpuCacheBackendLookupMs</span><span class="p">(</span><span class="n">ElapsedMs</span><span class="p">(</span><span class="n">begin</span><span class="p">));</span></td>
+        <td class="src"><span class="w">    </span><span class="k">auto</span><span class="w"> </span><span class="n">values</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">read</span><span class="p">(</span><span class="n">cached</span><span class="p">.</span><span class="n">missing_keys_cpu</span><span class="p">.</span><span class="n">contiguous</span><span class="p">(),</span><span class="w"> </span><span class="n">torch</span><span class="o">::</span><span class="n">kCPU</span><span class="p">);</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L151" href="#L151">151</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">    </span><span class="n">miss_keys</span><span class="w">   </span><span class="o">=</span><span class="w"> </span><span class="n">cached</span><span class="p">.</span><span class="n">missing_keys_cpu</span><span class="p">.</span><span class="n">to</span><span class="p">(</span><span class="n">keys</span><span class="p">.</span><span class="n">device</span><span class="p">());</span></td>
+        <td class="src"><span class="w">    </span><span class="n">gpu</span><span class="o">::</span><span class="n">AddGpuCacheBackendLookupMs</span><span class="p">(</span><span class="n">ElapsedMs</span><span class="p">(</span><span class="n">begin</span><span class="p">));</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L152" href="#L152">152</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">    </span><span class="n">miss_values</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">values</span><span class="p">.</span><span class="n">to</span><span class="p">(</span><span class="n">keys</span><span class="p">.</span><span class="n">device</span><span class="p">());</span></td>
+        <td class="src"><span class="w">    </span><span class="n">miss_keys</span><span class="w">   </span><span class="o">=</span><span class="w"> </span><span class="n">cached</span><span class="p">.</span><span class="n">missing_keys_gpu</span><span class="p">;</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L153" href="#L153">153</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">  </span><span class="p">};</span></td>
+        <td class="src"><span class="w">    </span><span class="n">miss_values</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">values</span><span class="p">.</span><span class="n">device</span><span class="p">()</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">keys</span><span class="p">.</span><span class="n">device</span><span class="p">()</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L154" href="#L154">154</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">  </span><span class="n">io</span><span class="p">.</span><span class="n">fill</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="o">&amp;</span><span class="p">]</span><span class="w"> </span><span class="p">{</span></td>
+        <td class="src"><span class="w">                    </span><span class="o">?</span><span class="w"> </span><span class="n">values</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L155" href="#L155">155</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">no_evict</span><span class="p">)</span></td>
+        <td class="src"><span class="w">                    </span><span class="o">:</span><span class="w"> </span><span class="n">values</span><span class="p">.</span><span class="n">to</span><span class="p">(</span><span class="n">keys</span><span class="p">.</span><span class="n">device</span><span class="p">(),</span><span class="w"> </span><span class="cm">/*non_blocking=*/</span><span class="nb">true</span><span class="p">);</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L156" href="#L156">156</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">      </span><span class="n">inserted</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">torch_cache</span><span class="o">::</span><span class="n">FillGpuCacheNoEvict</span><span class="p">(</span><span class="n">miss_keys</span><span class="p">,</span><span class="w"> </span><span class="n">miss_values</span><span class="p">);</span></td>
+        <td class="src"><span class="w">  </span><span class="p">};</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L157" href="#L157">157</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">    </span><span class="k">else</span></td>
+        <td class="src"><span class="w">  </span><span class="n">io</span><span class="p">.</span><span class="n">fill</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="o">&amp;</span><span class="p">]</span><span class="w"> </span><span class="p">{</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L158" href="#L158">158</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">      </span><span class="n">torch_cache</span><span class="o">::</span><span class="n">FillGpuCache</span><span class="p">(</span><span class="n">miss_keys</span><span class="p">,</span><span class="w"> </span><span class="n">miss_values</span><span class="p">);</span></td>
+        <td class="src"><span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">no_evict</span><span class="p">)</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L159" href="#L159">159</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">  </span><span class="p">};</span></td>
+        <td class="src"><span class="w">      </span><span class="n">inserted</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">torch_cache</span><span class="o">::</span><span class="n">FillGpuCacheNoEvict</span><span class="p">(</span><span class="n">miss_keys</span><span class="p">,</span><span class="w"> </span><span class="n">miss_values</span><span class="p">);</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L160" href="#L160">160</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">  </span><span class="n">io</span><span class="p">.</span><span class="n">scatter</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="o">&amp;</span><span class="p">]</span><span class="w"> </span><span class="p">{</span></td>
+        <td class="src"><span class="w">    </span><span class="k">else</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L161" href="#L161">161</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">    </span><span class="n">torch_cache</span><span class="o">::</span><span class="n">ScatterMissValues</span><span class="p">(</span></td>
+        <td class="src"><span class="w">      </span><span class="n">torch_cache</span><span class="o">::</span><span class="n">FillGpuCache</span><span class="p">(</span><span class="n">miss_keys</span><span class="p">,</span><span class="w"> </span><span class="n">miss_values</span><span class="p">);</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L162" href="#L162">162</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">        </span><span class="o">&amp;</span><span class="n">output</span><span class="p">,</span><span class="w"> </span><span class="n">cached</span><span class="p">.</span><span class="n">missing_positions_cpu</span><span class="p">,</span><span class="w"> </span><span class="n">miss_values</span><span class="p">);</span></td>
+        <td class="src"><span class="w">  </span><span class="p">};</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L163" href="#L163">163</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">no_evict</span><span class="p">)</span></td>
+        <td class="src"><span class="w">  </span><span class="n">io</span><span class="p">.</span><span class="n">scatter</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="o">&amp;</span><span class="p">]</span><span class="w"> </span><span class="p">{</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L164" href="#L164">164</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">      </span><span class="n">resident</span><span class="p">.</span><span class="n">index_put_</span><span class="p">(</span></td>
+        <td class="src"><span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">miss_values</span><span class="p">.</span><span class="n">numel</span><span class="p">())</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L165" href="#L165">165</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">          </span><span class="p">{</span><span class="n">cached</span><span class="p">.</span><span class="n">missing_positions_cpu</span><span class="p">.</span><span class="n">to</span><span class="p">(</span><span class="n">keys</span><span class="p">.</span><span class="n">device</span><span class="p">())},</span><span class="w"> </span><span class="n">inserted</span><span class="p">);</span></td>
+        <td class="src"><span class="w">      </span><span class="n">output</span><span class="p">.</span><span class="n">index_copy_</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="n">cached</span><span class="p">.</span><span class="n">missing_positions_gpu</span><span class="p">,</span><span class="w"> </span><span class="n">miss_values</span><span class="p">);</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L166" href="#L166">166</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">  </span><span class="p">};</span></td>
+        <td class="src"><span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">no_evict</span><span class="p">)</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L167" href="#L167">167</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">  </span><span class="n">io</span><span class="p">.</span><span class="n">clear</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[]</span><span class="w"> </span><span class="p">{</span></td>
+        <td class="src"><span class="w">      </span><span class="n">resident</span><span class="p">.</span><span class="n">index_put_</span><span class="p">({</span><span class="n">cached</span><span class="p">.</span><span class="n">missing_positions_gpu</span><span class="p">},</span><span class="w"> </span><span class="n">inserted</span><span class="p">);</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L168" href="#L168">168</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">    </span><span class="n">torch_cache</span><span class="o">::</span><span class="n">ClearGpuCache</span><span class="p">();</span></td>
+        <td class="src"><span class="w">  </span><span class="p">};</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L169" href="#L169">169</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">    </span><span class="n">gpu</span><span class="o">::</span><span class="n">ResetLastGpuCacheProfile</span><span class="p">();</span></td>
+        <td class="src"><span class="w">  </span><span class="n">io</span><span class="p">.</span><span class="n">clear</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[]</span><span class="w"> </span><span class="p">{</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L170" href="#L170">170</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="w">  </span><span class="p">};</span></td>
+        <td class="src"><span class="w">    </span><span class="n">torch_cache</span><span class="o">::</span><span class="n">ClearGpuCache</span><span class="p">();</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L171" href="#L171">171</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
-        <td class="src"><span class="cp">#endif</span></td>
+        <td class="src"><span class="w">    </span><span class="n">gpu</span><span class="o">::</span><span class="n">ResetLastGpuCacheProfile</span><span class="p">();</span></td>
       </tr>
       <tr>
         <td class="text-right src linenos"><a class="normal" id="L172" href="#L172">172</a></td>
+        <td class="text-right src linenos ws-unset">
+        </td>
+        <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
+        <td class="src"><span class="w">  </span><span class="p">};</span></td>
+      </tr>
+      <tr>
+        <td class="text-right src linenos"><a class="normal" id="L173" href="#L173">173</a></td>
+        <td class="text-right src linenos ws-unset">
+        </td>
+        <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
+        <td class="src"><span class="cp">#endif</span></td>
+      </tr>
+      <tr>
+        <td class="text-right src linenos"><a class="normal" id="L174" href="#L174">174</a></td>
         <td class="text-right src linenos ws-unset">
           <details class="normal details-overlay">
             <summary>2/4</summary>
@@ -1893,7 +1907,7 @@
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">  </span><span class="n">g_cache_aware_op</span><span class="p">.</span><span class="n">Lookup</span><span class="p">(</span><span class="n">keys</span><span class="p">.</span><span class="n">numel</span><span class="p">(),</span><span class="w"> </span><span class="n">io</span><span class="p">,</span><span class="w"> </span><span class="n">no_evict</span><span class="p">);</span></td>
       </tr>
       <tr>
-        <td class="text-right src linenos"><a class="normal" id="L173" href="#L173">173</a></td>
+        <td class="text-right src linenos"><a class="normal" id="L175" href="#L175">175</a></td>
         <td class="text-right src linenos ws-unset">
           <details class="normal details-overlay">
             <summary>2/4</summary>
@@ -1909,7 +1923,7 @@
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">  </span><span class="n">g_last_local_lookup_flat_profile</span><span class="p">[</span><span class="n">kLookupTotalMs</span><span class="p">]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ElapsedMs</span><span class="p">(</span><span class="n">start</span><span class="p">);</span></td>
       </tr>
       <tr>
-        <td class="text-right src linenos"><a class="normal" id="L174" href="#L174">174</a></td>
+        <td class="text-right src linenos"><a class="normal" id="L176" href="#L176">176</a></td>
         <td class="text-right src linenos ws-unset">
           <details class="normal details-overlay">
             <summary>1/2</summary>
@@ -1923,28 +1937,28 @@
         <td class="src partialCoveredLine show_partialCoveredLine"><span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="p">{</span><span class="n">output</span><span class="p">,</span><span class="w"> </span><span class="n">resident</span><span class="p">};</span></td>
       </tr>
       <tr>
-        <td class="text-right src linenos"><a class="normal" id="L175" href="#L175">175</a></td>
+        <td class="text-right src linenos"><a class="normal" id="L177" href="#L177">177</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount coveredLine show_coveredLine pr-2 pl-2 color-fg-muted text-right">94</td>
         <td class="src coveredLine show_coveredLine"><span class="p">}</span></td>
       </tr>
       <tr>
-        <td class="text-right src linenos"><a class="normal" id="L176" href="#L176">176</a></td>
+        <td class="text-right src linenos"><a class="normal" id="L178" href="#L178">178</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
         <td class="src"></td>
       </tr>
       <tr>
-        <td class="text-right src linenos"><a class="normal" id="L177" href="#L177">177</a></td>
+        <td class="text-right src linenos"><a class="normal" id="L179" href="#L179">179</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
         <td class="src"><span class="p">}</span><span class="w"> </span><span class="c1">// namespace recstore::framework</span></td>
       </tr>
       <tr>
-        <td class="text-right src linenos"><a class="normal" id="L178" href="#L178">178</a></td>
+        <td class="text-right src linenos"><a class="normal" id="L180" href="#L180">180</a></td>
         <td class="text-right src linenos ws-unset">
         </td>
         <td class="linecount pr-2 pl-2 color-fg-muted text-right"></td>
@@ -1957,7 +1971,7 @@
         <hr class="block-separator"/>
         <footer class="text-center">
           Created using <a href="http://gcovr.com/en/8.9">GCOVR (Version 8.9)</a>
-          at 2026-12-25 07:21:18+00:00
+          at 2026-12-25 07:27:26+00:00
         </footer>
       </div>
     </div>
