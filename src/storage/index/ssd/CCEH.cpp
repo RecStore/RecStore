@@ -275,20 +275,27 @@ vector<pair<size_t, size_t>> Segment::find_path(size_t target, size_t pattern) {
     auto s_hash = hash_funcs[2](key, sizeof(Key_t), s_seed);
     if ((f_hash >> (8 * sizeof(f_hash) - local_depth)) != pattern)
       break;
+    bool progressed = false;
     for (int j = 0; j < kNumPairPerCacheLine * kNumCacheLine; ++j) {
       auto f_idx =
           ((f_hash % kNumGroups) * kNumPairPerCacheLine + j) % kNumSlot;
       auto s_idx =
           ((s_hash % kNumGroups) * kNumPairPerCacheLine + j) % kNumSlot;
-      if (f_idx == cur) {
+      if (f_idx == cur && s_idx != cur) {
         path.emplace_back(s_idx, bucket[s_idx].key);
-        cur = s_idx;
+        cur        = s_idx;
+        progressed = true;
         break;
-      } else if (s_idx == cur) {
+      } else if (s_idx == cur && f_idx != cur) {
         path.emplace_back(f_idx, bucket[f_idx].key);
-        cur = f_idx;
+        cur        = f_idx;
+        progressed = true;
         break;
       }
+    }
+    if (!progressed) {
+      path.resize(0);
+      return path;
     }
     ++i;
   } while (i < kCuckooThreshold);
@@ -310,6 +317,35 @@ bool Segment::Insert4split(Key_t& key, Value_t value, size_t loc) {
   return false;
 }
 
+namespace {
+
+bool TryInsertOrCuckooForSplit(Segment* target, Pair& entry) {
+  auto f_hash = hash_funcs[0](&entry.key, sizeof(Key_t), f_seed);
+  auto f_base = (f_hash % Segment::kNumGroups) * kNumPairPerCacheLine;
+  if (target->Insert4split(entry.key, entry.value, f_base))
+    return true;
+  auto s_hash = hash_funcs[2](&entry.key, sizeof(Key_t), s_seed);
+  auto s_base = (s_hash % Segment::kNumGroups) * kNumPairPerCacheLine;
+  if (target->Insert4split(entry.key, entry.value, s_base))
+    return true;
+  const size_t entry_pattern =
+      f_hash >> (8 * sizeof(f_hash) - target->local_depth);
+  const size_t bases[2] = {f_base, s_base};
+  for (size_t base : bases) {
+    for (int j = 0; j < kNumPairPerCacheLine * kNumCacheLine; ++j) {
+      const size_t start = (base + j) % Segment::kNumSlot;
+      auto cuckoo_path   = target->find_path(start, entry_pattern);
+      if (!cuckoo_path.empty()) {
+        target->execute_path(cuckoo_path, entry);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+} // namespace
+
 PageID_t* Segment::Split(
     coroutine<void>::push_type& sink, int index, IOBackend* io_backend) {
   PageID_t* split = new PageID_t[2];
@@ -323,59 +359,13 @@ PageID_t* Segment::Split(
   for (int i = 0; i < kNumSlot; ++i) {
     if (bucket[i].key == INVALID)
       continue;
-    auto f_hash = hash_funcs[0](&bucket[i].key, sizeof(Key_t), f_seed);
-    if (f_hash & pattern) {
-      if (!new_seg2->Insert4split(
-              bucket[i].key,
-              bucket[i].value,
-              (f_hash % kNumGroups) * kNumPairPerCacheLine)) {
-        auto s_hash = hash_funcs[2](&bucket[i].key, sizeof(Key_t), s_seed);
-        if (!new_seg2->Insert4split(
-                bucket[i].key,
-                bucket[i].value,
-                (s_hash % kNumGroups) * kNumPairPerCacheLine)) {
-          auto cuckoo_path = new_seg2->find_path(
-              (f_hash % kNumGroups) * kNumPairPerCacheLine,
-              (f_hash >> (8 * sizeof(f_hash) - new_seg2->local_depth)));
-          if (cuckoo_path.size() == 0) {
-            cuckoo_path = new_seg2->find_path(
-                (s_hash % kNumGroups) * kNumPairPerCacheLine,
-                (f_hash >> (8 * sizeof(f_hash) - new_seg2->local_depth)));
-          }
-          if (cuckoo_path.size() == 0) {
-            cerr << "[" << __func__
-                 << "]: Cuckoo failed during split for new_seg2" << endl;
-          } else {
-            new_seg2->execute_path(cuckoo_path, bucket[i]);
-          }
-        }
-      }
-    } else {
-      if (!new_seg1->Insert4split(
-              bucket[i].key,
-              bucket[i].value,
-              (f_hash % kNumGroups) * kNumPairPerCacheLine)) {
-        auto s_hash = hash_funcs[2](&bucket[i].key, sizeof(Key_t), s_seed);
-        if (!new_seg1->Insert4split(
-                bucket[i].key,
-                bucket[i].value,
-                (s_hash % kNumGroups) * kNumPairPerCacheLine)) {
-          auto cuckoo_path = new_seg1->find_path(
-              (f_hash % kNumGroups) * kNumPairPerCacheLine,
-              (f_hash >> (8 * sizeof(f_hash) - new_seg1->local_depth)));
-          if (cuckoo_path.size() == 0) {
-            cuckoo_path = new_seg1->find_path(
-                (s_hash % kNumGroups) * kNumPairPerCacheLine,
-                (f_hash >> (8 * sizeof(f_hash) - new_seg1->local_depth)));
-          }
-          if (cuckoo_path.size() == 0) {
-            cerr << "[" << __func__
-                 << "]: Cuckoo failed during split for new_seg1" << endl;
-          } else {
-            new_seg1->execute_path(cuckoo_path, bucket[i]);
-          }
-        }
-      }
+    auto f_hash     = hash_funcs[0](&bucket[i].key, sizeof(Key_t), f_seed);
+    Segment* target = (f_hash & pattern) ? new_seg2 : new_seg1;
+    if (!TryInsertOrCuckooForSplit(target, bucket[i])) {
+      io_backend->Unpin(sink, index, split[0], new_seg1, false);
+      io_backend->Unpin(sink, index, split[1], new_seg2, false);
+      delete[] split;
+      throw std::runtime_error("CCEH segment split cuckoo failed");
     }
   }
   io_backend->Unpin(sink, index, split[0], new_seg1, true);
@@ -395,59 +385,13 @@ PageID_t* Segment::Split(IOBackend* io_backend) {
   for (int i = 0; i < kNumSlot; ++i) {
     if (bucket[i].key == INVALID)
       continue;
-    auto f_hash = hash_funcs[0](&bucket[i].key, sizeof(Key_t), f_seed);
-    if (f_hash & pattern) {
-      if (!new_seg2->Insert4split(
-              bucket[i].key,
-              bucket[i].value,
-              (f_hash % kNumGroups) * kNumPairPerCacheLine)) {
-        auto s_hash = hash_funcs[2](&bucket[i].key, sizeof(Key_t), s_seed);
-        if (!new_seg2->Insert4split(
-                bucket[i].key,
-                bucket[i].value,
-                (s_hash % kNumGroups) * kNumPairPerCacheLine)) {
-          auto cuckoo_path = new_seg2->find_path(
-              (f_hash % kNumGroups) * kNumPairPerCacheLine,
-              (f_hash >> (8 * sizeof(f_hash) - new_seg2->local_depth)));
-          if (cuckoo_path.size() == 0) {
-            cuckoo_path = new_seg2->find_path(
-                (s_hash % kNumGroups) * kNumPairPerCacheLine,
-                (f_hash >> (8 * sizeof(f_hash) - new_seg2->local_depth)));
-          }
-          if (cuckoo_path.size() == 0) {
-            cerr << "[" << __func__
-                 << "]: Cuckoo failed during split for new_seg2" << endl;
-          } else {
-            new_seg2->execute_path(cuckoo_path, bucket[i]);
-          }
-        }
-      }
-    } else {
-      if (!new_seg1->Insert4split(
-              bucket[i].key,
-              bucket[i].value,
-              (f_hash % kNumGroups) * kNumPairPerCacheLine)) {
-        auto s_hash = hash_funcs[2](&bucket[i].key, sizeof(Key_t), s_seed);
-        if (!new_seg1->Insert4split(
-                bucket[i].key,
-                bucket[i].value,
-                (s_hash % kNumGroups) * kNumPairPerCacheLine)) {
-          auto cuckoo_path = new_seg1->find_path(
-              (f_hash % kNumGroups) * kNumPairPerCacheLine,
-              (f_hash >> (8 * sizeof(f_hash) - new_seg1->local_depth)));
-          if (cuckoo_path.size() == 0) {
-            cuckoo_path = new_seg1->find_path(
-                (s_hash % kNumGroups) * kNumPairPerCacheLine,
-                (f_hash >> (8 * sizeof(f_hash) - new_seg1->local_depth)));
-          }
-          if (cuckoo_path.size() == 0) {
-            cerr << "[" << __func__
-                 << "]: Cuckoo failed during split for new_seg1" << endl;
-          } else {
-            new_seg1->execute_path(cuckoo_path, bucket[i]);
-          }
-        }
-      }
+    auto f_hash     = hash_funcs[0](&bucket[i].key, sizeof(Key_t), f_seed);
+    Segment* target = (f_hash & pattern) ? new_seg2 : new_seg1;
+    if (!TryInsertOrCuckooForSplit(target, bucket[i])) {
+      io_backend->Unpin(split[0], new_seg1, false);
+      io_backend->Unpin(split[1], new_seg2, false);
+      delete[] split;
+      throw std::runtime_error("CCEH segment split cuckoo failed");
     }
   }
   io_backend->Unpin(split[0], new_seg1, true);
@@ -455,7 +399,10 @@ PageID_t* Segment::Split(IOBackend* io_backend) {
   return split;
 }
 
-CCEH::CCEH(const BaseKVConfig& config) : Index(config) {
+CCEH::CCEH(const BaseKVConfig& config)
+    : Index(config),
+      segment_locks_(
+          std::make_unique<SegmentLockStripe[]>(kSegmentLockStripes)) {
   static std::once_flag force_link_once;
   std::call_once(force_link_once, []() { ForceLinkIOBackends(); });
 
@@ -575,28 +522,62 @@ void CCEH::normalSplitLocked(
   const size_t loc    = x - (x % stride);
   const size_t half   = stride / 2;
 
+  auto write_range_from_snapshot =
+      [&](size_t range_begin, size_t range_end, PageID_t value) {
+        const size_t first_page = range_begin / DirectoryPage::kNumPointers;
+        const size_t last_page  = (range_end - 1) / DirectoryPage::kNumPointers;
+        ScopedIoBufferList buffers(io_backend.get());
+        std::vector<IOEntry> entries;
+        entries.reserve(last_page - first_page + 1);
+        for (size_t page = first_page; page <= last_page; ++page) {
+          char* buffer           = buffers.Add();
+          const size_t page_base = page * DirectoryPage::kNumPointers;
+          std::memcpy(
+              buffer, dir_cache_.segments.data() + page_base, PAGE_SIZE);
+          auto* seg_ptrs     = reinterpret_cast<PageID_t*>(buffer);
+          const size_t start = std::max(range_begin, page_base) - page_base;
+          const size_t stop =
+              std::min(range_end, page_base + DirectoryPage::kNumPointers) -
+              page_base;
+          for (size_t i = start; i < stop; ++i)
+            seg_ptrs[i] = value;
+          entries.push_back({dir_cache_.dir_page_ids[page], buffer, 1});
+        }
+        io_backend->BatchWritePages(entries);
+        for (size_t i = range_begin; i < range_end; ++i)
+          dir_cache_.segments[i] = value;
+      };
+
   if (loc / DirectoryPage::kNumPointers ==
       (loc + stride - 1) / DirectoryPage::kNumPointers) {
-    // The whole split range lives in one directory page: update both halves
-    // and write that page once.
+    // The whole split range lives in one directory page: write a snapshot
+    // first so dir_cache_ never runs ahead of disk on I/O failure.
+    const size_t page      = loc / DirectoryPage::kNumPointers;
+    const size_t page_base = page * DirectoryPage::kNumPointers;
+    ScopedIoBuffer buffer(io_backend.get(), 1);
+    std::memcpy(
+        buffer.get(), dir_cache_.segments.data() + page_base, PAGE_SIZE);
+    auto* seg_ptrs = reinterpret_cast<PageID_t*>(buffer.get());
+    for (size_t i = 0; i < half; ++i)
+      seg_ptrs[loc + half + i - page_base] = second;
+    for (size_t i = 0; i < half; ++i)
+      seg_ptrs[loc + i - page_base] = first;
+    std::vector<IOEntry> entries = {
+        {dir_cache_.dir_page_ids[page], buffer.get(), 1}};
+    io_backend->BatchWritePages(entries);
     for (size_t i = 0; i < half; ++i)
       dir_cache_.segments[loc + half + i] = second;
     for (size_t i = 0; i < half; ++i)
       dir_cache_.segments[loc + i] = first;
-    writeDirectoryPageRangeLocked(loc, loc + stride);
     return;
   }
 
   // Publish the second half first, then the first half, matching the order the
-  // single-slot path used. Each affected directory page is written once per
-  // half instead of once per slot.
-  for (size_t i = 0; i < half; ++i)
-    dir_cache_.segments[loc + half + i] = second;
-  writeDirectoryPageRangeLocked(loc + half, loc + stride);
+  // single-slot path used. Each affected directory page is written from a
+  // snapshot before committing the DRAM mirror.
+  write_range_from_snapshot(loc + half, loc + stride, second);
   mfence(); // ensure the second-half writes are visible before the first half
-  for (size_t i = 0; i < half; ++i)
-    dir_cache_.segments[loc + i] = first;
-  writeDirectoryPageRangeLocked(loc, loc + half);
+  write_range_from_snapshot(loc, loc + half, first);
 }
 
 void CCEH::expandDirectoryLocked(size_t x, PageID_t first, PageID_t second) {
@@ -632,17 +613,21 @@ void CCEH::expandDirectoryLocked(size_t x, PageID_t first, PageID_t second) {
   // committed only after every new page, the new header and the root pointer
   // are on disk, so an I/O failure here cannot leave dir_cache_ ahead of it.
   {
-    ScopedIoBufferList buffers(io_backend.get());
-    std::vector<IOEntry> entries;
-    entries.reserve(new_page_count);
-    for (size_t page = 0; page < new_page_count; ++page) {
-      char* buffer = buffers.Add();
-      std::memcpy(buffer,
-                  new_segments.data() + page * DirectoryPage::kNumPointers,
-                  PAGE_SIZE);
-      entries.push_back({new_dir_page_ids[page], buffer, 1});
+    const size_t window = std::max<size_t>(1, batch_window_);
+    for (size_t begin = 0; begin < new_page_count; begin += window) {
+      const size_t end = std::min(begin + window, new_page_count);
+      ScopedIoBufferList buffers(io_backend.get());
+      std::vector<IOEntry> entries;
+      entries.reserve(end - begin);
+      for (size_t page = begin; page < end; ++page) {
+        char* buffer = buffers.Add();
+        std::memcpy(buffer,
+                    new_segments.data() + page * DirectoryPage::kNumPointers,
+                    PAGE_SIZE);
+        entries.push_back({new_dir_page_ids[page], buffer, 1});
+      }
+      io_backend->BatchWritePages(entries);
     }
-    io_backend->BatchWritePages(entries);
   }
 
   writeDirectoryHeaderAtLocked(
@@ -725,23 +710,53 @@ void CCEH::normalSplitAsyncLocked(
   const size_t loc    = x - (x % stride);
   const size_t half   = stride / 2;
 
+  auto write_range_from_snapshot = [&](size_t range_begin,
+                                       size_t range_end,
+                                       PageID_t value) {
+    const size_t first_page = range_begin / DirectoryPage::kNumPointers;
+    const size_t last_page  = (range_end - 1) / DirectoryPage::kNumPointers;
+    ScopedIoBufferList buffers(io_backend.get());
+    for (size_t page = first_page; page <= last_page; ++page) {
+      char* buffer           = buffers.Add();
+      const size_t page_base = page * DirectoryPage::kNumPointers;
+      std::memcpy(buffer, dir_cache_.segments.data() + page_base, PAGE_SIZE);
+      auto* seg_ptrs     = reinterpret_cast<PageID_t*>(buffer);
+      const size_t start = std::max(range_begin, page_base) - page_base;
+      const size_t stop =
+          std::min(range_end, page_base + DirectoryPage::kNumPointers) -
+          page_base;
+      for (size_t i = start; i < stop; ++i)
+        seg_ptrs[i] = value;
+      io_backend->WritePage(sink, index, dir_cache_.dir_page_ids[page], buffer);
+    }
+    for (size_t i = range_begin; i < range_end; ++i)
+      dir_cache_.segments[i] = value;
+  };
+
   if (loc / DirectoryPage::kNumPointers ==
       (loc + stride - 1) / DirectoryPage::kNumPointers) {
+    const size_t page      = loc / DirectoryPage::kNumPointers;
+    const size_t page_base = page * DirectoryPage::kNumPointers;
+    ScopedIoBuffer buffer(io_backend.get(), 1);
+    std::memcpy(
+        buffer.get(), dir_cache_.segments.data() + page_base, PAGE_SIZE);
+    auto* seg_ptrs = reinterpret_cast<PageID_t*>(buffer.get());
+    for (size_t i = 0; i < half; ++i)
+      seg_ptrs[loc + half + i - page_base] = second;
+    for (size_t i = 0; i < half; ++i)
+      seg_ptrs[loc + i - page_base] = first;
+    io_backend->WritePage(
+        sink, index, dir_cache_.dir_page_ids[page], buffer.get());
     for (size_t i = 0; i < half; ++i)
       dir_cache_.segments[loc + half + i] = second;
     for (size_t i = 0; i < half; ++i)
       dir_cache_.segments[loc + i] = first;
-    writeDirectoryPageRangeAsyncLocked(sink, index, loc, loc + stride);
     return;
   }
 
-  for (size_t i = 0; i < half; ++i)
-    dir_cache_.segments[loc + half + i] = second;
-  writeDirectoryPageRangeAsyncLocked(sink, index, loc + half, loc + stride);
+  write_range_from_snapshot(loc + half, loc + stride, second);
   mfence();
-  for (size_t i = 0; i < half; ++i)
-    dir_cache_.segments[loc + i] = first;
-  writeDirectoryPageRangeAsyncLocked(sink, index, loc, loc + half);
+  write_range_from_snapshot(loc, loc + half, first);
 }
 
 void CCEH::expandDirectoryAsyncLocked(
@@ -917,13 +932,12 @@ void CCEH::initCCEH(size_t initCap) {
   crashed = false;
 }
 
+size_t CCEH::segment_lock_stripe(PageID_t page_id) const {
+  return static_cast<size_t>(page_id) & (kSegmentLockStripes - 1);
+}
+
 std::shared_mutex& CCEH::get_segment_lock(PageID_t page_id) const {
-  std::lock_guard<std::mutex> guard(segment_locks_mutex);
-  auto it = segment_locks.find(page_id);
-  if (it == segment_locks.end())
-    it = segment_locks.emplace(page_id, std::make_unique<std::shared_mutex>())
-             .first;
-  return *it->second;
+  return segment_locks_[segment_lock_stripe(page_id)].mutex;
 }
 
 Value_t CCEH::Put(coroutine<void>::push_type& sink,
@@ -985,30 +999,34 @@ Value_t CCEH::Put(coroutine<void>::push_type& sink,
       backoff.wait();
       continue;
     }
-    if (target_local_depth == dir_cache_.depth) {
-      // Refuse an over-cap insert before Split(): the split allocates a segment
-      // page the SSD backend cannot free, and returning kValueHandleNone would
-      // look like a fresh insert to the caller and quietly drop the row.
-      if (!DirectoryHeader::CanExpand(dir_cache_.depth, max_depth_)) {
-        const size_t dir_depth    = dir_cache_.depth;
-        const size_t dir_capacity = dir_cache_.capacity;
-        io_backend->Unpin(sink, index, target_page_id, target_ptr, false);
-        seg_lock.unlock();
-        expansion_limit_hits_.fetch_add(1, std::memory_order_relaxed);
-        RECSTORE_LOG_EVERY_MS(ERROR, 60000)
-            << "CCEH directory expansion limit reached: depth=" << dir_depth
-            << " capacity=" << dir_capacity << " key=" << key
-            << "; refusing the write instead of dropping it";
-        throw std::runtime_error("CCEH directory expansion limit reached");
+    try {
+      if (target_local_depth == dir_cache_.depth) {
+        // Refuse an over-cap insert before Split(): the split allocates a
+        // segment page the SSD backend cannot free, and returning
+        // kValueHandleNone would look like a fresh insert to the caller and
+        // quietly drop the row.
+        if (!DirectoryHeader::CanExpand(dir_cache_.depth, max_depth_)) {
+          const size_t dir_depth    = dir_cache_.depth;
+          const size_t dir_capacity = dir_cache_.capacity;
+          expansion_limit_hits_.fetch_add(1, std::memory_order_relaxed);
+          RECSTORE_LOG_EVERY_MS(ERROR, 60000)
+              << "CCEH directory expansion limit reached: depth=" << dir_depth
+              << " capacity=" << dir_capacity << " key=" << key
+              << "; refusing the write instead of dropping it";
+          throw std::runtime_error("CCEH directory expansion limit reached");
+        }
+        std::unique_ptr<PageID_t[]> split(
+            target_ptr->Split(sink, index, io_backend.get()));
+        expandDirectoryAsyncLocked(sink, index, current_x, split[0], split[1]);
+      } else {
+        std::unique_ptr<PageID_t[]> split(
+            target_ptr->Split(sink, index, io_backend.get()));
+        normalSplitAsyncLocked(
+            sink, index, current_x, target_local_depth, split[0], split[1]);
       }
-      PageID_t* split = target_ptr->Split(sink, index, io_backend.get());
-      expandDirectoryAsyncLocked(sink, index, current_x, split[0], split[1]);
-      delete[] split;
-    } else {
-      PageID_t* split = target_ptr->Split(sink, index, io_backend.get());
-      normalSplitAsyncLocked(
-          sink, index, current_x, target_local_depth, split[0], split[1]);
-      delete[] split;
+    } catch (...) {
+      io_backend->Unpin(sink, index, target_page_id, target_ptr, false);
+      throw;
     }
     io_backend->Unpin(sink, index, target_page_id, target_ptr, false);
   }
@@ -1068,29 +1086,30 @@ Value_t CCEH::Put(Key_t key, Value_t value, unsigned tid) {
       backoff.wait();
       continue;
     }
-    if (target_local_depth == dir_cache_.depth) {
-      // Same refusal as the coroutine path: the split allocates a segment page
-      // the SSD backend cannot free, so a refused write must not leave one
-      // behind or report success.
-      if (!DirectoryHeader::CanExpand(dir_cache_.depth, max_depth_)) {
-        const size_t dir_depth    = dir_cache_.depth;
-        const size_t dir_capacity = dir_cache_.capacity;
-        io_backend->Unpin(target_page_id, target_ptr, false);
-        seg_lock.unlock();
-        expansion_limit_hits_.fetch_add(1, std::memory_order_relaxed);
-        RECSTORE_LOG_EVERY_MS(ERROR, 60000)
-            << "CCEH directory expansion limit reached: depth=" << dir_depth
-            << " capacity=" << dir_capacity << " key=" << key
-            << "; refusing the write instead of dropping it";
-        throw std::runtime_error("CCEH directory expansion limit reached");
+    try {
+      if (target_local_depth == dir_cache_.depth) {
+        // Same refusal as the coroutine path: the split allocates a segment
+        // page the SSD backend cannot free, so a refused write must not leave
+        // one behind or report success.
+        if (!DirectoryHeader::CanExpand(dir_cache_.depth, max_depth_)) {
+          const size_t dir_depth    = dir_cache_.depth;
+          const size_t dir_capacity = dir_cache_.capacity;
+          expansion_limit_hits_.fetch_add(1, std::memory_order_relaxed);
+          RECSTORE_LOG_EVERY_MS(ERROR, 60000)
+              << "CCEH directory expansion limit reached: depth=" << dir_depth
+              << " capacity=" << dir_capacity << " key=" << key
+              << "; refusing the write instead of dropping it";
+          throw std::runtime_error("CCEH directory expansion limit reached");
+        }
+        std::unique_ptr<PageID_t[]> split(target_ptr->Split(io_backend.get()));
+        expandDirectoryLocked(current_x, split[0], split[1]);
+      } else {
+        std::unique_ptr<PageID_t[]> split(target_ptr->Split(io_backend.get()));
+        normalSplitLocked(current_x, target_local_depth, split[0], split[1]);
       }
-      PageID_t* split = target_ptr->Split(io_backend.get());
-      expandDirectoryLocked(current_x, split[0], split[1]);
-      delete[] split;
-    } else {
-      PageID_t* split = target_ptr->Split(io_backend.get());
-      normalSplitLocked(current_x, target_local_depth, split[0], split[1]);
-      delete[] split;
+    } catch (...) {
+      io_backend->Unpin(target_page_id, target_ptr, false);
+      throw;
     }
     io_backend->Unpin(target_page_id, target_ptr, false);
   }
@@ -1303,10 +1322,16 @@ void CCEH::BatchPutImpl(base::ConstArray<Key_t> keys,
     std::vector<PendingPut> fallback;
     for (size_t begin = 0; begin < groups.size(); begin += batch_window_) {
       const size_t end = std::min(begin + batch_window_, groups.size());
-      std::vector<std::unique_lock<std::shared_mutex>> locks;
-      locks.reserve(end - begin);
+      std::vector<size_t> stripes;
+      stripes.reserve(end - begin);
       for (size_t i = begin; i < end; ++i)
-        locks.emplace_back(get_segment_lock(groups[i].page_id));
+        stripes.push_back(segment_lock_stripe(groups[i].page_id));
+      std::sort(stripes.begin(), stripes.end());
+      stripes.erase(std::unique(stripes.begin(), stripes.end()), stripes.end());
+      std::vector<std::unique_lock<std::shared_mutex>> locks;
+      locks.reserve(stripes.size());
+      for (size_t stripe : stripes)
+        locks.emplace_back(segment_locks_[stripe].mutex);
 
       std::vector<PageKeyGroup*> valid;
       valid.reserve(end - begin);
@@ -1438,10 +1463,16 @@ void CCEH::BatchGet(
     std::vector<size_t> retry;
     for (size_t begin = 0; begin < groups.size(); begin += batch_window_) {
       const size_t end = std::min(begin + batch_window_, groups.size());
-      std::vector<std::shared_lock<std::shared_mutex>> locks;
-      locks.reserve(end - begin);
+      std::vector<size_t> stripes;
+      stripes.reserve(end - begin);
       for (size_t i = begin; i < end; ++i)
-        locks.emplace_back(get_segment_lock(groups[i].page_id));
+        stripes.push_back(segment_lock_stripe(groups[i].page_id));
+      std::sort(stripes.begin(), stripes.end());
+      stripes.erase(std::unique(stripes.begin(), stripes.end()), stripes.end());
+      std::vector<std::shared_lock<std::shared_mutex>> locks;
+      locks.reserve(stripes.size());
+      for (size_t stripe : stripes)
+        locks.emplace_back(segment_locks_[stripe].mutex);
 
       std::vector<PageKeyGroup*> valid;
       valid.reserve(end - begin);
@@ -1495,4 +1526,140 @@ void CCEH::BatchGet(
 
   for (size_t index : pending)
     Get(keys[static_cast<int>(index)], pointers[index], tid);
+}
+
+void CCEH::BatchDelete(base::ConstArray<Key_t> keys,
+                       DeleteStatus* statuses,
+                       Value_t* old_values,
+                       unsigned /*tid*/) {
+  const size_t key_count = static_cast<size_t>(keys.Size());
+  if (key_count == 0)
+    return;
+
+  std::vector<size_t> pending(key_count);
+  for (size_t i = 0; i < key_count; ++i)
+    pending[i] = i;
+
+  ExponentialBackoff backoff;
+  for (int attempt = 0; attempt < kMaxBatchRetries && !pending.empty();
+       ++attempt) {
+    std::unordered_map<PageID_t, std::vector<size_t>> group_map;
+    std::vector<size_t> unresolved;
+    {
+      std::shared_lock<std::shared_mutex> dir_rd_lock(dir_mutex);
+      for (size_t index : pending) {
+        size_t x     = 0;
+        size_t depth = 0;
+        const PageID_t page_id =
+            lookupSegmentLocked(keys[static_cast<int>(index)], x, depth);
+        if (page_id == INVALID_PAGE || page_id == 0)
+          unresolved.push_back(index);
+        else
+          group_map[page_id].push_back(index);
+      }
+    }
+
+    std::vector<PageKeyGroup> groups;
+    groups.reserve(group_map.size());
+    for (auto& entry : group_map)
+      groups.push_back({entry.first, std::move(entry.second)});
+    std::sort(groups.begin(),
+              groups.end(),
+              [](const PageKeyGroup& lhs, const PageKeyGroup& rhs) {
+                return lhs.page_id < rhs.page_id;
+              });
+
+    std::vector<size_t> retry;
+    for (size_t begin = 0; begin < groups.size(); begin += batch_window_) {
+      const size_t end = std::min(begin + batch_window_, groups.size());
+      std::vector<size_t> stripes;
+      stripes.reserve(end - begin);
+      for (size_t i = begin; i < end; ++i)
+        stripes.push_back(segment_lock_stripe(groups[i].page_id));
+      std::sort(stripes.begin(), stripes.end());
+      stripes.erase(std::unique(stripes.begin(), stripes.end()), stripes.end());
+      std::vector<std::unique_lock<std::shared_mutex>> locks;
+      locks.reserve(stripes.size());
+      for (size_t stripe : stripes)
+        locks.emplace_back(segment_locks_[stripe].mutex);
+
+      std::vector<PageKeyGroup*> valid;
+      valid.reserve(end - begin);
+      {
+        std::shared_lock<std::shared_mutex> dir_rd_lock(dir_mutex);
+        for (size_t i = begin; i < end; ++i) {
+          std::vector<size_t> keep;
+          keep.reserve(groups[i].key_indices.size());
+          for (size_t index : groups[i].key_indices) {
+            size_t x     = 0;
+            size_t depth = 0;
+            const PageID_t current =
+                lookupSegmentLocked(keys[static_cast<int>(index)], x, depth);
+            if (current == groups[i].page_id)
+              keep.push_back(index);
+            else
+              retry.push_back(index);
+          }
+          groups[i].key_indices.swap(keep);
+          if (!groups[i].key_indices.empty())
+            valid.push_back(&groups[i]);
+        }
+      }
+
+      if (!valid.empty()) {
+        ScopedIoBuffer buffer(io_backend.get(), valid.size());
+        std::vector<IOEntry> reads;
+        reads.reserve(valid.size());
+        for (size_t i = 0; i < valid.size(); ++i)
+          reads.push_back({valid[i]->page_id, buffer.page(i), 1});
+        io_backend->BatchReadPages(reads);
+
+        std::vector<IOEntry> writes;
+        writes.reserve(valid.size());
+        for (size_t i = 0; i < valid.size(); ++i) {
+          auto* segment = (Segment*)buffer.page(i);
+          bool dirty    = false;
+          for (size_t index : valid[i]->key_indices) {
+            size_t loc = 0;
+            if (!FindSegmentSlot(
+                    segment, keys[static_cast<int>(index)], &loc)) {
+              if (statuses != nullptr)
+                statuses[index] = DeleteStatus::kNotFound;
+              if (old_values != nullptr)
+                old_values[index] = NONE;
+              continue;
+            }
+            if (old_values != nullptr)
+              old_values[index] = segment->bucket[loc].value;
+            if (statuses != nullptr)
+              statuses[index] = DeleteStatus::kDeleted;
+            segment->bucket[loc].value = NONE;
+            std::atomic_thread_fence(std::memory_order_release);
+            segment->bucket[loc].key = INVALID;
+            dirty                    = true;
+          }
+          if (dirty)
+            writes.push_back({valid[i]->page_id, buffer.page(i), 1});
+        }
+        if (!writes.empty())
+          io_backend->BatchWritePages(writes);
+      }
+      locks.clear();
+    }
+
+    pending.swap(retry);
+    pending.insert(pending.end(), unresolved.begin(), unresolved.end());
+    if (!pending.empty())
+      backoff.wait();
+  }
+
+  for (size_t index : pending) {
+    Key_t key        = keys[static_cast<int>(index)];
+    Value_t old_val  = NONE;
+    DeleteStatus res = Delete(key, old_values != nullptr ? &old_val : nullptr);
+    if (statuses != nullptr)
+      statuses[index] = res;
+    if (old_values != nullptr)
+      old_values[index] = old_val;
+  }
 }

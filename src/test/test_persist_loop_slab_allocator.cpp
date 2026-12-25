@@ -239,4 +239,29 @@ TEST_F(PersistLoopSlabBitmapTest, MixedSizesMatchOccupiedRangeModel) {
   EXPECT_EQ(allocator->total_used(), 0);
 }
 
+TEST(PersistMemoryPoolTest, ReturnsNullOnOversizeAndExhaustion) {
+  const std::string path =
+      "/tmp/test_persist_memory_pool_oom_" + std::to_string(getpid());
+  base::file_util::Delete(path, false);
+  {
+    base::PersistMemoryPool<false> pool(
+        path, 2 * 1024 * 1024, std::vector<int>{8 + 1024});
+    EXPECT_EQ(pool.New(-1), nullptr);
+    EXPECT_EQ(pool.New(2048), nullptr);
+
+    std::vector<char*> ptrs;
+    char* p = nullptr;
+    while ((p = pool.New(1024)) != nullptr) {
+      ptrs.push_back(p);
+    }
+    EXPECT_FALSE(ptrs.empty());
+    EXPECT_EQ(pool.New(1024), nullptr);
+    for (char* ptr : ptrs) {
+      EXPECT_TRUE(pool.Free(ptr));
+    }
+    EXPECT_EQ(pool.total_malloc(), 0u);
+  }
+  base::file_util::Delete(path, false);
+}
+
 } // namespace

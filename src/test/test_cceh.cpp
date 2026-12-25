@@ -1239,3 +1239,79 @@ TEST_F(CCEHTest, DirectoryExpansionPersistsAcrossRecoveryAndBatchPutWithOld) {
 
   std::filesystem::remove(path);
 }
+
+TEST_F(CCEHTest, BatchDeleteRemovesExistingAndReportsMissing) {
+  const std::string path = UniqueTestFilePath("batch_delete");
+  std::filesystem::remove(path);
+  {
+    CCEH cceh(MakeConfig(path, /*recover=*/false));
+    constexpr size_t kNumKeys = 1024;
+    std::vector<Key_t> keys(kNumKeys);
+    std::vector<Value_t> values(kNumKeys);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+      keys[i]   = 50000 + i;
+      values[i] = 7000 + i;
+    }
+    cceh.BatchPut(
+        base::ConstArray<Key_t>(keys.data(), keys.size()), values.data(), 0);
+
+    std::vector<Key_t> del_keys;
+    std::vector<Value_t> expected_old;
+    std::vector<DeleteStatus> expected_status;
+    for (size_t i = 0; i < kNumKeys; i += 2) {
+      del_keys.push_back(keys[i]);
+      expected_old.push_back(values[i]);
+      expected_status.push_back(DeleteStatus::kDeleted);
+    }
+    del_keys.push_back(99999999ULL);
+    expected_old.push_back(NONE);
+    expected_status.push_back(DeleteStatus::kNotFound);
+
+    std::vector<DeleteStatus> statuses(
+        del_keys.size(), DeleteStatus::kNotFound);
+    std::vector<Value_t> old_values(del_keys.size(), 0xbadULL);
+    cceh.BatchDelete(base::ConstArray<Key_t>(del_keys.data(), del_keys.size()),
+                     statuses.data(),
+                     old_values.data(),
+                     0);
+
+    for (size_t i = 0; i < del_keys.size(); ++i) {
+      EXPECT_EQ(statuses[i], expected_status[i]) << "idx=" << i;
+      EXPECT_EQ(old_values[i], expected_old[i]) << "idx=" << i;
+    }
+    for (size_t i = 0; i < kNumKeys; ++i) {
+      Value_t got = 0xbadULL;
+      cceh.Get(keys[i], got, 0);
+      if (i % 2 == 0) {
+        EXPECT_EQ(got, NONE) << "deleted key still visible: " << keys[i];
+      } else {
+        EXPECT_EQ(got, values[i]) << "kept key mismatch: " << keys[i];
+      }
+    }
+  }
+  std::filesystem::remove(path);
+}
+
+TEST_F(CCEHTest, SegmentSplitCuckooDoesNotDropKeys) {
+  const std::string path = UniqueTestFilePath("split_cuckoo");
+  std::filesystem::remove(path);
+  {
+    CCEH cceh(MakeConfig(path, /*recover=*/false));
+    constexpr size_t kNumKeys = 8192;
+    std::vector<Key_t> keys(kNumKeys);
+    std::vector<Value_t> values(kNumKeys);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+      keys[i]   = 1 + i * 3;
+      values[i] = 20000 + i;
+    }
+    cceh.BatchPut(
+        base::ConstArray<Key_t>(keys.data(), keys.size()), values.data(), 0);
+    std::vector<Value_t> got(kNumKeys, NONE);
+    cceh.BatchGet(
+        base::ConstArray<Key_t>(keys.data(), keys.size()), got.data(), 0);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+      EXPECT_EQ(got[i], values[i]) << "key lost or corrupted at idx=" << i;
+    }
+  }
+  std::filesystem::remove(path);
+}

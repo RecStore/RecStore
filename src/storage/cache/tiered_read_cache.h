@@ -61,7 +61,6 @@ public:
         promote_min_misses_(std::max<uint32_t>(1, promote_min_misses)) {
     for (Shard& shard : shards_) {
       shard.admission.assign(kAdmissionSlots, AdmissionSlot{});
-      shard.barriers.assign(kBarrierSlots, BarrierSlot{});
     }
   }
 
@@ -111,8 +110,7 @@ public:
     }
     Shard& shard = ShardOf(key);
     std::lock_guard<std::mutex> lock(shard.mutex);
-    const BarrierSlot& barrier_slot = BarrierSlotOf(shard, key);
-    if (barrier_slot.key != key || barrier_slot.seq != barrier) {
+    if (barrier != shard.write_epoch) {
       ++shard.stale_promotions;
       return;
     }
@@ -269,11 +267,6 @@ private:
     uint32_t count = 0;
   };
 
-  struct BarrierSlot {
-    uint64_t key = 0;
-    uint64_t seq = 0;
-  };
-
   struct alignas(64) Shard {
     mutable std::mutex mutex;
     std::list<uint64_t> order;
@@ -282,13 +275,13 @@ private:
     // allocation on the miss path. Collisions overwrite, which only costs
     // accuracy for keys that would not have repeated anyway.
     std::vector<AdmissionSlot> admission;
-    // Direct-mapped write tokens for promotion, same trade-off as `admission`:
-    // a collision only causes a missed promotion (conservative), never a stale
-    // one, because every assignment takes a fresh monotonically increasing seq.
-    std::vector<BarrierSlot> barriers;
+    // Monotonic per-shard epoch bumped only on writes and invalidations. Using
+    // an epoch instead of a fixed-size barrier table eliminates read-read
+    // self-conflicts on large miss batches while staying conservative against
+    // concurrent writes.
+    uint64_t write_epoch       = 0;
     uint64_t bytes             = 0;
     uint64_t entries           = 0;
-    uint64_t next_barrier      = 0;
     uint64_t hits              = 0;
     uint64_t misses            = 0;
     uint64_t promotions        = 0;
@@ -307,11 +300,6 @@ private:
     return shard.admission[stride % shard.admission.size()];
   }
 
-  BarrierSlot& BarrierSlotOf(Shard& shard, uint64_t key) {
-    const size_t stride = (key * 0x9E3779B97F4A7C15ULL) >> 32;
-    return shard.barriers[stride % shard.barriers.size()];
-  }
-
   uint64_t Sum(uint64_t Shard::*field) const {
     uint64_t total = 0;
     for (const Shard& shard : shards_) {
@@ -321,21 +309,12 @@ private:
     return total;
   }
 
-  uint64_t WriteBarrierLocked(Shard& shard, uint64_t key) {
-    BarrierSlot& slot = BarrierSlotOf(shard, key);
-    if (slot.key != key) {
-      // Keys always use the same shard; a fresh shard sequence prevents ABA
-      // when unrelated keys collide in the fixed-size token table.
-      slot.key = key;
-      slot.seq = ++shard.next_barrier;
-    }
-    return slot.seq;
+  uint64_t WriteBarrierLocked(Shard& shard, uint64_t /*key*/) {
+    return shard.write_epoch;
   }
 
-  void BumpBarrierLocked(Shard& shard, uint64_t key) {
-    BarrierSlot& slot = BarrierSlotOf(shard, key);
-    slot.key          = key;
-    slot.seq          = ++shard.next_barrier;
+  void BumpBarrierLocked(Shard& shard, uint64_t /*key*/) {
+    ++shard.write_epoch;
   }
 
   // Evicts this shard's LRU entries until it fits its share of the budget.
@@ -363,8 +342,6 @@ private:
   // number of entries a shard can hold, so a resident value's history is rarely
   // overwritten by a colliding key.
   static constexpr size_t kAdmissionSlots = 1024;
-  // Same sizing rule for the promotion write barriers.
-  static constexpr size_t kBarrierSlots = 1024;
 
   DramValueStore* store_;
   std::vector<Shard> shards_;

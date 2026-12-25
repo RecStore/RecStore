@@ -5609,3 +5609,64 @@ TEST_F(StaticLayoutValueTest,
   EXPECT_FALSE(failed.load());
   EXPECT_EQ(TieredField(store.ExtraResultFields(), "tiered_clock_failures"), 0);
 }
+
+TEST_F(StaticLayoutValueTest, TieredReadCacheLargeBatchNoSelfConflict) {
+  auto config = Config(Save(Bandana()), "bandana");
+  config.json_config_["value"]["dram_allocator"] = {
+      {"type", "PERSIST_LOOP_SLAB"},
+      {"capacity_bytes", 16 * 1024 * 1024},
+      {"path", (root_ / "tiered-cache-epoch-dram").string()}};
+  DramValueStore dram(config);
+  constexpr size_t kValueBytes = 64;
+  constexpr size_t kBatchSize  = 4096;
+  // Single shard so all keys share the same epoch; with the old 1024-slot
+  // barrier table a 4K batch collided ~98% of the time.
+  TieredReadCache cache(&dram, 1, 8 * 1024 * 1024, UINT64_MAX, nullptr, 1);
+
+  std::vector<uint64_t> barriers(kBatchSize, 0);
+  std::vector<char> buf(kValueBytes, 0);
+  for (size_t i = 0; i < kBatchSize; ++i) {
+    size_t copied = 0;
+    EXPECT_FALSE(
+        cache.CopyOut(i + 1, buf.data(), buf.size(), &copied, &barriers[i]));
+  }
+  const std::string payload(kValueBytes, 'x');
+  for (size_t i = 0; i < kBatchSize; ++i) {
+    cache.Promote(i + 1, payload.data(), payload.size(), barriers[i]);
+  }
+  EXPECT_EQ(cache.StalePromotions(), 0u);
+  EXPECT_EQ(cache.Promotions(), kBatchSize);
+
+  // A write bumps the shard epoch and rejects a stale pre-write barrier.
+  const uint64_t stale_barrier = cache.WriteBarrier(1);
+  cache.Invalidate(2);
+  cache.Promote(1, payload.data(), payload.size(), stale_barrier);
+  EXPECT_EQ(cache.StalePromotions(), 1u);
+}
+
+TEST_F(StaticLayoutValueTest, TieredClockReaderExitUnregistersAndKeepsStats) {
+  auto config = Config(Save(Bandana()), "bandana");
+  config.json_config_["value"]["dram_allocator"] = {
+      {"type", "PERSIST_LOOP_SLAB"},
+      {"capacity_bytes", 1 * 1024 * 1024},
+      {"path", (root_ / "clock-reader-exit-dram").string()}};
+  DramValueStore dram(config);
+  CountingStaticValueStore ssd(config);
+  TieredClockValueStore store(&dram, &ssd, 512, 1, 1);
+
+  const std::string value(4, 'z');
+  const uint64_t handle = store.AllocAndWrite(1, value.data(), value.size());
+
+  constexpr int kThreads = 16;
+  for (int i = 0; i < kThreads; ++i) {
+    std::thread reader([&]() {
+      std::string out(4, 0);
+      store.Read(handle, out.data(), out.size());
+    });
+    reader.join();
+  }
+  const std::string fields = store.ExtraResultFields();
+  EXPECT_GE(TieredField(fields, "tiered_clock_hits") +
+                TieredField(fields, "tiered_clock_misses"),
+            static_cast<uint64_t>(kThreads));
+}
