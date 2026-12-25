@@ -16,10 +16,16 @@
 #pragma once
 #include "nv_util.h"
 
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <vector>
-#include <functional>
 
 namespace gpu_cache {
 
@@ -50,79 +56,110 @@ class HashBlock {
 template <typename vec_type>
 class H2HCopy {
  public:
-  H2HCopy(int num_threads) : num_threads_(num_threads), working_(num_threads) {
+  H2HCopy(int num_threads) : num_threads_(num_threads) {
     for (int i = 0; i < num_threads_; i++) {
-      threads_.emplace_back(
-          [&](int idx) {
-            while (!terminate_) {
-              if (working_[idx].load(std::memory_order_relaxed)) {
-                working_[idx].store(false, std::memory_order_relaxed);
-                if (num_keys_ == 0) continue;
-                size_t num_keys_this_thread = (num_keys_ - 1) / num_threads_ + 1;
-                size_t begin = idx * num_keys_this_thread;
-                if (idx == num_threads_ - 1) {
-                  num_keys_this_thread = num_keys_ - num_keys_this_thread * idx;
-                }
-                size_t end = begin + num_keys_this_thread;
-
-                for (size_t i = begin; i < end; i++) {
-                  size_t idx_vec = get_index_(i);
-                  if (idx_vec == std::numeric_limits<size_t>::max()) {
-                    continue;
-                  }
-                  memcpy(dst_data_ptr_ + i * vec_size_, src_data_ptr_ + idx_vec * vec_size_,
-                         sizeof(vec_type) * vec_size_);
-                }
-                num_finished_workers_++;
-              }
-            }
-            std::this_thread::sleep_for(std::chrono::microseconds(1));
-          },
-          i);
-    }
-  };
-
-  void copy(vec_type* dst_data_ptr, vec_type* src_data_ptr, size_t num_keys, int vec_size,
-            std::function<size_t(size_t)> get_index_func) {
-    std::lock_guard<std::mutex> guard(submit_mutex_);
-    dst_data_ptr_ = dst_data_ptr;
-    src_data_ptr_ = src_data_ptr;
-    get_index_ = get_index_func;
-    num_keys_ = num_keys;
-    vec_size_ = vec_size;
-    num_finished_workers_.store(0, std::memory_order_acquire);
-
-    for (auto& working : working_) {
-      working.store(true, std::memory_order_relaxed);
-    }
-
-    while (num_finished_workers_ != num_threads_) {
-      continue;
+      threads_.emplace_back([this, i]() { WorkerLoop(i); });
     }
   }
 
+  void copy(vec_type* dst_data_ptr, vec_type* src_data_ptr, size_t num_keys, int vec_size,
+            std::function<size_t(size_t)> get_index_func) {
+    if (num_keys == 0 || num_threads_ <= 0) {
+      return;
+    }
+    std::lock_guard<std::mutex> guard(submit_mutex_);
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      dst_data_ptr_ = dst_data_ptr;
+      src_data_ptr_ = src_data_ptr;
+      get_index_ = std::move(get_index_func);
+      num_keys_ = num_keys;
+      vec_size_ = vec_size;
+      num_finished_workers_ = 0;
+      ++job_id_;
+    }
+    work_cv_.notify_all();
+
+    std::unique_lock<std::mutex> lock(state_mutex_);
+    done_cv_.wait(lock, [this]() { return num_finished_workers_ == num_threads_; });
+  }
+
   ~H2HCopy() {
-    terminate_ = true;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      terminate_ = true;
+    }
+    work_cv_.notify_all();
     for (auto& t : threads_) {
-      t.join();
+      if (t.joinable()) {
+        t.join();
+      }
     }
   }
 
  private:
-  vec_type* src_data_ptr_;
-  vec_type* dst_data_ptr_;
+  void WorkerLoop(int idx) {
+    uint64_t seen_job = 0;
+    while (true) {
+      vec_type* dst_data_ptr = nullptr;
+      vec_type* src_data_ptr = nullptr;
+      std::function<size_t(size_t)> get_index;
+      size_t num_keys = 0;
+      int vec_size = 0;
+      {
+        std::unique_lock<std::mutex> lock(state_mutex_);
+        work_cv_.wait(lock, [this, seen_job]() { return terminate_ || job_id_ != seen_job; });
+        if (terminate_) {
+          return;
+        }
+        seen_job = job_id_;
+        dst_data_ptr = dst_data_ptr_;
+        src_data_ptr = src_data_ptr_;
+        get_index = get_index_;
+        num_keys = num_keys_;
+        vec_size = vec_size_;
+      }
+
+      if (num_keys > 0) {
+        size_t chunk = (num_keys - 1) / static_cast<size_t>(num_threads_) + 1;
+        size_t begin = static_cast<size_t>(idx) * chunk;
+        size_t end = std::min(begin + chunk, num_keys);
+        for (size_t i = begin; i < end; i++) {
+          size_t idx_vec = get_index(i);
+          if (idx_vec == std::numeric_limits<size_t>::max()) {
+            continue;
+          }
+          std::memcpy(dst_data_ptr + i * vec_size, src_data_ptr + idx_vec * vec_size,
+                      sizeof(vec_type) * static_cast<size_t>(vec_size));
+        }
+      }
+
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (++num_finished_workers_ == num_threads_) {
+          done_cv_.notify_one();
+        }
+      }
+    }
+  }
+
+  vec_type* src_data_ptr_{nullptr};
+  vec_type* dst_data_ptr_{nullptr};
 
   std::function<size_t(size_t)> get_index_;
 
-  size_t num_keys_;
-  int vec_size_;
+  size_t num_keys_{0};
+  int vec_size_{0};
 
   std::mutex submit_mutex_;
+  std::mutex state_mutex_;
+  std::condition_variable work_cv_;
+  std::condition_variable done_cv_;
   const int num_threads_;
   std::vector<std::thread> threads_;
-  std::vector<std::atomic<bool>> working_;
-  volatile bool terminate_{false};
-  std::atomic<int> num_finished_workers_{0};
+  uint64_t job_id_{0};
+  bool terminate_{false};
+  int num_finished_workers_{0};
 };
 
 template <typename key_type, typename index_type, typename vec_type = float>

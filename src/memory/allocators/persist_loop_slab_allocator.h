@@ -6,6 +6,7 @@
 #include <deque>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -347,17 +348,29 @@ public:
   bool Valid() const { return true; }
 
   char* New(int memory_size) override {
+    if (memory_size < 0 ||
+        memory_size > std::numeric_limits<int>::max() - kMetaDataSize) {
+      return nullptr;
+    }
     if (PERFECT_FIT_MOD) {
-#ifdef DEBUG
-      CHECK(allocated_slab_sizes_.find(memory_size) !=
-            allocated_slab_sizes_.end());
-#endif
+      if (allocated_slab_sizes_.find(memory_size) ==
+          allocated_slab_sizes_.end()) {
+        return nullptr;
+      }
       return NewInternal(memory_size);
     } else {
       auto iter =
           allocated_slab_sizes_.lower_bound(kMetaDataSize + memory_size);
-      CHECK(iter != allocated_slab_sizes_.end());
-      char* ptr  = NewInternal(*iter);
+      if (iter == allocated_slab_sizes_.end()) {
+        RECSTORE_LOG_EVERY_MS(WARNING, 5000)
+            << "PersistMemoryPool: request exceeds max slab class, size="
+            << memory_size;
+        return nullptr;
+      }
+      char* ptr = NewInternal(*iter);
+      if (ptr == nullptr) {
+        return nullptr;
+      }
       *(int*)ptr = memory_size;
       return ptr + kMetaDataSize;
     }
@@ -392,8 +405,9 @@ public:
         return_ptr = chunk->Malloc();
         goto final;
       }
-      LOG(FATAL) << fmt::format(
+      RECSTORE_LOG_EVERY_MS(WARNING, 5000) << fmt::format(
           "Persist Memory Pool OOM, total_malloc={}", total_malloc_.load());
+      return nullptr;
     }
   final:
     CHECK(return_ptr);

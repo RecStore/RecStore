@@ -32,6 +32,14 @@ constexpr int set_size = 4;
 constexpr int block_size = 256;
 
 template <typename key_type>
+__global__ void fill_keys_kernel(key_type* keys, const size_t capacity, const key_type value) {
+  size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < capacity) {
+    keys[idx] = value;
+  }
+}
+
+template <typename key_type>
 __host__ __device__ key_type hash(key_type key) {
   return key;
 }
@@ -125,7 +133,7 @@ __global__ void hash_query_kernel(const key_type* query_keys, const int num_keys
                                   const key_type* keys, const size_t num_sets,
                                   const int max_set_size, index_type* output_indices,
                                   key_type* missing_keys, int* missing_positions,
-                                  int* missing_count) {
+                                  int* missing_count, const size_t base_offset) {
   __shared__ key_type s_missing_keys[block_size];
   __shared__ key_type s_missing_positions[block_size];
   __shared__ int s_missing_count;
@@ -167,7 +175,7 @@ __global__ void hash_query_kernel(const key_type* query_keys, const int num_keys
       if (tile.thread_rank() == 0) {
         int s_count = atomicAdd(&s_missing_count, 1);
         s_missing_keys[s_count] = current_query_key;
-        s_missing_positions[s_count] = current_idx;
+        s_missing_positions[s_count] = static_cast<int>(base_offset + current_idx);
       }
     }
   }
@@ -319,6 +327,9 @@ template <typename key_type, typename index_type, typename vec_type>
 void UvmTable<key_type, index_type, vec_type>::add(const key_type* h_keys,
                                                    const vec_type* h_vectors,
                                                    const size_t num_keys) {
+  if (num_keys == 0) {
+    return;
+  }
   std::vector<key_type> h_missing_keys;
   size_t num_batches = (num_keys - 1) / max_batch_size_ + 1;
   for (size_t i = 0; i < num_batches; i++) {
@@ -422,6 +433,9 @@ template <typename key_type, typename index_type, typename vec_type>
 void UvmTable<key_type, index_type, vec_type>::query(const key_type* d_keys, const int num_keys,
                                                      vec_type* d_vectors, cudaStream_t stream) {
   if (!num_keys) return;
+  if (num_keys < 0 || num_keys > max_batch_size_) {
+    throw std::invalid_argument("UvmTable::query num_keys out of range");
+  }
   CUDA_CHECK(cudaEventRecord(query_event_, stream));
   CUDA_CHECK(cudaStreamWaitEvent(query_stream_, query_event_));
 
@@ -431,6 +445,7 @@ void UvmTable<key_type, index_type, vec_type>::query(const key_type* d_keys, con
 
   CUDA_CHECK(cudaEventRecord(query_event_, query_stream_));
   CUDA_CHECK(cudaStreamWaitEvent(cpy_streams_[0], query_event_));
+  CUDA_CHECK(cudaStreamWaitEvent(cpy_streams_[1], query_event_));
 
   int num_missing_keys;
   CUDA_CHECK(cudaMemcpyAsync(&num_missing_keys, d_missing_count_, sizeof(*d_missing_count_),
@@ -500,31 +515,33 @@ template <typename key_type, typename index_type, typename vec_type>
 void UvmTable<key_type, index_type, vec_type>::clear(cudaStream_t stream) {
   device_table_.clear(stream);
   host_table_.clear(stream);
+  h_final_missing_items_.clear();
+  h_vectors_.resize(host_table_.capacity * vec_size_);
 }
 
 template <typename key_type, typename index_type, typename vec_type>
 UvmTable<key_type, index_type, vec_type>::~UvmTable() {
-  CUDA_CHECK(cudaFree(d_keys_buffer_));
-  CUDA_CHECK(cudaFree(d_vectors_buffer_));
-  CUDA_CHECK(cudaFree(d_vectors_));
+  nv::check_teardown(cudaFree(d_keys_buffer_), "cudaFree(d_keys_buffer_)");
+  nv::check_teardown(cudaFree(d_vectors_buffer_), "cudaFree(d_vectors_buffer_)");
+  nv::check_teardown(cudaFree(d_vectors_), "cudaFree(d_vectors_)");
 
-  CUDA_CHECK(cudaFree(d_output_indices_));
-  CUDA_CHECK(cudaFree(d_output_host_indices_));
-  CUDA_CHECK(cudaFreeHost(h_output_host_indices_));
+  nv::check_teardown(cudaFree(d_output_indices_), "cudaFree(d_output_indices_)");
+  nv::check_teardown(cudaFree(d_output_host_indices_), "cudaFree(d_output_host_indices_)");
+  nv::check_teardown(cudaFreeHost(h_output_host_indices_), "cudaFreeHost(h_output_host_indices_)");
 
-  CUDA_CHECK(cudaFree(d_missing_keys_));
-  CUDA_CHECK(cudaFree(d_missing_positions_));
-  CUDA_CHECK(cudaFree(d_missing_count_));
-  CUDA_CHECK(cudaFreeHost(h_missing_keys_));
+  nv::check_teardown(cudaFree(d_missing_keys_), "cudaFree(d_missing_keys_)");
+  nv::check_teardown(cudaFree(d_missing_positions_), "cudaFree(d_missing_positions_)");
+  nv::check_teardown(cudaFree(d_missing_count_), "cudaFree(d_missing_count_)");
+  nv::check_teardown(cudaFreeHost(h_missing_keys_), "cudaFreeHost(h_missing_keys_)");
 
-  CUDA_CHECK(cudaStreamDestroy(query_stream_));
-  CUDA_CHECK(cudaEventDestroy(query_event_));
+  nv::check_teardown(cudaStreamDestroy(query_stream_), "cudaStreamDestroy(query_stream_)");
+  nv::check_teardown(cudaEventDestroy(query_event_), "cudaEventDestroy(query_event_)");
 
   for (int i = 0; i < num_buffers_; i++) {
-    CUDA_CHECK(cudaFreeHost(h_cpy_buffers_[i]));
-    CUDA_CHECK(cudaFree(d_cpy_buffers_[i]));
-    CUDA_CHECK(cudaStreamDestroy(cpy_streams_[i]));
-    CUDA_CHECK(cudaEventDestroy(cpy_events_[i]));
+    nv::check_teardown(cudaFreeHost(h_cpy_buffers_[i]), "cudaFreeHost(h_cpy_buffers_)");
+    nv::check_teardown(cudaFree(d_cpy_buffers_[i]), "cudaFree(d_cpy_buffers_)");
+    nv::check_teardown(cudaStreamDestroy(cpy_streams_[i]), "cudaStreamDestroy(cpy_streams_)");
+    nv::check_teardown(cudaEventDestroy(cpy_events_[i]), "cudaEventDestroy(cpy_events_)");
   }
 }
 
@@ -540,12 +557,15 @@ HashBlock<key_type, index_type>::HashBlock(size_t expected_capacity, int set_siz
   CUDA_CHECK(cudaMalloc(&keys, sizeof(*keys) * capacity));
   CUDA_CHECK(cudaMalloc(&set_sizes_, sizeof(*set_sizes_) * num_sets));
   CUDA_CHECK(cudaMemset(set_sizes_, 0, sizeof(*set_sizes_) * num_sets));
+  fill_keys_kernel<<<(capacity - 1) / block_size + 1, block_size>>>(
+      keys, capacity, std::numeric_limits<key_type>::max());
+  CUDA_CHECK(cudaGetLastError());
 }
 
 template <typename key_type, typename index_type>
 HashBlock<key_type, index_type>::~HashBlock() {
-  CUDA_CHECK(cudaFree(keys));
-  CUDA_CHECK(cudaFree(set_sizes_));
+  nv::check_teardown(cudaFree(keys), "cudaFree(HashBlock::keys)");
+  nv::check_teardown(cudaFree(set_sizes_), "cudaFree(HashBlock::set_sizes_)");
 }
 
 template <typename key_type, typename index_type>
@@ -559,9 +579,10 @@ void HashBlock<key_type, index_type>::query(const key_type* query_keys, const si
   size_t num_batches = (num_keys - 1) / batch_size_ + 1;
   for (size_t i = 0; i < num_batches; i++) {
     size_t this_batch_size = i != num_batches - 1 ? batch_size_ : num_keys - i * batch_size_;
+    const size_t offset = i * static_cast<size_t>(batch_size_);
     hash_query_kernel<<<(this_batch_size - 1) / block_size + 1, block_size, 0, stream>>>(
-        query_keys, this_batch_size, keys, num_sets, max_set_size_, output_indices, missing_keys,
-        missing_positions, num_missing_keys);
+        query_keys + offset, this_batch_size, keys, num_sets, max_set_size_,
+        output_indices + offset, missing_keys, missing_positions, num_missing_keys, offset);
   }
 }
 
@@ -582,15 +603,19 @@ void HashBlock<key_type, index_type>::add(const key_type* new_keys, const size_t
   size_t num_batches = (num_keys - 1) / batch_size_ + 1;
   for (size_t i = 0; i < num_batches; i++) {
     size_t this_batch_size = i != num_batches - 1 ? batch_size_ : num_keys - i * batch_size_;
+    const size_t offset = i * static_cast<size_t>(batch_size_);
     hash_add_kernel<<<(this_batch_size - 1) / block_size + 1, block_size, 0, stream>>>(
-        new_keys + i * this_batch_size, this_batch_size, keys, num_sets, set_sizes_, max_set_size_,
-        missing_keys, num_missing_keys);
+        new_keys + offset, this_batch_size, keys, num_sets, set_sizes_, max_set_size_, missing_keys,
+        num_missing_keys);
   }
 }
 
 template <typename key_type, typename index_type>
 void HashBlock<key_type, index_type>::clear(cudaStream_t stream) {
   CUDA_CHECK(cudaMemsetAsync(set_sizes_, 0, sizeof(*set_sizes_) * num_sets, stream));
+  fill_keys_kernel<<<(capacity - 1) / block_size + 1, block_size, 0, stream>>>(
+      keys, capacity, std::numeric_limits<key_type>::max());
+  CUDA_CHECK(cudaGetLastError());
 }
 
 template class HashBlock<int, size_t>;

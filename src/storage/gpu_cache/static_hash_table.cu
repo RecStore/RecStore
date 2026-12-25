@@ -346,9 +346,9 @@ void StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::clear
 template <typename key_type, typename value_type, unsigned int tile_size, unsigned int group_size,
           typename hasher>
 StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::~StaticHashTable() {
-  CUDA_CHECK(cudaFree(table_keys_));
-  CUDA_CHECK(cudaFree(table_indices_));
-  CUDA_CHECK(cudaFree(table_values_));
+  nv::check_teardown(cudaFree(table_keys_), "cudaFree(StaticHashTable::table_keys_)");
+  nv::check_teardown(cudaFree(table_indices_), "cudaFree(StaticHashTable::table_indices_)");
+  nv::check_teardown(cudaFree(table_values_), "cudaFree(StaticHashTable::table_values_)");
 }
 
 template <typename key_type, typename value_type, unsigned int tile_size, unsigned int group_size,
