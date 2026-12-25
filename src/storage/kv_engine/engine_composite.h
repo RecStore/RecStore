@@ -586,13 +586,15 @@ public:
         const size_t expected = batch_expected[i];
         const auto& result    = batch_results[i];
         const size_t bytes    = expected != 0 ? expected : row_bytes;
-        const bool size_ok    = expected != 0 ? result.data.size() >= expected
-                                              : result.data.size() == row_bytes;
+        const bool size_ok =
+            expected != 0
+                ? (row_bytes == expected && result.data.size() >= expected)
+                : result.data.size() == row_bytes;
         if (!size_ok) {
           LOG(ERROR) << "KVEngine::BatchGetFlat read size mismatch row=" << row
                      << " key=" << keys[static_cast<int>(row)]
-                     << " expected_bytes=" << bytes
-                     << " actual_bytes=" << result.data.size();
+                     << " expected_bytes=" << bytes << " requested_bytes="
+                     << row_bytes << " actual_bytes=" << result.data.size();
           return false;
         }
         std::memcpy(values + row * embedding_dim, result.data.data(), bytes);

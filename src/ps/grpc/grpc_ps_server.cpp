@@ -470,10 +470,16 @@ private:
     auto before_cache_update_time = std::chrono::high_resolution_clock::now();
 #endif
     try {
-      table_name = request->table_name();
+      table_name          = request->table_name();
+      const auto& payload = request->gradients();
       const ParameterCompressReader* reader =
-          reinterpret_cast<const ParameterCompressReader*>(
-              request->gradients().data());
+          reinterpret_cast<const ParameterCompressReader*>(payload.data());
+      if (!reader->Valid(static_cast<int>(payload.size()))) {
+        LOG(ERROR) << "UpdateParameter invalid payload, size="
+                   << payload.size();
+        return Status(grpc::StatusCode::INVALID_ARGUMENT,
+                      "UpdateParameter invalid payload");
+      }
       size = reader->item_size();
 
 #ifdef ENABLE_PERF_REPORT

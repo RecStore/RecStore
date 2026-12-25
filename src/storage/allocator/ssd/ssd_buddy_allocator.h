@@ -138,7 +138,10 @@ private:
 
   void FreeAtLevel(uint64_t block, int level) {
     while (level + 1 < num_levels_) {
-      const uint64_t buddy = block ^ (uint64_t{1} << level);
+      // Handles are 1-based while buddy pairing is XOR on 0-based block
+      // indices; arithmetic directly on the handle would pair 2 with 3.
+      const uint64_t index = block - 1;
+      const uint64_t buddy = (index ^ (uint64_t{1} << level)) + 1;
       auto it              = free_lists_[level].find(buddy);
       if (it == free_lists_[level].end()) {
         break;

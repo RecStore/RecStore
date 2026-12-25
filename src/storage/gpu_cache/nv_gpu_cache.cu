@@ -15,6 +15,7 @@
  */
 
 #include <cooperative_groups.h>
+#include <stdexcept>
 
 #include "nv_gpu_cache.hpp"
 
@@ -966,6 +967,11 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
     size_t slab_distance = max_slab_distance;
     // Variable to keep the slot distance for slot with min counter within the slab
     size_t slot_distance;
+    // First tombstone seen while probing; it may only be reused after every
+    // remaining slab confirms the key is not resident.
+    bool have_free_slot = false;
+    size_t free_slab    = 0;
+    int free_lane       = -1;
     // Working queue before task started
     const unsigned old_active_mask = active_mask;
 
@@ -977,6 +983,23 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
       // When all the slabs inside a slabset have been searched
       // and no empty slots or target slots are found. Replace with LRU
       if (counter >= set_associativity) {
+        if (have_free_slot) {
+          size_t found_offset =
+              (next_set * set_associativity + free_slab) * warp_size + free_lane;
+          if (lane_idx == (size_t)next_lane) {
+            keys[next_set].set_[free_slab].slab_[free_lane] = key;
+            slot_counter[found_offset] =
+                global_counter->load(cuda::std::memory_order_relaxed);
+          }
+          warp_tile_copy<warp_size>(lane_idx, embedding_vec_size,
+                                    vals + found_offset * embedding_vec_size,
+                                    d_values + next_idx * embedding_vec_size);
+          if (lane_idx == (size_t)next_lane) {
+            active = false;
+          }
+          active_mask = warp_tile.ballot(active);
+          break;
+        }
         if (no_evict) {
           if (lane_idx == (size_t)next_lane) {
             d_success[next_idx] = false;
@@ -1033,14 +1056,29 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
         break;
       }
 
-      // Compare the slab data with empty or deleted key. Deleted slots are
-      // tombstones for query probing, but replace can reuse them.
-      found_lane = __ffs(warp_tile.ballot(read_key == empty_key || read_key == deleted_key)) - 1;
-      if (found_lane >= 0) {
-        size_t found_offset = (next_set * set_associativity + next_slab) * warp_size + found_lane;
+      // Deleted slots are tombstones for query probing. Remember the first
+      // one, but keep probing: an older slab can still hold this key.
+      const int empty_lane =
+          __ffs(warp_tile.ballot(read_key == empty_key)) - 1;
+      if (!have_free_slot) {
+        const int deleted_lane =
+            __ffs(warp_tile.ballot(read_key == deleted_key)) - 1;
+        if (deleted_lane >= 0) {
+          have_free_slot = true;
+          free_slab      = next_slab;
+          free_lane      = deleted_lane;
+        }
+      }
+      if (empty_lane >= 0) {
+        // An empty slot ends the probe sequence (query stops there too), so
+        // the key is absent and the remembered tombstone or this slot is safe.
+        const size_t target_slab = have_free_slot ? free_slab : next_slab;
+        const int target_lane    = have_free_slot ? free_lane : empty_lane;
+        size_t found_offset =
+            (next_set * set_associativity + target_slab) * warp_size + target_lane;
 
         if (lane_idx == (size_t)next_lane) {
-          keys[next_set].set_[next_slab].slab_[found_lane] = key;
+          keys[next_set].set_[target_slab].slab_[target_lane] = key;
           slot_counter[found_offset] = global_counter->load(cuda::std::memory_order_relaxed);
         }
 
@@ -1051,7 +1089,6 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
         if (lane_idx == (size_t)next_lane) {
           active = false;
         }
-
         active_mask = warp_tile.ballot(active);
         break;
       }
@@ -1139,6 +1176,11 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
     size_t slab_distance = max_slab_distance;
     // Variable to keep the slot distance for slot with min counter within the slab
     size_t slot_distance;
+    // First tombstone seen while probing; it may only be reused after every
+    // remaining slab confirms the key is not resident.
+    bool have_free_slot = false;
+    size_t free_slab    = 0;
+    int free_lane       = -1;
     // Working queue before task started
     const unsigned old_active_mask = active_mask;
 
@@ -1150,6 +1192,22 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
       // When all the slabs inside a slabset have been searched
       // and no empty slots or target slots are found. Replace with LRU
       if (counter >= set_associativity) {
+        if (have_free_slot) {
+          size_t found_offset =
+              (next_set * set_associativity + free_slab) * warp_size + free_lane;
+          if (lane_idx == (size_t)next_lane) {
+            ((volatile key_type*)(keys[next_set].set_[free_slab].slab_))[free_lane] = key;
+            slot_counter[found_offset] = atomicAdd(global_counter, 0);
+          }
+          warp_tile_copy<warp_size>(lane_idx, embedding_vec_size,
+                                    (volatile float*)(vals + found_offset * embedding_vec_size),
+                                    (volatile float*)(d_values + next_idx * embedding_vec_size));
+          if (lane_idx == (size_t)next_lane) {
+            active = false;
+          }
+          active_mask = warp_tile.ballot(active);
+          break;
+        }
         if (no_evict) {
           if (lane_idx == (size_t)next_lane) {
             d_success[next_idx] = false;
@@ -1206,14 +1264,29 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
         break;
       }
 
-      // Compare the slab data with empty or deleted key. Deleted slots are
-      // tombstones for query probing, but replace can reuse them.
-      found_lane = __ffs(warp_tile.ballot(read_key == empty_key || read_key == deleted_key)) - 1;
-      if (found_lane >= 0) {
-        size_t found_offset = (next_set * set_associativity + next_slab) * warp_size + found_lane;
+      // Deleted slots are tombstones for query probing. Remember the first
+      // one, but keep probing: an older slab can still hold this key.
+      const int empty_lane =
+          __ffs(warp_tile.ballot(read_key == empty_key)) - 1;
+      if (!have_free_slot) {
+        const int deleted_lane =
+            __ffs(warp_tile.ballot(read_key == deleted_key)) - 1;
+        if (deleted_lane >= 0) {
+          have_free_slot = true;
+          free_slab      = next_slab;
+          free_lane      = deleted_lane;
+        }
+      }
+      if (empty_lane >= 0) {
+        // An empty slot ends the probe sequence (query stops there too), so
+        // the key is absent and the remembered tombstone or this slot is safe.
+        const size_t target_slab = have_free_slot ? free_slab : next_slab;
+        const int target_lane    = have_free_slot ? free_lane : empty_lane;
+        size_t found_offset =
+            (next_set * set_associativity + target_slab) * warp_size + target_lane;
 
         if (lane_idx == (size_t)next_lane) {
-          ((volatile key_type*)(keys[next_set].set_[next_slab].slab_))[found_lane] = key;
+          ((volatile key_type*)(keys[next_set].set_[target_slab].slab_))[target_lane] = key;
           slot_counter[found_offset] = atomicAdd(global_counter, 0);
         }
 
@@ -1224,7 +1297,6 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
         if (lane_idx == (size_t)next_lane) {
           active = false;
         }
-
         active_mask = warp_tile.ballot(active);
         break;
       }
@@ -1964,24 +2036,28 @@ template <typename key_type, typename ref_counter_type, key_type empty_key, int 
           int warp_size, typename set_hasher, typename slab_hasher>
 gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
           slab_hasher>::gpu_cache(const size_t capacity_in_set, const size_t embedding_vec_size)
-    : capacity_in_set_(capacity_in_set), embedding_vec_size_(embedding_vec_size) {
+    : keys_(nullptr),
+      vals_(nullptr),
+      slot_counter_(nullptr),
+      global_counter_(nullptr),
+      dev_(-1),
+      capacity_in_set_(capacity_in_set),
+      num_slot_(0),
+      embedding_vec_size_(embedding_vec_size),
+      set_mutex_(nullptr) {
   // Check parameter
   if (capacity_in_set_ == 0) {
-    printf("Error: Invalid value 0 for capacity_in_set.\n");
-    return;
+    throw std::invalid_argument("Invalid value 0 for capacity_in_set");
   }
   if (embedding_vec_size_ == 0) {
-    printf("Error: Invalid value for embedding_vec_size.\n");
-    return;
+    throw std::invalid_argument("Invalid value for embedding_vec_size");
   }
   if (set_associativity <= 0) {
-    printf("Error: Invalid value for set_associativity.\n");
-    return;
+    throw std::invalid_argument("Invalid value for set_associativity");
   }
   if (warp_size != 1 && warp_size != 2 && warp_size != 4 && warp_size != 8 && warp_size != 16 &&
       warp_size != 32) {
-    printf("Error: Invalid value for warp_size.\n");
-    return;
+    throw std::invalid_argument("Invalid value for warp_size");
   }
 
   // Get the current CUDA dev
@@ -2014,24 +2090,28 @@ template <typename key_type, typename ref_counter_type, key_type empty_key, int 
           int warp_size, typename set_hasher, typename slab_hasher>
 gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
           slab_hasher>::gpu_cache(const size_t capacity_in_set, const size_t embedding_vec_size)
-    : capacity_in_set_(capacity_in_set), embedding_vec_size_(embedding_vec_size) {
+    : keys_(nullptr),
+      vals_(nullptr),
+      slot_counter_(nullptr),
+      global_counter_(nullptr),
+      dev_(-1),
+      capacity_in_set_(capacity_in_set),
+      num_slot_(0),
+      embedding_vec_size_(embedding_vec_size),
+      set_mutex_(nullptr) {
   // Check parameter
   if (capacity_in_set_ == 0) {
-    printf("Error: Invalid value for capacity_in_set.\n");
-    return;
+    throw std::invalid_argument("Invalid value for capacity_in_set");
   }
   if (embedding_vec_size_ == 0) {
-    printf("Error: Invalid value for embedding_vec_size.\n");
-    return;
+    throw std::invalid_argument("Invalid value for embedding_vec_size");
   }
   if (set_associativity <= 0) {
-    printf("Error: Invalid value for set_associativity.\n");
-    return;
+    throw std::invalid_argument("Invalid value for set_associativity");
   }
   if (warp_size != 1 && warp_size != 2 && warp_size != 4 && warp_size != 8 && warp_size != 16 &&
       warp_size != 32) {
-    printf("Error: Invalid value for warp_size.\n");
-    return;
+    throw std::invalid_argument("Invalid value for warp_size");
   }
 
   // Get the current CUDA dev

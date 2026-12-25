@@ -260,13 +260,19 @@ int BRPCParameterClient::GetParameterImpl(
         &controllers[index], requests[index], responses[index], done);
   }
 
-  // Wait for all RPCs to complete
+  // Wait for all RPCs to complete before the stack arena and controllers go
+  // away. The first failure is reported, but every other in-flight call still
+  // has to be joined.
+  int result = 0;
   for (int i = 0; i < request_num; ++i) {
     brpc::Join(controllers[i].call_id());
-    if (controllers[i].Failed()) {
+    if (controllers[i].Failed() && result == 0) {
       LOG(ERROR) << "bRPC GetParameter failed: " << controllers[i].ErrorText();
-      return -1;
+      result = -1;
     }
+  }
+  if (result != 0) {
+    return result;
   }
 
 #ifdef ENABLE_PERF_REPORT
