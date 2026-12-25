@@ -287,16 +287,13 @@ public:
   double p(int quant = 99) {
     assert(quant <= 100 && quant >= 0 && "0 <= quant <= 100");
     std::vector<double> all_durations;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      for (int tid = 0; tid < kShards; tid++) {
-        bool isOverflow = perThreadCounter_[tid].isOverflow_;
-        int index       = perThreadCounter_[tid].index_;
-        int last = isOverflow ? PerThreadCounter::kCounterLen_ - 1 : index;
-        auto& durations = perThreadCounter_[tid].durations_;
-        for (int i = 0; i < last; i++)
-          all_durations.push_back(durations[i]);
-      }
+    for (int tid = 0; tid < kShards; tid++) {
+      bool isOverflow = perThreadCounter_[tid].isOverflow_;
+      int index       = perThreadCounter_[tid].index_;
+      int last        = isOverflow ? PerThreadCounter::kCounterLen_ - 1 : index;
+      auto& durations = perThreadCounter_[tid].durations_;
+      for (int i = 0; i < last; i++)
+        all_durations.push_back(durations[i]);
     }
     if (all_durations.empty()) {
       return 0.0;
