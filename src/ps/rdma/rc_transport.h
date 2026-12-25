@@ -206,7 +206,8 @@ public:
   // scans `qp_index`). Rebuilding requires the lane CQ to carry a single client
   // QP (num_os_clients == 1); otherwise it is skipped, because a shared CQ
   // cannot be drained safely. Returns the number of lanes rebuilt.
-  int PollClientRebuildRequests(int qp_index);
+  int PollClientRebuildRequests(int qp_index,
+                                std::vector<int>* rebuilt_client_ids = nullptr);
   const RcTransportConfig& config() const { return config_; }
 
 private:

@@ -46,8 +46,14 @@ const ParameterCompressReader* ExtractGetResponseReader(
     std::string* payload_storage,
     int* payload_size) {
   if (!cntl.response_attachment().empty()) {
+    const auto& attachment = cntl.response_attachment();
+    if (attachment.backing_block_num() == 1) {
+      const auto block = attachment.backing_block(0);
+      *payload_size    = static_cast<int>(block.size());
+      return reinterpret_cast<const ParameterCompressReader*>(block.data());
+    }
     payload_storage->clear();
-    cntl.response_attachment().copy_to(payload_storage);
+    attachment.copy_to(payload_storage);
     *payload_size = payload_storage->size();
     return reinterpret_cast<const ParameterCompressReader*>(
         payload_storage->data());
@@ -324,6 +330,11 @@ int BRPCParameterClient::GetParameterImpl(
         controllers[i], *response, &payload_storage, &payload_size);
 
     if (payload_size == 0 || parameters == nullptr) {
+      if (key_size > 0) {
+        LOG(ERROR) << "GetParameter received empty payload for " << key_size
+                   << " keys";
+        return -1;
+      }
       row_offset += static_cast<size_t>(key_size);
       continue;
     }
@@ -425,8 +436,33 @@ int BRPCParameterClient::GetParameterImpl(
   return 0;
 }
 
-static void OnPrefetchDone(BrpcPrefetchBatch* batch) {
-  batch->completed_count_++;
+static void OnPrefetchDone(std::shared_ptr<BrpcPrefetchBatch>* batch_holder) {
+  (*batch_holder)->completed_count_.fetch_add(1, std::memory_order_release);
+  delete batch_holder;
+}
+
+BRPCParameterClient::~BRPCParameterClient() {
+  std::unordered_map<uint64_t, std::shared_ptr<BrpcPrefetchBatch>> batches;
+  {
+    std::lock_guard<std::mutex> lock(prefetch_mu_);
+    batches.swap(prefetch_batches_);
+  }
+  for (auto& kv : batches) {
+    auto& pb = kv.second;
+    if (!pb) {
+      continue;
+    }
+    for (int i = 0; i < pb->batch_size_; ++i) {
+      if (pb->controllers_[i]) {
+        brpc::StartCancel(pb->controllers_[i]->call_id());
+      }
+    }
+    for (int i = 0; i < pb->batch_size_; ++i) {
+      if (pb->controllers_[i]) {
+        brpc::Join(pb->controllers_[i]->call_id());
+      }
+    }
+  }
 }
 
 uint64_t
@@ -434,32 +470,30 @@ BRPCParameterClient::PrefetchParameter(const base::ConstArray<uint64_t>& keys) {
   int request_num =
       (keys.Size() + MAX_PARAMETER_BATCH_BRPC - 1) / MAX_PARAMETER_BATCH_BRPC;
 
-  uint64_t prefetch_id         = 0;
-  struct BrpcPrefetchBatch* pb = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(prefetch_mu_);
-    prefetch_id = next_prefetch_id_++;
-    // Construct in map so batch pointers stay valid; unordered_map keeps
-    // element addresses stable across rehash.
-    pb = &prefetch_batches_.emplace(prefetch_id, request_num).first->second;
-  }
-
-  recstoreps_brpc::ParameterService_Stub stub(channel_.get());
-
+  auto pb = std::make_shared<BrpcPrefetchBatch>(request_num);
   for (int start = 0, index = 0; start < keys.Size();
        start += MAX_PARAMETER_BATCH_BRPC, ++index) {
     int key_size =
         std::min((int)(keys.Size() - start), MAX_PARAMETER_BATCH_BRPC);
-    pb->key_sizes_[index] = key_size;
-
-    GetParameterRequest request;
-
+    pb->key_sizes_[index]   = key_size;
     pb->controllers_[index] = std::make_unique<brpc::Controller>();
     pb->controllers_[index]->request_attachment().append(
         reinterpret_cast<const char*>(&keys[start]),
         sizeof(uint64_t) * key_size);
+  }
 
-    google::protobuf::Closure* done = brpc::NewCallback(OnPrefetchDone, pb);
+  uint64_t prefetch_id = 0;
+  {
+    std::lock_guard<std::mutex> lock(prefetch_mu_);
+    prefetch_id = next_prefetch_id_++;
+    prefetch_batches_.emplace(prefetch_id, pb);
+  }
+
+  recstoreps_brpc::ParameterService_Stub stub(channel_.get());
+  for (int index = 0; index < request_num; ++index) {
+    GetParameterRequest request;
+    auto* holder = new std::shared_ptr<BrpcPrefetchBatch>(pb);
+    google::protobuf::Closure* done = brpc::NewCallback(OnPrefetchDone, holder);
     stub.GetParameter(
         pb->controllers_[index].get(), &request, &pb->responses_[index], done);
   }
@@ -468,48 +502,60 @@ BRPCParameterClient::PrefetchParameter(const base::ConstArray<uint64_t>& keys) {
 }
 
 bool BRPCParameterClient::IsPrefetchDone(uint64_t prefetch_id) {
-  std::lock_guard<std::mutex> lock(prefetch_mu_);
-  auto it = prefetch_batches_.find(prefetch_id);
-  if (it == prefetch_batches_.end()) {
-    LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
-    return false;
+  std::shared_ptr<BrpcPrefetchBatch> pb;
+  {
+    std::lock_guard<std::mutex> lock(prefetch_mu_);
+    auto it = prefetch_batches_.find(prefetch_id);
+    if (it == prefetch_batches_.end()) {
+      LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
+      return false;
+    }
+    pb = it->second;
   }
 
-  auto& pb = it->second;
-
-  return pb.completed_count_ == pb.batch_size_;
+  return pb->completed_count_.load(std::memory_order_acquire) ==
+         pb->batch_size_;
 }
 
 void BRPCParameterClient::WaitForPrefetch(uint64_t prefetch_id) {
-  std::lock_guard<std::mutex> lock(prefetch_mu_);
-  auto it = prefetch_batches_.find(prefetch_id);
-  if (it == prefetch_batches_.end()) {
-    LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
-    return;
+  std::shared_ptr<BrpcPrefetchBatch> pb;
+  {
+    std::lock_guard<std::mutex> lock(prefetch_mu_);
+    auto it = prefetch_batches_.find(prefetch_id);
+    if (it == prefetch_batches_.end()) {
+      LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
+      return;
+    }
+    pb = it->second;
   }
-  auto& pb = it->second;
-  for (int i = 0; i < pb.batch_size_; ++i) {
-    if (pb.controllers_[i]) {
-      brpc::Join(pb.controllers_[i]->call_id());
+  for (int i = 0; i < pb->batch_size_; ++i) {
+    if (pb->controllers_[i]) {
+      brpc::Join(pb->controllers_[i]->call_id());
     }
   }
-  pb.completed_count_ = pb.batch_size_;
+  pb->completed_count_.store(pb->batch_size_, std::memory_order_release);
 }
 
 bool BRPCParameterClient::GetPrefetchResult(uint64_t prefetch_id,
                                             base::RecTensor& values) {
-  std::lock_guard<std::mutex> lock(prefetch_mu_);
-  auto it = prefetch_batches_.find(prefetch_id);
-  if (it == prefetch_batches_.end()) {
-    LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
-    return false;
+  WaitForPrefetch(prefetch_id);
+
+  std::shared_ptr<BrpcPrefetchBatch> pb;
+  {
+    std::lock_guard<std::mutex> lock(prefetch_mu_);
+    auto it = prefetch_batches_.find(prefetch_id);
+    if (it == prefetch_batches_.end()) {
+      LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
+      return false;
+    }
+    pb = std::move(it->second);
+    prefetch_batches_.erase(it);
   }
 
-  auto& pb        = it->second;
-  int request_num = pb.batch_size_;
+  int request_num = pb->batch_size_;
 
   int keys_size = 0;
-  for (const auto& size : pb.key_sizes_) {
+  for (const auto& size : pb->key_sizes_) {
     keys_size += size;
   }
   const bool discard = values.data() == nullptr && values.dim() == 0;
@@ -528,20 +574,25 @@ bool BRPCParameterClient::GetPrefetchResult(uint64_t prefetch_id,
   size_t row_offset = 0;
 
   for (int i = 0; i < request_num; ++i) {
-    if (pb.controllers_[i]->Failed()) {
+    if (pb->controllers_[i]->Failed()) {
       LOG(ERROR) << "Prefetch request failed: "
-                 << pb.controllers_[i]->ErrorText();
+                 << pb->controllers_[i]->ErrorText();
       return false;
     }
 
-    auto& response = pb.responses_[i];
-    int key_size   = pb.key_sizes_[i];
+    auto& response = pb->responses_[i];
+    int key_size   = pb->key_sizes_[i];
     std::string payload_storage;
     int payload_size = 0;
     auto parameters  = ExtractGetResponseReader(
-        *pb.controllers_[i], response, &payload_storage, &payload_size);
+        *pb->controllers_[i], response, &payload_storage, &payload_size);
 
     if (payload_size == 0 || parameters == nullptr) {
+      if (key_size > 0) {
+        LOG(ERROR) << "GetPrefetchResult received empty payload for "
+                   << key_size << " keys";
+        return false;
+      }
       row_offset += static_cast<size_t>(key_size);
       continue;
     }
@@ -565,8 +616,6 @@ bool BRPCParameterClient::GetPrefetchResult(uint64_t prefetch_id,
       row_offset += static_cast<size_t>(key_size);
     }
   }
-
-  prefetch_batches_.erase(it);
 
   return true;
 }
@@ -817,6 +866,8 @@ int BRPCParameterClient::UpdateParameter(
   request.set_learning_rate(learning_rate);
 
   brpc::Controller cntl;
+  // Gradient updates are non-idempotent; disable automatic channel retries.
+  cntl.set_max_retry(0);
 #ifdef ENABLE_PERF_REPORT
   if (trace_id != 0) {
     cntl.http_request().SetHeader(

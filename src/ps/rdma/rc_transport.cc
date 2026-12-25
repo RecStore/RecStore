@@ -1247,7 +1247,8 @@ bool RcShardServerTransport::RebuildClientLaneIfStale(
   return true;
 }
 
-int RcShardServerTransport::PollClientRebuildRequests(int qp_index) {
+int RcShardServerTransport::PollClientRebuildRequests(
+    int qp_index, std::vector<int>* rebuilt_client_ids) {
   if (qp_index < 0 || qp_index >= config_.qps_per_client_per_shard) {
     throw std::runtime_error("qp_index out of range");
   }
@@ -1258,6 +1259,9 @@ int RcShardServerTransport::PollClientRebuildRequests(int qp_index) {
       const int client_id = os_client * clients_per_process + local;
       if (RebuildClientLaneIfStale(client_id, qp_index)) {
         ++rebuilt;
+        if (rebuilt_client_ids != nullptr) {
+          rebuilt_client_ids->push_back(client_id);
+        }
       }
     }
   }

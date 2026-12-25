@@ -10,7 +10,7 @@ constexpr uint64_t kLocalShmMagic = 0x52454353544F5245ULL; // "RECSTORE"
 // Bump on every layout or opcode change. Clients and servers of different
 // versions must fail at attach with a version error instead of discovering the
 // mismatch later through an unknown opcode at runtime.
-constexpr uint32_t kLocalShmVersion       = 3;
+constexpr uint32_t kLocalShmVersion       = 4;
 constexpr uint32_t kLocalShmReservedBytes = 64;
 
 enum class LocalQueueKind : uint32_t {
@@ -74,7 +74,7 @@ struct alignas(64) LocalShmQueueHeader {
   std::atomic<uint32_t> enqueue_pos;
   std::atomic<uint32_t> dequeue_pos;
   uint32_t capacity;
-  uint32_t reserved0;
+  std::atomic<uint32_t> waiters;
 
   uint8_t reserved[kLocalShmReservedBytes];
 };
@@ -113,8 +113,10 @@ struct alignas(64) LocalShmSlotHeader {
 
   std::atomic<uint32_t> completion_doorbell;
   uint32_t error_message_len;
+  std::atomic<uint32_t> completion_waiters;
 
-  uint8_t reserved[kLocalShmReservedBytes - sizeof(uint64_t) * 3];
+  uint8_t reserved[kLocalShmReservedBytes - sizeof(uint64_t) * 3 -
+                   sizeof(uint32_t)];
 };
 
 static_assert(std::is_standard_layout<LocalShmControlBlock>::value,

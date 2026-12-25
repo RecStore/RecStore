@@ -74,12 +74,14 @@ TEST(LocalShmRegionTest, CreateAndAttachRegion) {
 
   for (uint32_t free_queue_id = 0; free_queue_id < kReadyQueueCount;
        ++free_queue_id) {
-    EXPECT_EQ(client_region.free_queue_header(free_queue_id)->reserved0, 0u);
+    EXPECT_EQ(client_region.free_queue_header(free_queue_id)->waiters.load(),
+              0u);
   }
 
   for (uint32_t ready_queue_id = 0; ready_queue_id < kReadyQueueCount;
        ++ready_queue_id) {
-    EXPECT_EQ(client_region.ready_queue_header(ready_queue_id)->reserved0, 0u);
+    EXPECT_EQ(client_region.ready_queue_header(ready_queue_id)->waiters.load(),
+              0u);
     uint32_t slot_id = 0;
     EXPECT_FALSE(LocalShmQueueDequeue(
         client_region.ready_queue_header(ready_queue_id),
@@ -98,10 +100,15 @@ TEST(LocalShmRegionTest, CreateRejectsGeometryLargerThanDevShm) {
   const uint64_t available_bytes =
       static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
   constexpr uint32_t kSlotBytes = 64u * 1024u * 1024u;
-  const uint64_t required_slots = available_bytes / kSlotBytes + 2;
-  if (required_slots > std::numeric_limits<uint32_t>::max()) {
+  uint64_t required_slots       = 1u;
+  const uint64_t min_slots      = available_bytes / kSlotBytes + 2;
+  while (required_slots < min_slots &&
+         required_slots <= (std::numeric_limits<uint32_t>::max() >> 1)) {
+    required_slots <<= 1u;
+  }
+  if (required_slots < min_slots) {
     GTEST_SKIP() << "available /dev/shm is too large to exceed with uint32 "
-                    "slot_count";
+                    "power-of-two slot_count";
   }
 
   const std::string region_name       = UniqueRegionName();
@@ -137,10 +144,15 @@ TEST(LocalShmRegionTest, CreateOversizedRegionPreservesExistingRegion) {
   const uint64_t available_bytes =
       static_cast<uint64_t>(vfs.f_bavail) * block_size;
   constexpr uint32_t kSlotBytes = 64u * 1024u * 1024u;
-  const uint64_t required_slots = available_bytes / kSlotBytes + 2;
-  if (required_slots > std::numeric_limits<uint32_t>::max()) {
+  uint64_t required_slots       = 1u;
+  const uint64_t min_slots      = available_bytes / kSlotBytes + 2;
+  while (required_slots < min_slots &&
+         required_slots <= (std::numeric_limits<uint32_t>::max() >> 1)) {
+    required_slots <<= 1u;
+  }
+  if (required_slots < min_slots) {
     GTEST_SKIP() << "available /dev/shm is too large to exceed with uint32 "
-                    "slot_count";
+                    "power-of-two slot_count";
   }
 
   const std::string region_name       = UniqueRegionName();
@@ -221,6 +233,44 @@ TEST(LocalShmRegionTest, AttachRejectsVersionMismatch) {
   client_region.Close();
   server_region.Close();
   ::shm_unlink(NormalizeRegionNameForShm(region_name).c_str());
+}
+
+TEST(LocalShmRegionTest, AttachRejectsTruncatedRegion) {
+  const std::string region_name       = UniqueRegionName();
+  const std::string shm_name          = NormalizeRegionNameForShm(region_name);
+  constexpr uint32_t kSlotCount       = 2;
+  constexpr uint32_t kSlotBytes       = 4096;
+  constexpr uint32_t kReadyQueueCount = 1;
+
+  ::shm_unlink(shm_name.c_str());
+  const int fd = ::shm_open(shm_name.c_str(), O_CREAT | O_RDWR, 0666);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(::ftruncate(fd, 16), 0);
+  ::close(fd);
+
+  LocalShmRegion client_region;
+  EXPECT_FALSE(client_region.Attach(
+      region_name, kSlotCount, kSlotBytes, kReadyQueueCount));
+  EXPECT_FALSE(client_region.IsOpen());
+
+  ::shm_unlink(shm_name.c_str());
+}
+
+TEST(LocalShmRegionTest, CloseUnlinksWhenEnabled) {
+  const std::string region_name       = UniqueRegionName();
+  const std::string shm_name          = NormalizeRegionNameForShm(region_name);
+  constexpr uint32_t kSlotCount       = 2;
+  constexpr uint32_t kSlotBytes       = 4096;
+  constexpr uint32_t kReadyQueueCount = 1;
+
+  ::shm_unlink(shm_name.c_str());
+  LocalShmRegion region;
+  ASSERT_TRUE(
+      region.Create(region_name, kSlotCount, kSlotBytes, kReadyQueueCount));
+  region.SetUnlinkOnClose(true);
+  region.Close();
+
+  EXPECT_EQ(::shm_open(shm_name.c_str(), O_RDWR, 0666), -1);
 }
 
 } // namespace

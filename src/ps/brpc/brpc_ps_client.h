@@ -63,7 +63,7 @@ public:
   // Legacy constructor for backward compatibility
   explicit BRPCParameterClient(const std::string& host, int port, int shard);
 
-  ~BRPCParameterClient() {}
+  ~BRPCParameterClient();
 
   int64_t ExchangeSparseGradientCommit(const std::string& table,
                                        const std::string& payload) override;
@@ -157,6 +157,7 @@ private:
   // client fans out with one thread per shard), so every access to the
   // prefetch registry must be serialized.
   mutable std::mutex prefetch_mu_;
-  std::unordered_map<uint64_t, struct BrpcPrefetchBatch> prefetch_batches_;
+  std::unordered_map<uint64_t, std::shared_ptr<BrpcPrefetchBatch>>
+      prefetch_batches_;
   uint64_t next_prefetch_id_ = 1;
 };

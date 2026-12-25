@@ -531,33 +531,85 @@ void RdmaDistributedExecutor::ReleaseShardRpcs(
 }
 
 int RdmaDistributedExecutor::PutParameter(
+    base::ConstArray<std::uint64_t> keys,
     const std::vector<shard_routing::ShardChunk>& chunks,
-    const base::RecTensor& values) const {
-  for (const auto& chunk : chunks) {
-    const int64_t dim = values.shape(1);
-    base::RecTensor chunk_values(
-        {static_cast<int64_t>(chunk.positions.size()), dim},
-        base::DataType::FLOAT32);
-    std::size_t chunk_row = 0;
-    for (const std::size_t position : chunk.positions) {
-      if (position >= static_cast<std::size_t>(values.shape(0))) {
-        throw std::invalid_argument("RDMA PUT chunk position is out of range");
-      }
-      std::memcpy(
-          chunk_values.data_as<float>() +
-              chunk_row++ * static_cast<std::size_t>(dim),
-          values.data_as<float>() + position * static_cast<std::size_t>(dim),
-          static_cast<std::size_t>(dim) * sizeof(float));
-    }
-    const int rc =
-        ClientAt(chunk.client_index)
-            ->PutParameter(
-                base::ConstArray<std::uint64_t>(chunk.keys), chunk_values);
-    if (rc != 0) {
-      return rc;
-    }
+    const base::RecTensor& values,
+    std::size_t max_in_flight) const {
+  if (max_in_flight == 0) {
+    throw std::invalid_argument("invalid RDMA PUT max_in_flight");
   }
-  return 0;
+  if (chunks.empty()) {
+    return 0;
+  }
+  const int64_t num_rows       = values.shape(0);
+  const int64_t dim            = values.shape(1);
+  const float* data            = values.data_as<float>();
+  const std::size_t max_window = std::max<std::size_t>(
+      1, std::min<std::size_t>(chunks.size(), max_in_flight));
+  std::vector<std::pair<int, int>> pending;
+  pending.reserve(max_window);
+
+  auto drain_all = [this, &pending]() -> int {
+    return WaitUpdateRpcs(&pending);
+  };
+
+  try {
+    for (const auto& chunk : chunks) {
+      if (chunk.keys.size() != chunk.positions.size()) {
+        throw std::runtime_error("RDMA PUT chunk shape mismatch");
+      }
+      if (chunk.keys.empty()) {
+        continue;
+      }
+      bool contiguous = true;
+      for (std::size_t i = 0; i < chunk.positions.size(); ++i) {
+        if (chunk.positions[i] >= static_cast<std::size_t>(num_rows)) {
+          throw std::invalid_argument(
+              "RDMA PUT chunk position is out of range");
+        }
+        if (i > 0 && chunk.positions[i] != chunk.positions.front() + i) {
+          contiguous = false;
+        }
+      }
+      auto* client = ClientAt(chunk.client_index);
+      const int rpc_id =
+          contiguous
+              ? client->SubmitPutParameterFlat(
+                    base::ConstArray<std::uint64_t>(chunk.keys),
+                    data +
+                        chunk.positions.front() * static_cast<std::size_t>(dim),
+                    static_cast<std::size_t>(dim))
+              : client->SubmitPutParameterFlatGather(
+                    keys.Data(),
+                    data,
+                    static_cast<std::size_t>(num_rows),
+                    static_cast<std::size_t>(dim),
+                    chunk.positions.data(),
+                    chunk.positions.size());
+      if (rpc_id < 0) {
+        drain_all();
+        return rpc_id;
+      }
+      pending.emplace_back(chunk.client_index, rpc_id);
+      if (pending.size() >= max_window) {
+        const auto [oldest_client, oldest_rpc] = pending.front();
+        pending.erase(pending.begin());
+        const int rc = ClientAt(oldest_client)->WaitUpdateParameter(oldest_rpc);
+        if (rc != 0) {
+          drain_all();
+          return rc;
+        }
+      }
+    }
+  } catch (...) {
+    try {
+      drain_all();
+    } catch (...) {
+      // Preserve the original error.
+    }
+    throw;
+  }
+  return drain_all();
 }
 
 int RdmaDistributedExecutor::UpdateParameter(
@@ -683,7 +735,14 @@ std::uint64_t RdmaDistributedExecutor::SubmitUpdateParameterFlat(
       }
       pending.emplace_back(chunk.client_index, rpc_id);
       if (pending.size() >= max_in_flight) {
-        drain();
+        // Sliding window: wait only for the oldest in-flight RPC so other
+        // shards stay pipelined instead of draining the whole window as a
+        // barrier.
+        const auto [oldest_client, oldest_rpc] = pending.front();
+        pending.erase(pending.begin());
+        if (ClientAt(oldest_client)->WaitUpdateParameter(oldest_rpc) != 0) {
+          throw std::runtime_error("RDMA embedding update failed");
+        }
       }
     }
   } catch (...) {
