@@ -12,6 +12,7 @@
 
 #include "base/json.h"
 #include "ps/base/cache_ps_impl.h"
+#include "ps/base/ps_metrics.h"
 #include "ps_brpc.pb.h"
 
 namespace recstore {
@@ -55,6 +56,7 @@ public:
       google::protobuf::Closure* done) override;
 
   void ResetMetrics();
+  PSMetricsSnapshot SnapshotMetrics() const;
   void PrintMetrics(const std::string& table_name = "brpc_ps_server_metrics",
                     const std::string& unique_id  = "default_server");
 
@@ -67,7 +69,7 @@ private:
   std::atomic<uint64_t> total_put_keys_{0};
   std::atomic<uint64_t> total_get_bytes_{0};
   std::atomic<uint64_t> total_put_bytes_{0};
-  std::chrono::steady_clock::time_point start_time_;
+  std::atomic<int64_t> start_time_ns_{0};
 };
 
 std::vector<nlohmann::json>

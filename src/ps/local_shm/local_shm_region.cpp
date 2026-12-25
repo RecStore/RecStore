@@ -3,6 +3,7 @@
 #include "ps/local_shm/local_shm_queue.h"
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <limits>
 
@@ -32,7 +33,10 @@ bool LocalShmRegion::Create(const std::string& region_name,
                             uint32_t slot_buffer_bytes,
                             uint32_t ready_queue_count) {
   Close();
-  if (slot_count == 0 || slot_buffer_bytes == 0 || ready_queue_count == 0) {
+  // Power-of-two slot_count keeps (pos % capacity) continuous across uint32
+  // wraparound in the Vyukov ring queue.
+  if (slot_count == 0 || (slot_count & (slot_count - 1)) != 0 ||
+      slot_buffer_bytes == 0 || ready_queue_count == 0) {
     LOG(ERROR) << "LocalShmRegion::Create invalid geometry";
     return false;
   }
@@ -139,11 +143,17 @@ bool LocalShmRegion::Create(const std::string& region_name,
     return fail_create();
   }
 
-  auto* ctrl              = control();
-  ctrl->magic             = kLocalShmMagic;
-  ctrl->version           = kLocalShmVersion;
-  ctrl->reserved0         = 0;
-  ctrl->server_epoch      = 1;
+  auto* ctrl = control();
+  __atomic_store_n(&ctrl->magic, uint64_t{0}, __ATOMIC_RELEASE);
+  ctrl->version      = kLocalShmVersion;
+  ctrl->reserved0    = 0;
+  ctrl->server_epoch = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+  if (ctrl->server_epoch == 0) {
+    ctrl->server_epoch = 1;
+  }
   ctrl->server_pid        = static_cast<int64_t>(getpid());
   ctrl->slot_count        = slot_count_;
   ctrl->slot_buffer_bytes = slot_buffer_bytes_;
@@ -190,6 +200,7 @@ bool LocalShmRegion::Create(const std::string& region_name,
     header->server_backend_duration_us  = 0;
     header->completion_doorbell         = 0;
     header->error_message_len           = 0;
+    header->completion_waiters.store(0, std::memory_order_relaxed);
     std::memset(header->reserved, 0, sizeof(header->reserved));
     std::memset(slot_payload(slot_id), 0, slot_buffer_bytes_);
     const uint32_t free_queue_id = slot_id % ready_queue_count_;
@@ -197,6 +208,10 @@ bool LocalShmRegion::Create(const std::string& region_name,
                                free_queue_cells(free_queue_id),
                                slot_id));
   }
+
+  // Publish magic only after control metadata, queues, and slots are fully
+  // initialized so concurrent Attach() callers never observe partial state.
+  __atomic_store_n(&ctrl->magic, kLocalShmMagic, __ATOMIC_RELEASE);
 
   return true;
 }
@@ -221,25 +236,43 @@ bool LocalShmRegion::Attach(const std::string& region_name,
     Close();
     return false;
   }
+  if (st.st_size < static_cast<off_t>(sizeof(LocalShmControlBlock))) {
+    LOG(ERROR) << "LocalShmRegion attach failed for " << region_name_
+               << ": file too small (" << st.st_size << " bytes)";
+    Close();
+    return false;
+  }
   if (!MapRegion(fd_, static_cast<std::size_t>(st.st_size))) {
     Close();
     return false;
   }
-  const auto* ctrl   = control();
-  slot_count_        = ctrl->slot_count;
-  slot_buffer_bytes_ = ctrl->slot_buffer_bytes;
-  ready_queue_count_ = ctrl->ready_queue_count;
-  if (ctrl->magic != kLocalShmMagic) {
+  const auto* ctrl = control();
+  if (__atomic_load_n(&ctrl->magic, __ATOMIC_ACQUIRE) != kLocalShmMagic) {
     LOG(ERROR) << "LocalShmRegion attach validation failed for " << region_name_
                << ": bad magic";
     Close();
     return false;
   }
+  slot_count_        = ctrl->slot_count;
+  slot_buffer_bytes_ = ctrl->slot_buffer_bytes;
+  ready_queue_count_ = ctrl->ready_queue_count;
   if (ctrl->version != kLocalShmVersion) {
     LOG(ERROR) << "LocalShmRegion attach version mismatch for " << region_name_
                << ": expected " << kLocalShmVersion << ", found "
                << ctrl->version
                << "; restart the local_shm server after upgrading";
+    Close();
+    return false;
+  }
+  std::size_t required_bytes = 0;
+  if (!TryTotalRegionBytes(slot_count_,
+                           slot_buffer_bytes_,
+                           ready_queue_count_,
+                           &required_bytes) ||
+      static_cast<std::size_t>(st.st_size) < required_bytes) {
+    LOG(ERROR) << "LocalShmRegion attach failed for " << region_name_
+               << ": file size " << st.st_size << " is smaller than required "
+               << required_bytes << " bytes";
     Close();
     return false;
   }
@@ -259,12 +292,19 @@ void LocalShmRegion::Close() {
   if (fd_ >= 0) {
     close(fd_);
   }
+  if (unlink_on_close_ && !region_name_.empty()) {
+    if (shm_unlink(region_name_.c_str()) != 0 && errno != ENOENT) {
+      LOG(WARNING) << "shm_unlink failed for " << region_name_ << ": "
+                   << std::strerror(errno);
+    }
+  }
   base_              = nullptr;
   fd_                = -1;
   mapped_size_       = 0;
   slot_count_        = 0;
   slot_buffer_bytes_ = 0;
   ready_queue_count_ = 0;
+  unlink_on_close_   = false;
   region_name_.clear();
 }
 

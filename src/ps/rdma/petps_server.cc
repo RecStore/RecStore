@@ -287,6 +287,9 @@ private:
     // The lane was rebuilt while the worker held this task, so its response
     // must not be completed (the payload WRs were flushed or refused).
     bool stale = false;
+    // HandleGet threw an unexpected exception; respond with kInternalError
+    // instead of silently dropping the completion.
+    bool worker_error = false;
   };
 
   struct ProfileCounters {
@@ -669,12 +672,14 @@ private:
       const std::uint64_t handle_start_ns = profile_enabled ? NowNs() : 0;
       bool payload_written_direct         = false;
       bool stale                          = false;
+      bool worker_error                   = false;
+      const int cache_ps_tid              = thread_count_ + worker_id;
       try {
         payload_written_direct = HandleGet(
             task.descriptor,
             task.payload,
             &task.response,
-            worker_id,
+            cache_ps_tid,
             task.slot_in_qp,
             task.response_epoch);
       } catch (const petps::RcLaneRebuiltDuringResponse&) {
@@ -682,13 +687,14 @@ private:
         // the new generation's response.
         stale = true;
       } catch (const std::exception& error) {
-        // Never let a worker exception terminate the shard: the client will
-        // time out and retire the lane.
+        // Never let a worker exception terminate the shard: report
+        // kInternalError back to the client instead of making it wait until
+        // timeout.
         LOG(ERROR) << "component=rdma_rc_server event=get_payload_worker_error"
                    << " shard=" << shard_id_ << " worker_id=" << worker_id
-                   << " slot=" << task.slot << " error=\"" << error.what()
-                   << "\"";
-        stale = true;
+                   << " cache_ps_tid=" << cache_ps_tid << " slot=" << task.slot
+                   << " error=\"" << error.what() << "\"";
+        worker_error = true;
       }
       if (profile_enabled) {
         profile_.handled_get.fetch_add(1, std::memory_order_relaxed);
@@ -706,6 +712,7 @@ private:
           task.response,
           payload_written_direct,
           stale,
+          worker_error,
       };
       PushGetPayloadCompletion(completion);
     }
@@ -934,12 +941,29 @@ private:
         // The lane was rebuilt after the request was accepted. Its payload WRs
         // were flushed by the reset (or refused), so writing the status word
         // now would report kOk for a response that never reached the client.
+        // Do not unconditionally clear inflight_seq_[slot] here: a rebuild may
+        // have already reset the slot and a new-generation request may now own
+        // it.
         payload_completion_dropped_stale_.fetch_add(
             1, std::memory_order_relaxed);
         VLOG(1) << "component=rdma_rc_server event=get_payload_dropped_stale"
                 << " shard=" << shard_id_ << " client_id="
                 << completion.client_id << " qp=" << completion.qp_index
                 << " slot=" << completion.slot << " seq=" << completion.seq;
+        continue;
+      }
+      if (completion.worker_error) {
+        completion.response.status->status =
+            static_cast<std::int32_t>(petps::RpcStatus::kInternalError);
+        completion.response.status->response_bytes = 0;
+        CompleteResponseStatusOnlyForSlot(
+            completion.slot,
+            completion.client_id,
+            completion.qp_index,
+            completion.slot_in_qp,
+            completion.response,
+            completion.seq,
+            profile_enabled);
         continue;
       }
       if (completion.payload_written_direct) {
@@ -1254,6 +1278,45 @@ private:
     response->status->response_bytes = 0;
   }
 
+  void HandlePutFlat(const petps::RequestDescriptor& descriptor,
+                     const char* payload,
+                     petps::RcShardServerTransport::ResponseView* response,
+                     int thread_id) {
+    const std::size_t expected_bytes = petps::FlatUpdatePayloadBytes(
+        descriptor.key_count, descriptor.embedding_dim);
+    if (descriptor.key_count == 0 || expected_bytes == 0 ||
+        descriptor.payload_bytes != expected_bytes) {
+      response->status->status =
+          static_cast<std::int32_t>(petps::RpcStatus::kInvalidPayload);
+      response->status->response_bytes = 0;
+      return;
+    }
+
+    const std::size_t key_bytes =
+        static_cast<std::size_t>(descriptor.key_count) * sizeof(std::uint64_t);
+    const auto* keys   = reinterpret_cast<const std::uint64_t*>(payload);
+    const auto* values = reinterpret_cast<const float*>(payload + key_bytes);
+    try {
+      cache_ps_->PutDenseParameterBatch(
+          keys,
+          values,
+          static_cast<int>(descriptor.key_count),
+          static_cast<int>(descriptor.embedding_dim),
+          thread_id);
+    } catch (const std::exception& error) {
+      RECSTORE_LOG_EVERY_MS(ERROR, 1000)
+          << "component=rdma_rc_server event=put_flat_parameter_error"
+          << " shard=" << shard_id_ << " thread_id=" << thread_id << " error=\""
+          << error.what() << "\"";
+      response->status->status =
+          static_cast<std::int32_t>(petps::RpcStatus::kInternalError);
+      response->status->response_bytes = 0;
+      return;
+    }
+    response->status->status = static_cast<std::int32_t>(petps::RpcStatus::kOk);
+    response->status->response_bytes = 0;
+  }
+
   void HandleUpdate(const petps::RequestDescriptor& descriptor,
                     const char* payload,
                     petps::RcShardServerTransport::ResponseView* response,
@@ -1437,7 +1500,9 @@ private:
         poller.poll_loop_ns.fetch_add(poll_loop_ns, std::memory_order_relaxed);
         MaybeReportProfile(thread_id);
       }
-      std::this_thread::yield();
+      if (ready_slots == 0) {
+        std::this_thread::yield();
+      }
     }
   }
 
@@ -1636,6 +1701,15 @@ private:
               NowNs() - handle_start_ns, std::memory_order_relaxed);
         }
       } else if (descriptor->op ==
+                 static_cast<std::uint16_t>(petps::RcOp::kPutFlat)) {
+        const std::uint64_t handle_start_ns = profile_enabled ? NowNs() : 0;
+        HandlePutFlat(*descriptor, payload, &response, thread_id);
+        if (profile_enabled) {
+          profile_.handled_put.fetch_add(1, std::memory_order_relaxed);
+          profile_.handle_put_ns.fetch_add(
+              NowNs() - handle_start_ns, std::memory_order_relaxed);
+        }
+      } else if (descriptor->op ==
                  static_cast<std::uint16_t>(petps::RcOp::kUpdateFlat)) {
         const std::uint64_t handle_start_ns = profile_enabled ? NowNs() : 0;
         HandleUpdateFlat(*descriptor, payload, &response, thread_id);
@@ -1719,11 +1793,28 @@ private:
     const int max_ms   = std::max(base_ms, FLAGS_rdma_lane_rebuild_poll_max_ms);
     const int qp_count = transport_->config().qps_per_client_per_shard;
     int rebuilt_total  = 0;
+    const int slots_per_qp = transport_->config().slots_per_qp;
     for (int qp_index = thread_id; qp_index < qp_count;
          qp_index += thread_count_) {
       try {
-        const int rebuilt = transport_->PollClientRebuildRequests(qp_index);
+        std::vector<int> rebuilt_clients;
+        const int rebuilt =
+            transport_->PollClientRebuildRequests(qp_index, &rebuilt_clients);
         if (rebuilt > 0) {
+          for (int client_id : rebuilt_clients) {
+            for (int slot_in_qp = 0; slot_in_qp < slots_per_qp; ++slot_in_qp) {
+              const int slot_index = transport_->SlotIndexUnchecked(
+                  client_id, qp_index, slot_in_qp);
+              if (slot_index >= 0 &&
+                  static_cast<std::size_t>(slot_index) < last_seq_.size()) {
+                last_seq_[static_cast<std::size_t>(slot_index)] = 0;
+              }
+              if (slot_index >= 0 &&
+                  static_cast<std::size_t>(slot_index) < inflight_seq_.size()) {
+                inflight_seq_[static_cast<std::size_t>(slot_index)] = 0;
+              }
+            }
+          }
           LOG(WARNING)
               << "component=rdma_rc_server event=client_lane_rebuild_applied"
               << " shard=" << shard_id_ << " qp=" << qp_index
@@ -1984,7 +2075,19 @@ int main(int argc, char* argv[]) {
               << " server_id=0" << " host=" << FLAGS_rdma_control_plane_host
               << " port=" << FLAGS_rdma_control_plane_port;
   }
-  auto cache_ps      = std::make_unique<CachePS>(config["cache_ps"]);
+  nlohmann::json cache_ps_config = config["cache_ps"];
+  const int configured_num_threads =
+      std::max(1, cache_ps_config.value("num_threads", 1));
+  const int get_workers = std::max(0, FLAGS_rdma_rc_server_get_workers);
+  const int required_num_threads = FLAGS_thread_num + get_workers;
+  if (required_num_threads > configured_num_threads) {
+    LOG(WARNING) << "PetPSServer: raising cache_ps.num_threads from "
+                 << configured_num_threads << " to " << required_num_threads
+                 << " (thread_num=" << FLAGS_thread_num
+                 << " + get_workers=" << get_workers << ")";
+    cache_ps_config["num_threads"] = required_num_threads;
+  }
+  auto cache_ps      = std::make_unique<CachePS>(cache_ps_config);
   const int shard_id = ResolveShardId(config);
   auto ps            = std::make_unique<PetPSServer>(
       cache_ps.get(),
@@ -2000,6 +2103,9 @@ int main(int argc, char* argv[]) {
   }
   LOG(INFO) << "component=petps_server event=shutdown";
   ps->Stop();
+  if (cache_ps != nullptr) {
+    cache_ps->DrainBackgroundWork();
+  }
   if (control_plane_server != nullptr) {
     control_plane_server->Stop();
   }

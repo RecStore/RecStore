@@ -101,6 +101,12 @@ public:
 
   ~CachePS() {}
 
+  void DrainBackgroundWork() {
+    if (base_kv_) {
+      base_kv_->DrainBackgroundWork();
+    }
+  }
+
   std::string ExtraResultFields() const {
     base_kv_->DrainBackgroundWork();
     return base_kv_->ExtraResultFields();

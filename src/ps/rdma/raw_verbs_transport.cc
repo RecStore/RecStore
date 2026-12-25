@@ -4,6 +4,7 @@
 
 #include <unistd.h>
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -874,8 +875,15 @@ void RawVerbsTransport::WriteSg(
   if (sges.Size() == 0) {
     return;
   }
-  std::vector<ibv_sge> verbs_sges;
-  verbs_sges.reserve(static_cast<std::size_t>(sges.Size()));
+  constexpr std::size_t kStackSges = 32;
+  std::array<ibv_sge, kStackSges> stack_sges;
+  std::vector<ibv_sge> heap_sges;
+  ibv_sge* verbs_sges = stack_sges.data();
+  if (static_cast<std::size_t>(sges.Size()) > kStackSges) {
+    heap_sges.reserve(static_cast<std::size_t>(sges.Size()));
+    verbs_sges = nullptr;
+  }
+  std::size_t sge_count = 0;
   for (const auto& entry : sges) {
     if (entry.bytes == 0) {
       continue;
@@ -892,21 +900,29 @@ void RawVerbsTransport::WriteSg(
     sge.addr   = reinterpret_cast<std::uint64_t>(entry.data);
     sge.length = static_cast<std::uint32_t>(entry.bytes);
     sge.lkey   = local_mr->lkey;
-    verbs_sges.push_back(sge);
+    if (verbs_sges != nullptr) {
+      verbs_sges[sge_count++] = sge;
+    } else {
+      heap_sges.push_back(sge);
+    }
   }
-  if (verbs_sges.empty()) {
+  if (verbs_sges == nullptr) {
+    verbs_sges = heap_sges.data();
+    sge_count  = heap_sges.size();
+  }
+  if (sge_count == 0) {
     return;
   }
   std::size_t total_sg_bytes = 0;
-  for (const auto& sge : verbs_sges) {
-    total_sg_bytes += sge.length;
+  for (std::size_t i = 0; i < sge_count; ++i) {
+    total_sg_bytes += verbs_sges[i].length;
   }
   ibv_send_wr wr{};
   wr.wr_id      = wr_id;
   wr.opcode     = IBV_WR_RDMA_WRITE;
   wr.send_flags = signaled ? IBV_SEND_SIGNALED : 0;
-  wr.sg_list    = verbs_sges.data();
-  wr.num_sge    = static_cast<int>(verbs_sges.size());
+  wr.sg_list    = verbs_sges;
+  wr.num_sge    = static_cast<int>(sge_count);
   wr.wr.rdma.remote_addr =
       impl_->remotes[remote.nodeID].base_addr + remote.offset;
   wr.wr.rdma.rkey     = impl_->remotes[remote.nodeID].rkey;

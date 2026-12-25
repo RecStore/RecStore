@@ -98,6 +98,16 @@ public:
   void WaitForPrefetch(uint64_t prefetch_id) override;
   bool
   GetPrefetchResult(uint64_t prefetch_id, base::RecTensor& values) override;
+  int SubmitPutParameterFlat(base::ConstArray<uint64_t> keys,
+                             const float* values,
+                             std::size_t embedding_dim);
+  int SubmitPutParameterFlatGather(
+      const std::uint64_t* keys,
+      const float* values,
+      std::size_t num_rows,
+      std::size_t embedding_dim,
+      const std::size_t* row_indices,
+      std::size_t row_count);
   int SubmitUpdateParameterFlat(
       const std::string& table_name,
       base::ConstArray<uint64_t> keys,
@@ -280,6 +290,13 @@ private:
       std::size_t key_count,
       std::size_t payload_bytes,
       const std::string& table_name,
+      const RcClientQpView& view) const;
+  void FillPutFlatDescriptor(
+      RequestDescriptor* descriptor,
+      std::uint64_t seq,
+      std::size_t key_count,
+      std::size_t payload_bytes,
+      std::size_t embedding_dim,
       const RcClientQpView& view) const;
   void FillUpdateFlatDescriptor(
       RequestDescriptor* descriptor,

@@ -21,6 +21,7 @@
 #include "ps.pb.h"
 #include "ps/base/base_ps_server.h"
 #include "ps/base/cache_ps_impl.h"
+#include "ps/base/ps_metrics.h"
 #include "ps/base/checkpoint_restore_startup.h"
 #include "ps/base/parameters.h"
 #include "ps/base/shard_endpoint.h"
@@ -119,36 +120,55 @@ class ParameterServiceImpl final
     : public recstoreps::ParameterService::Service {
 public:
   ParameterServiceImpl(CachePS* cache_ps, int shard_id) {
-    cache_ps_   = cache_ps;
-    shard_id_   = shard_id;
-    start_time_ = std::chrono::steady_clock::now();
+    cache_ps_ = cache_ps;
+    shard_id_ = shard_id;
+    start_time_ns_.store(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count(),
+        std::memory_order_relaxed);
   }
   void ResetMetrics() {
-    total_get_requests_ = 0;
-    total_put_requests_ = 0;
-    total_get_keys_     = 0;
-    total_put_keys_     = 0;
-    total_get_bytes_    = 0;
-    total_put_bytes_    = 0;
-    start_time_         = std::chrono::steady_clock::now();
+    total_get_requests_.store(0, std::memory_order_relaxed);
+    total_put_requests_.store(0, std::memory_order_relaxed);
+    total_get_keys_.store(0, std::memory_order_relaxed);
+    total_put_keys_.store(0, std::memory_order_relaxed);
+    total_get_bytes_.store(0, std::memory_order_relaxed);
+    total_put_bytes_.store(0, std::memory_order_relaxed);
+    start_time_ns_.store(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count(),
+        std::memory_order_relaxed);
+  }
+  recstore::PSMetricsSnapshot SnapshotMetrics() const {
+    const int64_t now_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    const int64_t start_ns = start_time_ns_.load(std::memory_order_relaxed);
+    recstore::PSMetricsSnapshot snap;
+    snap.get_requests = total_get_requests_.load(std::memory_order_relaxed);
+    snap.put_requests = total_put_requests_.load(std::memory_order_relaxed);
+    snap.get_keys     = total_get_keys_.load(std::memory_order_relaxed);
+    snap.put_keys     = total_put_keys_.load(std::memory_order_relaxed);
+    snap.get_bytes    = total_get_bytes_.load(std::memory_order_relaxed);
+    snap.put_bytes    = total_put_bytes_.load(std::memory_order_relaxed);
+    snap.elapsed_s =
+        now_ns > start_ns ? static_cast<double>(now_ns - start_ns) / 1e9 : 0.0;
+    return snap;
   }
   void PrintMetrics(const std::string& table_name = "grpc_ps_server_metrics",
                     const std::string& unique_id  = "default_server") {
-    auto now         = std::chrono::steady_clock::now();
-    double elapsed_s = std::chrono::duration<double>(now - start_time_).count();
-    if (elapsed_s > 0) {
-      double overall_qps =
-          (total_get_requests_ + total_put_requests_) / elapsed_s;
-      double overall_throughput_mbps =
-          ((total_get_bytes_ + total_put_bytes_) / 1024.0 / 1024.0) / elapsed_s;
-
-      // Report QPS and throughput metrics
-
-      // report(table_name.c_str(), unique_id.c_str(), "overall_qps",
-      // overall_qps); report(table_name.c_str(),
-      //        unique_id.c_str(),
-      //        "overall_throughput_mbps",
-      //        overall_throughput_mbps);
+    const auto snap = SnapshotMetrics();
+    if (snap.elapsed_s > 0.0 && (snap.get_requests + snap.put_requests) > 0) {
+      LOG(INFO) << "component=grpc_ps_server event=metrics table=" << table_name
+                << " id=" << unique_id << " shard=" << shard_id_
+                << " elapsed_s=" << snap.elapsed_s << " get_req="
+                << snap.get_requests << " put_req=" << snap.put_requests
+                << " get_keys=" << snap.get_keys
+                << " put_keys=" << snap.put_keys << " qps=" << snap.OverallQps()
+                << " throughput_mbps=" << snap.OverallThroughputMbps();
     }
   }
 
@@ -179,6 +199,14 @@ private:
       std::vector<ParameterPack> packs;
       packs.reserve(keys_array.Size());
       cache_ps_->GetParameterRun2Completion(keys_array, packs, 0);
+
+      {
+        int est_bytes = 0;
+        for (const auto& pack : packs) {
+          est_bytes += ParameterCompressItem::GetSize(pack.dim);
+        }
+        compressor.Reserve(static_cast<int>(packs.size()), est_bytes);
+      }
 
       for (auto& pack : packs) {
         compressor.AddItem(pack, &blocks);
@@ -279,9 +307,10 @@ private:
       cache_ps_->Clear();
     } else if (request->command() == PSCommand::RELOAD_PS) {
       LOG(WARNING) << "[PS Command] Reload PS";
-      CHECK_NE(request->arg1().size(), 0);
-      CHECK_NE(request->arg2().size(), 0);
-      CHECK_EQ(request->arg1().size(), 1);
+      if (request->arg1().size() != 1 || request->arg2().size() == 0) {
+        return Status(grpc::StatusCode::INVALID_ARGUMENT,
+                      "RELOAD_PS requires 1 arg1 and non-empty arg2");
+      }
       LOG(WARNING) << "model_config_path = " << request->arg1()[0];
       for (int i = 0; i < request->arg2().size(); i++) {
         LOG(WARNING) << fmt::format("emb_file {}: {}", i, request->arg2()[i]);
@@ -377,7 +406,8 @@ private:
       // Receive fake data payload (used for write bandwidth benchmarking)
       reply->set_reply("ok");
     } else {
-      LOG(FATAL) << "invalid command";
+      LOG(ERROR) << "invalid command: " << static_cast<int>(request->command());
+      return Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid command");
     }
     return Status::OK;
   }
@@ -397,7 +427,7 @@ private:
           grpc::StatusCode::INVALID_ARGUMENT, "PutParameter invalid payload");
     }
     int size = reader->item_size();
-    LOG(INFO) << "[PS] PutParameter: " << size << " keys";
+    VLOG(1) << "[PS] PutParameter: " << size << " keys";
     uint64_t total_bytes = 0;
 
     for (int i = 0; i < size; i++) {
@@ -409,7 +439,7 @@ private:
       LOG(ERROR) << "PutParameter failed: " << error.what();
       return Status(grpc::StatusCode::INTERNAL, error.what());
     }
-    LOG(INFO) << "[PS] PutParameter done: " << size << " keys";
+    VLOG(1) << "[PS] PutParameter done: " << size << " keys";
     total_put_requests_++;
     total_put_keys_ += size;
     total_put_bytes_ += total_bytes;
@@ -607,7 +637,7 @@ private:
   std::atomic<uint64_t> total_put_keys_{0};
   std::atomic<uint64_t> total_get_bytes_{0};
   std::atomic<uint64_t> total_put_bytes_{0};
-  std::chrono::steady_clock::time_point start_time_;
+  std::atomic<int64_t> start_time_ns_{0};
 };
 
 namespace recstore {

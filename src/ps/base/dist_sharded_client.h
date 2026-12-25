@@ -9,14 +9,18 @@
 // CRTP-free class template parameterised on that client type.
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <queue>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -678,7 +682,9 @@ public:
       const int shard_id     = GetShardId(keys[i]);
       const int client_index = FindShardClientIndex(shard_id);
       if (client_index < 0) {
-        return -1;
+        throw std::runtime_error(
+            "SparseGradientCommit missing client for shard " +
+            std::to_string(shard_id));
       }
       shard_keys[static_cast<size_t>(client_index)].push_back(keys[i]);
       indices[static_cast<size_t>(client_index)].push_back(i);
@@ -896,23 +902,25 @@ public:
                  ? shard_state.chunk_sizes[i]
                  : -1);
         base::RecTensor chunk_values;
-        if (!discard && expected > 0) {
-          chunk_values = base::RecTensor(
-              {static_cast<int64_t>(expected), D}, base::DataType::FLOAT32);
+        if (!ok_all || discard || expected <= 0) {
+          if (!client->GetPrefetchResult(
+                  shard_state.child_prefetch_ids[i], chunk_values)) {
+            ok_all = false;
+          }
+          continue;
         }
+        chunk_values = base::RecTensor(
+            {static_cast<int64_t>(expected), D}, base::DataType::FLOAT32);
         if (!client->GetPrefetchResult(
                 shard_state.child_prefetch_ids[i], chunk_values)) {
           ok_all = false;
-          break;
-        }
-        if (discard || expected <= 0) {
           continue;
         }
         if (static_cast<int>(chunk_values.shape(0)) != expected) {
           LOG(ERROR) << "Prefetch chunk size mismatch: got "
                      << chunk_values.shape(0) << ", expected " << expected;
           ok_all = false;
-          break;
+          continue;
         }
         const float* src = chunk_values.data_as<float>();
         float* dst       = values.data_as<float>();
@@ -928,12 +936,6 @@ public:
                       src + row * D,
                       static_cast<size_t>(D) * sizeof(float));
         }
-        if (!ok_all) {
-          break;
-        }
-      }
-      if (!ok_all) {
-        break;
       }
     }
 
@@ -1110,23 +1112,46 @@ private:
   }
 
   // Runs fn(shard_id) for every shard in `shards`, executing the first shard
-  // on the caller thread and at most one std::async worker per remaining
-  // shard. A single shard therefore never creates a thread. Exceptions from
-  // any shard are captured, every other shard is still allowed to finish, and
-  // the first error is rethrown afterwards.
+  // on the caller thread and dispatching remaining shards onto a bounded,
+  // lazily initialized worker pool so multi-shard requests avoid per-request
+  // OS thread creation. A single shard therefore never creates a thread.
+  // Exceptions from any shard are captured, every other shard is still allowed
+  // to finish, and the first error is rethrown afterwards.
   template <typename Fn>
-  static void RunShards(const std::vector<int>& shards, const Fn& fn) {
+  void RunShards(const std::vector<int>& shards, const Fn& fn) const {
     if (shards.empty()) {
       return;
     }
-    std::vector<std::future<void>> futures;
-    futures.reserve(shards.size() - 1);
-    for (size_t i = 1; i < shards.size(); ++i) {
-      const int shard_id = shards[i];
-      futures.push_back(
-          std::async(std::launch::async, [&fn, shard_id] { fn(shard_id); }));
+    if (shards.size() == 1) {
+      fn(shards.front());
+      return;
     }
+    const size_t extra = shards.size() - 1;
+    std::vector<std::future<void>> futures;
+    futures.reserve(extra);
     std::exception_ptr first_error;
+    try {
+      for (size_t i = 1; i < shards.size(); ++i) {
+        const int shard_id = shards[i];
+        auto promise       = std::make_shared<std::promise<void>>();
+        auto future        = promise->get_future();
+        shard_executor_.Enqueue(extra, [promise, &fn, shard_id]() {
+          try {
+            fn(shard_id);
+            promise->set_value();
+          } catch (...) {
+            promise->set_exception(std::current_exception());
+          }
+        });
+        futures.push_back(std::move(future));
+      }
+    } catch (...) {
+      first_error = std::current_exception();
+      for (auto& future : futures) {
+        future.wait();
+      }
+      std::rethrow_exception(first_error);
+    }
     try {
       fn(shards.front());
     } catch (...) {
@@ -1146,6 +1171,66 @@ private:
     }
   }
 
+  class ShardExecutor {
+  public:
+    static constexpr size_t kMaxWorkers = 16;
+
+    ShardExecutor() = default;
+    ~ShardExecutor() {
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        stop_ = true;
+      }
+      cv_.notify_all();
+      for (auto& worker : workers_) {
+        if (worker.joinable()) {
+          worker.join();
+        }
+      }
+    }
+
+    ShardExecutor(const ShardExecutor&)            = delete;
+    ShardExecutor& operator=(const ShardExecutor&) = delete;
+
+    void Enqueue(size_t desired_workers, std::function<void()> task) {
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stop_) {
+          throw std::runtime_error("ShardExecutor is stopping");
+        }
+        const size_t target = std::min(desired_workers, kMaxWorkers);
+        while (workers_.size() < target) {
+          workers_.emplace_back([this]() { WorkerLoop(); });
+        }
+        tasks_.push(std::move(task));
+      }
+      cv_.notify_one();
+    }
+
+  private:
+    void WorkerLoop() {
+      while (true) {
+        std::function<void()> task;
+        {
+          std::unique_lock<std::mutex> lock(mu_);
+          cv_.wait(lock, [this]() { return stop_ || !tasks_.empty(); });
+          if (stop_ && tasks_.empty()) {
+            return;
+          }
+          task = std::move(tasks_.front());
+          tasks_.pop();
+        }
+        task();
+      }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::queue<std::function<void()>> tasks_;
+    std::vector<std::thread> workers_;
+    bool stop_ = false;
+  };
+
   const char* transport_name_;
 
   // Config
@@ -1158,6 +1243,10 @@ private:
 
   // Single-shard clients (one per server entry).
   std::vector<std::unique_ptr<ClientT>> clients_;
+
+  // Declared after clients_ so all worker threads join before clients_ are
+  // destroyed.
+  mutable ShardExecutor shard_executor_;
 
   // Logical shard id -> index in clients_.
   std::unordered_map<int, int> shard_to_client_index_;
