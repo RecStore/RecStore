@@ -1718,4 +1718,76 @@ TEST_F(OptimizerKvTest, SgdFlatFallbackPersistsCopiedReadUpdates) {
   }
 }
 
+TEST_F(OptimizerKvTest, AdamWRejectsTableId63SentinelCollision) {
+  auto engine =
+      std::make_unique<CountingComposite>(DramConfig(32, 4, "tag-adamw-63"));
+  AdamW optimizer(0.01f);
+  EmbeddingTableConfig config;
+  config.table_id       = 63;
+  config.num_embeddings = 16;
+  config.embedding_dim  = 4;
+  EXPECT_THROW(optimizer.Init({"t63"}, config, engine.get()),
+               std::runtime_error);
+}
+
+TEST_F(OptimizerKvTest, UpdateFlatChecksEveryKeyTag) {
+  auto engine =
+      std::make_unique<CountingComposite>(DramConfig(32, 4, "tag-check-all"));
+  EmbeddingTableConfig config;
+  config.table_id       = 1;
+  config.num_embeddings = 16;
+  config.embedding_dim  = 4;
+  const std::vector<float> grads(8, 0.1f);
+
+  {
+    EmbeddingTableConfig c = config;
+    c.table_id             = 1;
+    SGD sgd(0.01f);
+    ASSERT_GT(sgd.Init({"t_sgd"}, c, engine.get()), 0);
+    const TAG_TYPE good_tag = MakeTensorTag(1, 0, 1);
+    const TAG_TYPE bad_tag  = static_cast<TAG_TYPE>(good_tag + 1);
+    const std::vector<uint64_t> bad_keys{
+        TaggedKey(1, good_tag), TaggedKey(2, bad_tag)};
+    EXPECT_THROW(sgd.UpdateFlat("t_sgd", bad_keys, grads.data(), 2, 4, 0),
+                 std::runtime_error);
+  }
+  {
+    EmbeddingTableConfig c = config;
+    c.table_id             = 2;
+    AdaGrad adagrad(0.01f, 1e-8f);
+    ASSERT_GT(adagrad.Init({"t_ada"}, c, engine.get()), 0);
+    const TAG_TYPE good_tag = MakeTensorTag(2, 0, 2);
+    const TAG_TYPE bad_tag  = static_cast<TAG_TYPE>(good_tag + 1);
+    const std::vector<uint64_t> bad_keys{
+        TaggedKey(1, good_tag), TaggedKey(2, bad_tag)};
+    EXPECT_THROW(adagrad.UpdateFlat("t_ada", bad_keys, grads.data(), 2, 4, 0),
+                 std::runtime_error);
+  }
+  {
+    EmbeddingTableConfig c = config;
+    c.table_id             = 3;
+    RowWiseAdaGrad rw(0.01f, 1e-8f);
+    ASSERT_GT(rw.Init({"t_rw"}, c, engine.get()), 0);
+    const TAG_TYPE good_tag = MakeTensorTag(3, 0, 2);
+    const TAG_TYPE bad_tag  = static_cast<TAG_TYPE>(good_tag + 1);
+    const std::vector<uint64_t> bad_keys{
+        TaggedKey(1, good_tag), TaggedKey(2, bad_tag)};
+    EXPECT_THROW(rw.UpdateFlat("t_rw", bad_keys, grads.data(), 2, 4, 0),
+                 std::runtime_error);
+  }
+  {
+    EmbeddingTableConfig c = config;
+    c.table_id             = 4;
+    AdamW adamw(0.01f);
+    ASSERT_GT(adamw.Init({"t_adamw"}, c, engine.get()), 0);
+    const TAG_TYPE good_tag =
+        MakeTensorTag(4, AdamW::kTensorParameter, AdamW::kTensorsPerTable);
+    const TAG_TYPE bad_tag = static_cast<TAG_TYPE>(good_tag + 1);
+    const std::vector<uint64_t> bad_keys{
+        TaggedKey(1, good_tag), TaggedKey(2, bad_tag)};
+    EXPECT_THROW(adamw.UpdateFlat("t_adamw", bad_keys, grads.data(), 2, 4, 0),
+                 std::runtime_error);
+  }
+}
+
 } // namespace

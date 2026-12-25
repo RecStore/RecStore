@@ -533,6 +533,143 @@ TEST(KVEngineCompositeRollbackTest, BatchDeleteDrainsQueuedMissInsert) {
   EXPECT_EQ(store_ptr->freed().size(), 1u);
 }
 
+TEST(KVEngineCompositeRollbackTest,
+     AsyncMissingInsertDisabledByPolicySkipsPreInsert) {
+  auto index = std::make_unique<RollbackTestIndex>();
+  auto store = std::make_unique<CountingValueStore>();
+  KVEngineComposite engine(
+      std::move(index), std::move(store), 1, false, 65536, 128);
+  ScopedEnvFlag async_flag("RECSTORE_ASYNC_MISSING_INSERT", "1");
+  engine.SetAsyncMissingInsertAllowed(false);
+
+  constexpr int64_t kDim = 32;
+  const uint64_t key     = 9101;
+  std::vector<float> output(kDim, -1.0f);
+  ASSERT_TRUE(engine.BatchGetFlat(
+      base::ConstArray<uint64_t>(&key, 1), output.data(), 1, kDim, 0));
+  engine.DrainBackgroundWork();
+
+  EXPECT_FALSE(engine.Exists(key, 0));
+  EXPECT_EQ(engine.CheckpointRecordCount(), 0u);
+}
+
+TEST(KVEngineCompositeRollbackTest, ExistsDrainsQueuedMissInsert) {
+  auto index      = std::make_unique<RollbackTestIndex>();
+  auto store      = std::make_unique<CountingValueStore>();
+  auto* store_ptr = store.get();
+  KVEngineComposite engine(
+      std::move(index), std::move(store), 1, false, 65536, 128);
+  ScopedEnvFlag async_flag("RECSTORE_ASYNC_MISSING_INSERT", "1");
+  store_ptr->BlockAllocation();
+
+  constexpr int64_t kDim = 32;
+  const uint64_t key     = 9102;
+  std::vector<float> output(kDim, -1.0f);
+  ASSERT_TRUE(engine.BatchGetFlat(
+      base::ConstArray<uint64_t>(&key, 1), output.data(), 1, kDim, 0));
+  store_ptr->WaitForAllocation();
+
+  std::atomic<bool> exists_result{false};
+  std::atomic<bool> exists_done{false};
+  std::thread reader([&] {
+    exists_result.store(engine.Exists(key, 0), std::memory_order_release);
+    exists_done.store(true, std::memory_order_release);
+  });
+  EXPECT_FALSE(exists_done.load(std::memory_order_acquire));
+  store_ptr->ReleaseAllocation();
+  reader.join();
+
+  EXPECT_TRUE(exists_result.load(std::memory_order_acquire));
+  EXPECT_EQ(engine.CheckpointRecordCount(), 1u);
+}
+
+TEST(KVEngineCompositeRollbackTest,
+     AdamWFlatStagesInPlaceRowsOnPublishFailure) {
+  auto index      = std::make_unique<RollbackTestIndex>();
+  auto* index_ptr = index.get();
+  auto store      = std::make_unique<CountingValueStore>();
+  KVEngineComposite engine(
+      std::move(index), std::move(store), 1, false, 65536, 16);
+
+  constexpr int64_t kDim = 4;
+  const uint64_t row_id  = 42;
+  BaseKV::AdamWUpdateParams params;
+  params.learning_rate     = 0.1f;
+  params.beta1             = 0.9f;
+  params.beta2             = 0.98f;
+  params.epsilon           = 1e-8f;
+  params.weight_decay      = 0.0f;
+  params.correction1       = 10.0f;
+  params.correction2       = 50.0f;
+  params.parameter_tag     = 0;
+  params.first_moment_tag  = 1;
+  params.second_moment_tag = 2;
+
+  const uint64_t param_key = (uint64_t{0} << 56) | row_id;
+  const uint64_t m1_key    = (uint64_t{1} << 56) | row_id;
+  const uint64_t m2_key    = (uint64_t{2} << 56) | row_id;
+  std::vector<float> init_param(kDim, 1.5f);
+  engine.Put(param_key,
+             std::string_view(reinterpret_cast<const char*>(init_param.data()),
+                              init_param.size() * sizeof(float)),
+             0);
+  // Refuse the second moment key so publishing the missing rows fails.
+  index_ptr->Refuse(m2_key);
+
+  std::vector<float> grads(kDim, 2.0f);
+  EXPECT_THROW(
+      engine.ApplyAdamWUpdateFlat(
+          base::ConstArray<uint64_t>(&row_id, 1),
+          grads.data(),
+          1,
+          kDim,
+          params,
+          0),
+      std::runtime_error);
+
+  // The existing in-place param row must stay completely unmodified.
+  std::string stored_param;
+  engine.Get(param_key, stored_param, 0);
+  ASSERT_EQ(stored_param.size(), init_param.size() * sizeof(float));
+  const auto* floats = reinterpret_cast<const float*>(stored_param.data());
+  for (int64_t col = 0; col < kDim; ++col) {
+    EXPECT_FLOAT_EQ(floats[col], 1.5f);
+  }
+  EXPECT_FALSE(engine.Exists(m2_key, 0));
+  (void)m1_key;
+}
+
+TEST(IndexCapabilityTest, DefaultUtilizationDoesNotAbort) {
+  struct MinimalIndex : public Index {
+    explicit MinimalIndex(const BaseKVConfig& cfg) : Index(cfg) {}
+    void Get(Key_t, Value_t& p, unsigned) override { p = NONE; }
+    Value_t Put(Key_t, Value_t, unsigned) override { return NONE; }
+    void BatchPut(base::ConstArray<Key_t>, Value_t*, unsigned) override {}
+    void BatchGet(base::ConstArray<Key_t>, Value_t*, unsigned) override {}
+    DeleteStatus Delete(Key_t&, Value_t*) override {
+      return DeleteStatus::kUnsupported;
+    }
+  };
+  MinimalIndex idx(BaseKVConfig{});
+  EXPECT_LT(idx.Utilization(), 0.0);
+  EXPECT_EQ(idx.Capacity(), 0u);
+}
+
+TEST(IndexCapabilityTest, DramPetHashAndUnorderedMapReportUtilization) {
+  BaseKVConfig cfg;
+  cfg.json_config_["capacity"] = 64;
+  DramPetHashIndex pet_idx(cfg);
+  EXPECT_DOUBLE_EQ(pet_idx.Utilization(), 0.0);
+  pet_idx.Put(1, 10, 0);
+  EXPECT_GT(pet_idx.Utilization(), 0.0);
+
+  DramUnorderedMapIndex map_idx(cfg);
+  EXPECT_DOUBLE_EQ(map_idx.Utilization(), 0.0);
+  map_idx.Put(1, 10, 0);
+  EXPECT_GT(map_idx.Utilization(), 0.0);
+  EXPECT_EQ(map_idx.Capacity(), 1u);
+}
+
 TEST(LoadDBHelperTest, RejectsValuesLargerThanTheStagingBuffer) {
   // Both PreLoadDB branches stage rows in a fixed 32KB buffer. The guard fires
   // before kv_ is touched, so a null backend is safe here.
@@ -4096,4 +4233,101 @@ TEST(KVEngineCompositeBatchPutTest,
 
   engine.reset();
   std::filesystem::remove_all(test_dir);
+}
+
+TEST(DramValueStoreRegressionTest, DirectPtrNoneReturnsNull) {
+  BaseKVConfig config;
+  config.json_config_ = {
+      {"path", "/tmp/recstore_direct_ptr_none"},
+      {"capacity", 16},
+      {"value_size", 16},
+      {"value",
+       {{"type", "DRAM_VALUE_STORE"},
+        {"path", "/tmp/recstore_direct_ptr_none"},
+        {"default_value_size_hint", 16},
+        {"dram_allocator",
+         {{"type", "R2_SLAB"}, {"capacity_bytes", 1 << 20}}}}},
+  };
+  DramValueStore store(config);
+  EXPECT_EQ(store.DirectPtr(kValueHandleNone), nullptr);
+}
+
+TEST(KVEngineCompositeRegressionTest, BatchPutMismatchThrowsInvalidArgument) {
+  BaseKVConfig cfg;
+  cfg.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 64},
+      {"index", {{"type", "DRAM_EXTENDIBLE_HASH"}, {"initial_capacity", 64}}},
+      {"value",
+       {{"type", "DRAM_VALUE_STORE"},
+        {"path", "/tmp/recstore_reg_batchput"},
+        {"default_value_size_hint", 16},
+        {"dram_allocator",
+         {{"type", "R2_SLAB"}, {"capacity_bytes", 1 << 20}}}}}};
+  auto engine = CreateCompositeEngine(cfg);
+  const std::vector<uint64_t> keys{1, 2};
+  std::vector<base::ConstArray<float>> values;
+  EXPECT_THROW(engine->BatchPut(base::ConstArray<uint64_t>(keys), &values, 0),
+               std::invalid_argument);
+}
+
+TEST(KVEngineCompositeRegressionTest, BulkLoadDeduplicatesKeepingLastValue) {
+  BaseKVConfig cfg;
+  cfg.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 64},
+      {"index", {{"type", "DRAM_EXTENDIBLE_HASH"}, {"initial_capacity", 64}}},
+      {"value",
+       {{"type", "DRAM_VALUE_STORE"},
+        {"path", "/tmp/recstore_reg_bulkload"},
+        {"default_value_size_hint", 4 * sizeof(float)},
+        {"dram_allocator",
+         {{"type", "R2_SLAB"}, {"capacity_bytes", 64 << 20}}}}}};
+  auto engine = CreateCompositeEngine(cfg);
+  const std::vector<uint64_t> keys{10, 20, 10};
+  const std::vector<float> values{
+      1.0f,
+      1.0f,
+      1.0f,
+      1.0f,
+      2.0f,
+      2.0f,
+      2.0f,
+      2.0f,
+      3.0f,
+      3.0f,
+      3.0f,
+      3.0f,
+  };
+  engine->BulkLoad(base::ConstArray<uint64_t>(keys), values.data());
+  std::string out;
+  engine->Get(10, out, 0);
+  ASSERT_EQ(out.size(), 4 * sizeof(float));
+  const float* row = reinterpret_cast<const float*>(out.data());
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_FLOAT_EQ(row[i], 3.0f);
+  }
+  EXPECT_EQ(engine->ActiveKeyCount(), 2u);
+}
+
+TEST(KVEngineCompositeRegressionTest, TrackKeyAcceptsHighTid) {
+  BaseKVConfig cfg;
+  cfg.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 64},
+      {"num_threads", 2},
+      {"index", {{"type", "DRAM_EXTENDIBLE_HASH"}, {"initial_capacity", 64}}},
+      {"value",
+       {{"type", "DRAM_VALUE_STORE"},
+        {"path", "/tmp/recstore_reg_hightid"},
+        {"default_value_size_hint", 4 * sizeof(float)},
+        {"dram_allocator",
+         {{"type", "R2_SLAB"}, {"capacity_bytes", 64 << 20}}}}}};
+  auto engine = CreateCompositeEngine(cfg);
+  const std::array<float, 4> row{1.0f, 2.0f, 3.0f, 4.0f};
+  engine->Put(
+      77,
+      std::string_view(reinterpret_cast<const char*>(row.data()), sizeof(row)),
+      64);
+  EXPECT_EQ(engine->ActiveKeyCount(), 1u);
 }

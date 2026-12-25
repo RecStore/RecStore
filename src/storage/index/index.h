@@ -86,8 +86,8 @@ public:
   // False when Delete() would always report kUnsupported, so callers can skip
   // a per-key Delete/Get scan and log one clear error instead.
   virtual bool SupportsDelete() const { return true; }
-  virtual double Utilization() { LOG(FATAL) << "not implemented"; }
-  virtual size_t Capacity() { LOG(FATAL) << "not implemented"; }
+  virtual double Utilization() { return -1.0; }
+  virtual size_t Capacity() { return 0; }
   virtual void BulkLoad(base::ConstArray<uint64_t> keys, const void* value) {
     LOG(FATAL) << "not implemented";
   };

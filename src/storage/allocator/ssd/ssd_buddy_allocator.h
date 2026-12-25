@@ -1,8 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -68,20 +70,117 @@ public:
   }
 
   size_t Read(uint64_t block_addr, void* out_buf, size_t buf_size) override {
-    std::lock_guard<std::mutex> lock(io_mu_);
-    uint32_t data_size = 0;
-    uint32_t level     = 0;
-    ReadHeaderUnlocked(block_addr, data_size, level);
+    const int level           = AllocationLevel(block_addr);
     const uint64_t block_size = static_cast<uint64_t>(min_block_size_) << level;
-    const PageID_t start      = BlockByteOffset(block_addr) / PAGE_SIZE;
-    const uint64_t page_off   = BlockByteOffset(block_addr) % PAGE_SIZE;
+    const uint64_t byte_offset = BlockByteOffset(block_addr);
+    const PageID_t start       = byte_offset / PAGE_SIZE;
+    const uint64_t page_off    = byte_offset % PAGE_SIZE;
     const uint64_t pages = (page_off + block_size + PAGE_SIZE - 1) / PAGE_SIZE;
-    char* buf            = backend_->AllocateBuffer(pages);
-    backend_->BatchReadPages({{start, buf, pages}});
-    const size_t actual = std::min(buf_size, static_cast<size_t>(data_size));
-    std::memcpy(out_buf, buf + page_off + kHeaderSize, actual);
+    std::vector<std::shared_lock<std::shared_mutex>> locks;
+    LockStripesShared(start, pages, locks);
+    char* buf     = backend_->AllocateBuffer(pages);
+    size_t actual = 0;
+    try {
+      backend_->BatchReadPages({{start, buf, pages}});
+      uint32_t data_size = 0;
+      std::memcpy(&data_size, buf + page_off, sizeof(data_size));
+      const size_t max_payload = static_cast<size_t>(block_size - kHeaderSize);
+      const size_t clamped =
+          std::min(static_cast<size_t>(data_size), max_payload);
+      actual = std::min(buf_size, clamped);
+      if (out_buf != nullptr && actual > 0) {
+        std::memcpy(out_buf, buf + page_off + kHeaderSize, actual);
+      }
+    } catch (...) {
+      backend_->FreeBuffer(buf);
+      throw;
+    }
     backend_->FreeBuffer(buf);
     return actual;
+  }
+
+  void BatchRead(const std::vector<ReadEntry>& entries,
+                 std::vector<size_t>& out_sizes) override {
+    out_sizes.assign(entries.size(), 0);
+    if (entries.empty()) {
+      return;
+    }
+    struct ReadPlan {
+      size_t entry_idx  = 0;
+      PageID_t start    = 0;
+      uint64_t page_off = 0;
+      uint64_t pages    = 0;
+      size_t buf_offset = 0;
+      size_t slot_cap   = 0;
+    };
+    std::vector<ReadPlan> plans;
+    plans.reserve(entries.size());
+    std::vector<uint64_t> stripe_ids;
+    uint64_t total_pages = 0;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      for (size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].handle == 0 || entries[i].handle == kInvalidHandle) {
+          continue;
+        }
+        const int level = allocated_levels_.at(entries[i].handle);
+        const uint64_t block_size =
+            static_cast<uint64_t>(min_block_size_) << level;
+        const uint64_t byte_offset = BlockByteOffset(entries[i].handle);
+        const PageID_t start       = byte_offset / PAGE_SIZE;
+        const uint64_t page_off    = byte_offset % PAGE_SIZE;
+        const uint64_t pages =
+            (page_off + block_size + PAGE_SIZE - 1) / PAGE_SIZE;
+        plans.push_back(
+            {i,
+             start,
+             page_off,
+             pages,
+             total_pages,
+             static_cast<size_t>(block_size - kHeaderSize)});
+        total_pages += pages;
+        for (uint64_t p = 0; p < pages; ++p) {
+          stripe_ids.push_back((start + p) & (kIoStripeCount - 1));
+        }
+      }
+    }
+    if (plans.empty()) {
+      return;
+    }
+    std::sort(stripe_ids.begin(), stripe_ids.end());
+    stripe_ids.erase(
+        std::unique(stripe_ids.begin(), stripe_ids.end()), stripe_ids.end());
+    std::vector<std::shared_lock<std::shared_mutex>> locks;
+    locks.reserve(stripe_ids.size());
+    for (uint64_t sid : stripe_ids) {
+      locks.emplace_back(io_stripes_[sid]);
+    }
+    char* buf = backend_->AllocateBuffer(total_pages);
+    std::vector<IOBackend::IOEntry> io_entries;
+    io_entries.reserve(plans.size());
+    for (const auto& plan : plans) {
+      io_entries.push_back(
+          {plan.start, buf + plan.buf_offset * PAGE_SIZE, plan.pages});
+    }
+    try {
+      backend_->BatchReadPages(io_entries);
+      for (const auto& plan : plans) {
+        const char* slot   = buf + plan.buf_offset * PAGE_SIZE + plan.page_off;
+        uint32_t data_size = 0;
+        std::memcpy(&data_size, slot, sizeof(data_size));
+        const size_t actual =
+            std::min(static_cast<size_t>(data_size), plan.slot_cap);
+        if (entries[plan.entry_idx].out_buf != nullptr && actual > 0) {
+          std::memcpy(
+              entries[plan.entry_idx].out_buf, slot + kHeaderSize, actual);
+        }
+        out_sizes[plan.entry_idx] = actual;
+      }
+    } catch (...) {
+      backend_->FreeBuffer(buf);
+      throw;
+    }
+    backend_->FreeBuffer(buf);
   }
 
   uint64_t AllocAndWrite(const void* data, size_t data_size) override {
@@ -157,44 +256,77 @@ private:
     return base_byte_offset_ + block_addr * min_block_size_;
   }
 
+  void LockStripesShared(
+      PageID_t start,
+      uint64_t pages,
+      std::vector<std::shared_lock<std::shared_mutex>>& locks) const {
+    std::vector<uint64_t> ids;
+    ids.reserve(std::min<uint64_t>(pages, kIoStripeCount));
+    for (uint64_t p = 0; p < pages; ++p) {
+      ids.push_back((start + p) & (kIoStripeCount - 1));
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    locks.reserve(ids.size());
+    for (uint64_t id : ids) {
+      locks.emplace_back(io_stripes_[id]);
+    }
+  }
+
+  void LockStripesUnique(
+      PageID_t start,
+      uint64_t pages,
+      std::vector<std::unique_lock<std::shared_mutex>>& locks) const {
+    std::vector<uint64_t> ids;
+    ids.reserve(std::min<uint64_t>(pages, kIoStripeCount));
+    for (uint64_t p = 0; p < pages; ++p) {
+      ids.push_back((start + p) & (kIoStripeCount - 1));
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    locks.reserve(ids.size());
+    for (uint64_t id : ids) {
+      locks.emplace_back(io_stripes_[id]);
+    }
+  }
+
   void WriteWithLevel(
       uint64_t block_addr, int level, const void* data, size_t data_size) {
-    std::lock_guard<std::mutex> lock(io_mu_);
     const uint64_t block_size = static_cast<uint64_t>(min_block_size_) << level;
     const uint64_t byte_offset = BlockByteOffset(block_addr);
     const PageID_t start       = byte_offset / PAGE_SIZE;
     const uint64_t page_off    = byte_offset % PAGE_SIZE;
     const uint64_t pages = (page_off + block_size + PAGE_SIZE - 1) / PAGE_SIZE;
+    std::vector<std::unique_lock<std::shared_mutex>> locks;
+    LockStripesUnique(start, pages, locks);
     char* buf            = backend_->AllocateBuffer(pages);
-    backend_->BatchReadPages({{start, buf, pages}});
-    const uint32_t n = static_cast<uint32_t>(data_size);
-    const uint32_t l = static_cast<uint32_t>(level);
-    std::memcpy(buf + page_off, &n, sizeof(n));
-    std::memcpy(buf + page_off + sizeof(n), &l, sizeof(l));
-    std::memcpy(buf + page_off + kHeaderSize, data, data_size);
-    backend_->BatchWritePages({{start, buf, pages}});
+    const bool full_page = (page_off == 0) && (block_size >= PAGE_SIZE) &&
+                           (kHeaderSize + data_size == pages * PAGE_SIZE);
+    try {
+      if (!full_page) {
+        backend_->BatchReadPages({{start, buf, pages}});
+      }
+      const uint32_t n = static_cast<uint32_t>(data_size);
+      const uint32_t l = static_cast<uint32_t>(level);
+      std::memcpy(buf + page_off, &n, sizeof(n));
+      std::memcpy(buf + page_off + sizeof(n), &l, sizeof(l));
+      std::memcpy(buf + page_off + kHeaderSize, data, data_size);
+      backend_->BatchWritePages({{start, buf, pages}});
+    } catch (...) {
+      backend_->FreeBuffer(buf);
+      throw;
+    }
     backend_->FreeBuffer(buf);
   }
 
-  void ReadHeaderUnlocked(
-      uint64_t block_addr, uint32_t& data_size, uint32_t& level) {
-    const uint64_t byte_offset = BlockByteOffset(block_addr);
-    const PageID_t start       = byte_offset / PAGE_SIZE;
-    const uint64_t page_off    = byte_offset % PAGE_SIZE;
-    char* buf                  = backend_->AllocateBuffer();
-    backend_->ReadPage(start, buf);
-    std::memcpy(&data_size, buf + page_off, sizeof(data_size));
-    std::memcpy(&level, buf + page_off + sizeof(data_size), sizeof(level));
-    backend_->FreeBuffer(buf);
-  }
-
+  static constexpr uint64_t kIoStripeCount = 64;
   IOBackend* backend_;
   const int min_block_size_;
   const int num_levels_;
   const uint64_t total_min_blocks_;
   const uint64_t base_byte_offset_;
   mutable std::mutex mu_;
-  mutable std::mutex io_mu_;
+  mutable std::array<std::shared_mutex, kIoStripeCount> io_stripes_;
   std::vector<std::unordered_set<uint64_t>> free_lists_;
   // Allocation sizes exist before the first write and survive shorter rewrites.
   std::unordered_map<uint64_t, int> allocated_levels_;

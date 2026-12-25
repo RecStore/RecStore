@@ -203,9 +203,18 @@ public:
 
   bool Exists(const uint64_t key, unsigned tid) override {
     (void)tid;
+    // Drain queued miss pre-inserts so Exists() observes a deterministic view.
+    WaitForMissingInserts();
     Value_t handle = kValueHandleNone;
     index_->Get(key, handle);
     return handle != kValueHandleNone;
+  }
+
+  void SetAsyncMissingInsertAllowed(bool allowed) override {
+    async_missing_insert_allowed_.store(allowed, std::memory_order_release);
+    if (!allowed) {
+      WaitForMissingInserts();
+    }
   }
 
   void RegisterTableValueSize(uint8_t tag, size_t value_bytes) override {
@@ -226,6 +235,7 @@ public:
   void Put(const uint64_t key,
            const std::string_view& value,
            unsigned tid) override {
+    WaitForMissingInserts();
     WaitForRetirementBudget();
     auto online_lock = LockOnlineWrite();
     BumpOnlineGeneration();
@@ -237,12 +247,13 @@ public:
                 std::vector<base::ConstArray<float>>* values,
                 unsigned tid) override {
     if (values == nullptr || keys.Size() != static_cast<int>(values->size())) {
-      LOG(FATAL) << "KVEngine::BatchPut size mismatch";
+      throw std::invalid_argument("KVEngine::BatchPut size mismatch");
     }
     (void)tid;
     if (keys.Size() == 0) {
       return;
     }
+    WaitForMissingInserts();
     WaitForRetirementBudget();
     auto online_lock = LockOnlineWrite();
     BumpOnlineGeneration();
@@ -492,7 +503,8 @@ public:
     }
     thread_local std::vector<uint64_t> async_missing_keys;
     async_missing_keys.clear();
-    if (AsyncMissingInsertEnabled()) {
+    if (AsyncMissingInsertEnabled() &&
+        async_missing_insert_allowed_.load(std::memory_order_acquire)) {
       async_missing_keys.reserve(handles.size());
       for (size_t row = 0; row < handles.size(); ++row) {
         if (handles[row] == kValueHandleNone)
@@ -631,10 +643,12 @@ public:
   }
 
   void EnqueueMissingRows(const std::vector<uint64_t>& keys, int64_t dim) {
-    if (keys.empty() || !AsyncMissingInsertEnabled())
+    if (keys.empty() || !AsyncMissingInsertEnabled() ||
+        !async_missing_insert_allowed_.load(std::memory_order_acquire))
       return;
     std::lock_guard<std::mutex> lock(missing_mu_);
-    if (missing_disabled_ || missing_stop_)
+    if (missing_disabled_ || missing_stop_ ||
+        !async_missing_insert_allowed_.load(std::memory_order_acquire))
       return;
     // Bound the backlog: a caller that only reads and never reaches the update
     // barrier must not grow the queue without limit. Dropped keys are still
@@ -652,10 +666,16 @@ public:
     }
     missing_queued_keys_ += keys.size();
     missing_queue_.push_back(MissingInsertJob{keys, dim});
+    missing_pending_.store(true, std::memory_order_release);
     missing_cv_.notify_one();
   }
 
   void WaitForMissingInserts() {
+    // Fast path when no job is queued or active and no worker error is pending.
+    if (!missing_pending_.load(std::memory_order_acquire) &&
+        !missing_has_error_.load(std::memory_order_acquire)) {
+      return;
+    }
     // Drain even when the feature is currently off: a job queued while it was
     // on must still be observed, otherwise the following update can race the
     // queued publication.
@@ -668,6 +688,7 @@ public:
       // itself, so a worker failure must not fail training.
       LOG(ERROR) << "async missing-row pre-insert failed; disabled";
       missing_error_ = nullptr;
+      missing_has_error_.store(false, std::memory_order_release);
     }
   }
 
@@ -679,8 +700,10 @@ public:
         missing_cv_.wait(lock, [this] {
           return missing_stop_ || !missing_queue_.empty();
         });
-        if (missing_stop_ && missing_queue_.empty())
+        if (missing_stop_ && missing_queue_.empty()) {
+          missing_pending_.store(false, std::memory_order_release);
           return;
+        }
         job = std::move(missing_queue_.front());
         missing_queue_.pop_front();
         missing_queued_keys_ -= job.keys.size();
@@ -692,6 +715,7 @@ public:
         std::lock_guard<std::mutex> lock(missing_mu_);
         if (!missing_error_)
           missing_error_ = std::current_exception();
+        missing_has_error_.store(true, std::memory_order_release);
         missing_disabled_ = true;
         missing_queue_.clear();
         missing_queued_keys_ = 0;
@@ -699,6 +723,9 @@ public:
       {
         std::lock_guard<std::mutex> lock(missing_mu_);
         missing_active_ = false;
+        if (missing_queue_.empty()) {
+          missing_pending_.store(false, std::memory_order_release);
+        }
         missing_cv_.notify_all();
       }
     }
@@ -794,6 +821,9 @@ public:
       // kMissingQueueKeyLimit rows during teardown.
       missing_queue_.clear();
       missing_queued_keys_ = 0;
+      if (!missing_active_) {
+        missing_pending_.store(false, std::memory_order_release);
+      }
     }
     missing_cv_.notify_all();
     if (missing_thread_.joinable())
@@ -1080,6 +1110,9 @@ public:
     }
     if (!missing_keys.empty() && MissingBatchInsertEnabled()) {
       ValidateOnlineRowSize(row_bytes);
+      for (uint64_t key : missing_keys) {
+        ValidateTableValueSize(key, row_bytes);
+      }
       const auto miss_start =
           stats != nullptr ? clock::now() : clock::time_point{};
       std::vector<ValueStore::WriteSpec> specs;
@@ -1101,8 +1134,21 @@ public:
       // Every key here missed the BatchGet above and the batch is deduplicated;
       // the sparse commit path serializes applies per table, so the index can
       // skip the per-key old-value probe.
-      index_->BatchInsertKnownAbsent(
-          base::ConstArray<uint64_t>(missing_keys), handles.data(), tid);
+      try {
+        index_->BatchInsertKnownAbsent(
+            base::ConstArray<uint64_t>(missing_keys), handles.data(), tid);
+      } catch (...) {
+        for (size_t i = 0; i < handles.size(); ++i) {
+          Value_t current = kValueHandleNone;
+          index_->Get(missing_keys[i], current, tid);
+          if (current == handles[i]) {
+            TrackKey(missing_keys[i], tid);
+          } else {
+            RetireHandle(handles[i]);
+          }
+        }
+        throw;
+      }
       const auto index_end =
           stats != nullptr ? clock::now() : clock::time_point{};
       for (uint64_t key : missing_keys)
@@ -1309,9 +1355,9 @@ public:
         return false;
     }
 
-    // The four guards match ApplySgdUpdateFlat's publication order; with
-    // read_epochs_ and online_store_ false on this path they are no-ops today,
-    // so the lock below is what serializes writers.
+    // The four guards match ApplySgdUpdateFlat's publication order; wait for
+    // any queued async miss pre-inserts before inspecting the index.
+    WaitForMissingInserts();
     WaitForRetirementBudget();
     auto read_epoch  = LockReadEpoch();
     auto online_lock = LockOnlineWrite();
@@ -1384,6 +1430,45 @@ public:
       }
     }
 
+    // When any row needs a fresh allocation and index publish (missing or
+    // retained under an active checkpoint dump), validate every publishable
+    // key upfront and stage all in-place rows so an exception during
+    // allocation or publication cannot leave partial mutations on live rows.
+    bool has_staged_publish = false;
+    for (size_t i = 0; i < handles.size(); ++i) {
+      if (row_state[i] == 2 || retained) {
+        has_staged_publish = true;
+        ValidateOnlineRowSize(row_bytes);
+        ValidateTableValueSize(tagged_keys[i], row_bytes);
+      }
+    }
+    std::vector<float> staged_inplace;
+    std::vector<float*> live_inplace_ptrs;
+    std::vector<size_t> live_inplace_slots;
+    if (has_staged_publish) {
+      size_t inplace_count = 0;
+      for (size_t i = 0; i < handles.size(); ++i) {
+        if (row_state[i] == 0) {
+          ++inplace_count;
+        }
+      }
+      staged_inplace.resize(inplace_count * static_cast<size_t>(embedding_dim));
+      live_inplace_ptrs.reserve(inplace_count);
+      live_inplace_slots.reserve(inplace_count);
+      size_t stage_idx = 0;
+      for (size_t i = 0; i < handles.size(); ++i) {
+        if (row_state[i] == 0) {
+          float* dst = staged_inplace.data() +
+                       stage_idx * static_cast<size_t>(embedding_dim);
+          std::memcpy(dst, pointers[i], row_bytes);
+          live_inplace_ptrs.push_back(pointers[i]);
+          live_inplace_slots.push_back(stage_idx);
+          pointers[i] = dst;
+          ++stage_idx;
+        }
+      }
+    }
+
     const float decay = 1.0f - params.learning_rate * params.weight_decay;
     const base::AdamWRowParams row_params{
         params.beta1,
@@ -1406,9 +1491,12 @@ public:
                  row_params);
     }
 
-    // In-place rows need no writeback. Copies are one batched store write when
-    // no dump holds their handles; during a dump and for missing rows they are
-    // published as fresh allocations instead.
+    // In-place rows need no writeback when nothing is staged. Copies are one
+    // batched store write when no dump holds their handles; during a dump and
+    // for missing rows they are allocated and published atomically as a batch
+    // before any staged in-place rows are copied back to live memory.
+    std::vector<uint64_t> publish_keys;
+    std::vector<ValueStore::WriteSpec> publish_specs;
     std::vector<uint64_t> write_handles;
     std::vector<ValueStore::WriteSpec> writes;
     std::vector<uint64_t> publish_keys;
@@ -1423,6 +1511,64 @@ public:
       } else {
         write_handles.push_back(handles[i]);
         writes.push_back({value, row_bytes});
+      }
+    }
+    if (!publish_keys.empty()) {
+      auto new_handles =
+          value_store_->BatchAllocAndWrite(publish_keys, publish_specs);
+      if (new_handles.size() != publish_keys.size()) {
+        RetireHandles(std::move(new_handles));
+        throw std::runtime_error(
+            "KVEngine::ApplyAdamWUpdateFlat allocation size mismatch");
+      }
+      for (size_t i = 0; i < new_handles.size(); ++i) {
+        if (new_handles[i] == kValueHandleNone) {
+          RetireHandles(std::move(new_handles));
+          throw std::runtime_error(
+              "KVEngine::ApplyAdamWUpdateFlat value allocation failed");
+        }
+      }
+      std::vector<Value_t> old_handles(publish_keys.size(), kValueHandleNone);
+      try {
+        index_->BatchPutWithOld(
+            base::ConstArray<uint64_t>(publish_keys),
+            new_handles.data(),
+            old_handles.data(),
+            tid);
+      } catch (...) {
+        for (size_t i = 0; i < publish_keys.size(); ++i) {
+          Value_t current = kValueHandleNone;
+          index_->Get(publish_keys[i], current, tid);
+          if (current != new_handles[i]) {
+            RetireHandle(new_handles[i]);
+            continue;
+          }
+          if (old_handles[i] == kValueHandleNone) {
+            TrackKey(publish_keys[i], tid);
+          } else if (old_handles[i] != new_handles[i]) {
+            RetireHandle(old_handles[i]);
+          }
+        }
+        throw;
+      }
+      size_t retired_count = 0;
+      for (size_t i = 0; i < publish_keys.size(); ++i) {
+        const Value_t old_handle = old_handles[i];
+        if (old_handle == kValueHandleNone) {
+          TrackKey(publish_keys[i], tid);
+        } else if (old_handle != new_handles[i]) {
+          old_handles[retired_count++] = old_handle;
+        }
+      }
+      old_handles.resize(retired_count);
+      RetireHandles(std::move(old_handles));
+    }
+    if (has_staged_publish) {
+      for (size_t i = 0; i < live_inplace_ptrs.size(); ++i) {
+        const float* src =
+            staged_inplace.data() +
+            live_inplace_slots[i] * static_cast<size_t>(embedding_dim);
+        std::memcpy(live_inplace_ptrs[i], src, row_bytes);
       }
     }
     if (!write_handles.empty())
@@ -1480,48 +1626,77 @@ public:
                      const void* value,
                      unsigned tid,
                      BulkLoadStats* stats = nullptr) override {
-    using clock             = std::chrono::steady_clock;
-    const auto total_start  = clock::now();
-    const auto& j           = config_.json_config_;
-    const size_t value_size = j.at("value").value("default_value_size_hint", 0);
+    using clock            = std::chrono::steady_clock;
+    const auto total_start = clock::now();
+    const auto& j          = config_.json_config_;
+    const size_t value_size =
+        (j.contains("value") && j.at("value").is_object())
+            ? j.at("value").value("default_value_size_hint", 0)
+            : 0;
     if (value_size == 0) {
       LOG(FATAL) << "KVEngine::BulkLoad requires value_size hint";
     }
     if (keys.Size() == 0) {
       return;
     }
+    WaitForMissingInserts();
     WaitForRetirementBudget();
     auto online_lock = LockOnlineWrite();
     BumpOnlineGeneration();
     std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     const char* data = reinterpret_cast<const char*>(value);
-    std::vector<ValueStore::WriteSpec> specs;
-    specs.reserve(static_cast<size_t>(keys.Size()));
-    for (int i = 0; i < keys.Size(); ++i) {
-      specs.push_back(ValueStore::WriteSpec{data + i * value_size, value_size});
-    }
     std::vector<uint64_t> bulk_keys;
-    bulk_keys.reserve(static_cast<size_t>(keys.Size()));
+    std::vector<ValueStore::WriteSpec> specs;
+    // Deduplicate keeping the last occurrence so IndexBatchPutWithRollback
+    // never sees duplicate keys or double-retires an old handle on failure.
+    std::unordered_map<uint64_t, size_t> last_index;
+    last_index.reserve(static_cast<size_t>(keys.Size()));
+    bool has_dup = false;
     for (int i = 0; i < keys.Size(); ++i) {
-      bulk_keys.push_back(keys[i]);
+      auto [it, inserted] = last_index.emplace(keys[i], static_cast<size_t>(i));
+      if (!inserted) {
+        it->second = static_cast<size_t>(i);
+        has_dup    = true;
+      }
+    }
+    if (!has_dup) {
+      bulk_keys.reserve(static_cast<size_t>(keys.Size()));
+      specs.reserve(static_cast<size_t>(keys.Size()));
+      for (int i = 0; i < keys.Size(); ++i) {
+        bulk_keys.push_back(keys[i]);
+        specs.push_back(
+            ValueStore::WriteSpec{data + i * value_size, value_size});
+      }
+    } else {
+      bulk_keys.reserve(last_index.size());
+      specs.reserve(last_index.size());
+      for (int i = 0; i < keys.Size(); ++i) {
+        if (last_index[keys[i]] != static_cast<size_t>(i)) {
+          continue;
+        }
+        bulk_keys.push_back(keys[i]);
+        specs.push_back(
+            ValueStore::WriteSpec{data + i * value_size, value_size});
+      }
     }
     const auto prepare_end = clock::now();
     std::vector<uint64_t> handles =
         value_store_->BatchAllocAndWrite(bulk_keys, specs);
     const auto alloc_end = clock::now();
-    if (handles.size() != static_cast<size_t>(keys.Size())) {
+    if (handles.size() != bulk_keys.size()) {
       LOG(FATAL) << "KVEngine::BulkLoad allocation result size mismatch";
     }
-    for (int i = 0; i < keys.Size(); ++i) {
-      if (handles[static_cast<size_t>(i)] == kValueHandleNone) {
-        LOG(FATAL) << "KVEngine bulk value allocation failed, key=" << keys[i]
-                   << " size=" << value_size;
+    for (size_t i = 0; i < bulk_keys.size(); ++i) {
+      if (handles[i] == kValueHandleNone) {
+        LOG(FATAL) << "KVEngine bulk value allocation failed, key="
+                   << bulk_keys[i] << " size=" << value_size;
       }
     }
     const auto validate_end = clock::now();
-    IndexBatchPutWithRollback(keys, handles, tid);
+    const base::ConstArray<uint64_t> put_keys(bulk_keys);
+    IndexBatchPutWithRollback(put_keys, handles, tid);
     const auto index_end = clock::now();
-    TrackKeys(keys, tid);
+    TrackKeys(put_keys, tid);
     const auto track_end = clock::now();
     if (stats != nullptr) {
       auto ns = [](clock::duration duration) {
@@ -1827,8 +2002,14 @@ public:
   }
 
   void Util() override {
-    LOG(INFO) << "KVEngine index utilization=" << index_->Utilization()
-              << " value=" << value_store_->GetInfo();
+    const double util = index_->Utilization();
+    if (util < 0.0) {
+      LOG(INFO) << "KVEngine index utilization=unsupported"
+                << " value=" << value_store_->GetInfo();
+    } else {
+      LOG(INFO) << "KVEngine index utilization=" << util
+                << " value=" << value_store_->GetInfo();
+    }
   }
 
   void DebugInfo() const override {
@@ -1907,6 +2088,19 @@ private:
   static constexpr size_t kCheckpointKeyShardCount = 64;
 
   void WaitForRetirementBudget() {
+    if (checkpoint_retention_active_.load(std::memory_order_acquire) &&
+        checkpoint_deferred_pending_.load(std::memory_order_acquire) >=
+            retired_rows_limit_) {
+      const auto begin = std::chrono::steady_clock::now();
+      std::unique_lock<std::mutex> lock(checkpoint_retire_mu_);
+      checkpoint_retire_cv_.wait(lock, [this] {
+        return !checkpoint_retention_active_.load(std::memory_order_acquire) ||
+               checkpoint_deferred_pending_.load(std::memory_order_acquire) <
+                   retired_rows_limit_;
+      });
+      lock.unlock();
+      retirement_wait_time_.Record(begin);
+    }
     if (!read_epochs_ || retired_rows_pending_.load() < retired_rows_limit_)
       return;
     const auto begin = std::chrono::steady_clock::now();
@@ -1953,6 +2147,8 @@ private:
       return false;
     checkpoint_deferred_retire_.insert(
         checkpoint_deferred_retire_.end(), handles.begin(), handles.end());
+    checkpoint_deferred_pending_.fetch_add(
+        handles.size(), std::memory_order_release);
     return true;
   }
 
@@ -1962,16 +2158,18 @@ private:
   // bytes stay put until Retire() for this to be used.
   void BeginCheckpointRetention() {
     std::lock_guard<std::mutex> lock(checkpoint_retire_mu_);
-    checkpoint_retention_active_.store(true, std::memory_order_relaxed);
+    checkpoint_retention_active_.store(true, std::memory_order_release);
   }
 
   void EndCheckpointRetirement() {
     std::vector<uint64_t> deferred;
     {
       std::lock_guard<std::mutex> lock(checkpoint_retire_mu_);
-      checkpoint_retention_active_.store(false, std::memory_order_relaxed);
+      checkpoint_retention_active_.store(false, std::memory_order_release);
+      checkpoint_deferred_pending_.store(0, std::memory_order_release);
       deferred.swap(checkpoint_deferred_retire_);
     }
+    checkpoint_retire_cv_.notify_all();
     RetireHandles(std::move(deferred));
   }
 
@@ -2227,6 +2425,7 @@ private:
         tagged_keys[tensor * rows + row] = tag | (keys[row] & key_mask);
     }
 
+    WaitForMissingInserts();
     WaitForRetirementBudget();
     auto read_epoch  = LockReadEpoch();
     auto online_lock = LockOnlineWrite();
@@ -2254,6 +2453,10 @@ private:
     param_rows.resize(rows);
     acc_rows.resize(rows);
     for (size_t row = 0; row < rows; ++row) {
+      if (handles[row] == kValueHandleNone ||
+          handles[rows + row] == kValueHandleNone) {
+        return false;
+      }
       const char* param = value_store_->DirectPtr(handles[row]);
       const char* acc   = value_store_->DirectPtr(handles[rows + row]);
       const size_t param_expected = TableValueBytes(tagged_keys[row]);
@@ -3257,7 +3460,7 @@ private:
   }
 
   void TrackKey(uint64_t key, unsigned tid) {
-    ValidateCheckpointTid(tid);
+    (void)tid;
     auto& shard = CheckpointShard(key);
     std::lock_guard<std::mutex> lock(shard.mu);
     if (shard.keys.insert(key).second) {
@@ -3266,7 +3469,7 @@ private:
   }
 
   void TrackKeys(base::ConstArray<uint64_t> keys, unsigned tid) {
-    ValidateCheckpointTid(tid);
+    (void)tid;
     if (keys.Size() >= static_cast<int>(kCheckpointKeyShardCount)) {
       // Bulk loads insert a large batch: take every shard once instead of
       // paying a lock round trip per key.
@@ -3336,6 +3539,7 @@ private:
     try {
       index_->BatchPutWithOld(keys, handles.data(), old_handles.data(), tid);
     } catch (...) {
+      std::unordered_set<Value_t> retired_old;
       for (size_t i = 0; i < handles.size(); ++i) {
         Value_t current = kValueHandleNone;
         index_->Get(keys[static_cast<int>(i)], current, tid);
@@ -3345,7 +3549,8 @@ private:
         }
         if (old_handles[i] == kValueHandleNone) {
           TrackKey(keys[static_cast<int>(i)], tid);
-        } else if (old_handles[i] != handles[i]) {
+        } else if (old_handles[i] != handles[i] &&
+                   retired_old.insert(old_handles[i]).second) {
           RetireHandle(old_handles[i]);
         }
       }
@@ -3461,6 +3666,9 @@ private:
   std::condition_variable missing_cv_;
   std::deque<MissingInsertJob> missing_queue_;
   std::thread missing_thread_;
+  std::atomic<bool> async_missing_insert_allowed_{true};
+  std::atomic<bool> missing_pending_{false};
+  std::atomic<bool> missing_has_error_{false};
   bool missing_stop_          = false;
   bool missing_active_        = false;
   bool missing_disabled_      = false;
@@ -3488,7 +3696,9 @@ private:
   mutable std::mutex checkpoint_save_mu_;
   // Retirement deferred while a checkpoint dumps snapshotted handles.
   mutable std::mutex checkpoint_retire_mu_;
+  std::condition_variable checkpoint_retire_cv_;
   std::atomic<bool> checkpoint_retention_active_{false};
+  std::atomic<uint64_t> checkpoint_deferred_pending_{0};
   std::vector<uint64_t> checkpoint_deferred_retire_;
   std::vector<std::unique_ptr<CheckpointKeyShard>> checkpoint_key_shards_;
   std::atomic<uint64_t> active_key_count_{0};

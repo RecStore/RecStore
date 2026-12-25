@@ -574,7 +574,8 @@ public:
     total_malloc_      = 0;
     last_malloc_block_ = 0;
     memset(used_bits_, 0, block_num_ >> 3);
-    clflushopt_range(used_bits_, block_num_ >> 3);
+    // clflushopt() in persistence.h is unconditionally a no-op, so avoid
+    // iterating millions of empty 64B steps here.
   }
   // 一共使用了多少 8 字节的 block
   int64 total_used() const { return total_used_; }

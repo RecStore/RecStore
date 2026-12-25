@@ -32,6 +32,8 @@ public:
     auto kv_data = shm_kv->Get(key);
     if (kv_data.data)
       value = std::string(kv_data.data, kv_data.size);
+    else
+      value.clear();
   }
 
   void BatchGet(base::ConstArray<uint64> keys,

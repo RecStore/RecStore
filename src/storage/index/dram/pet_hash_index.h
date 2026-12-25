@@ -86,6 +86,13 @@ public:
              ? DeleteStatus::kDeleted
              : DeleteStatus::kNotFound;
   }
+  double Utilization() override {
+    const uint64_t capacity = impl_->Capacity();
+    if (capacity == 0)
+      return 0.0;
+    return static_cast<double>(impl_->Size()) / static_cast<double>(capacity) *
+           100.0;
+  }
   size_t Capacity() override { return impl_->Capacity(); }
 
 private:

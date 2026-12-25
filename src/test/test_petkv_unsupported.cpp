@@ -68,4 +68,11 @@ TEST_F(PetKVUnsupportedTest, ClearDoesNotPretendToResetTheStore) {
   EXPECT_EQ(readback, value);
 }
 
+TEST_F(PetKVUnsupportedTest, GetClearsOutputOnMiss) {
+  KVEnginePetKV engine(MakeConfig());
+  std::string readback = "stale-content";
+  engine.Get(999, readback, 0);
+  EXPECT_TRUE(readback.empty());
+}
+
 } // namespace

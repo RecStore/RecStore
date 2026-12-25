@@ -87,6 +87,7 @@ protected:
   }
 
   void ReadPageSync(PageID_t page_id, char* buffer) override {
+    read_page_calls.fetch_add(1, std::memory_order_relaxed);
     if (read_delay.count() > 0) {
       std::this_thread::sleep_for(read_delay);
     }
@@ -114,6 +115,15 @@ protected:
     }
     std::memcpy(page.data(), buffer, PAGE_SIZE);
   }
+
+  void BatchReadPages(const std::vector<IOEntry>& entries) override {
+    batch_read_calls.fetch_add(1, std::memory_order_relaxed);
+    IOBackend::BatchReadPages(entries);
+  }
+
+public:
+  std::atomic<uint64_t> read_page_calls{0};
+  std::atomic<uint64_t> batch_read_calls{0};
 
 private:
   static BaseKVConfig MakeConfig() {
@@ -953,4 +963,48 @@ TEST(SsdSlabAllocatorTest, CorruptLengthCannotReadTheNextSlot) {
   EXPECT_EQ(output[payload.size()], 'x');
   EXPECT_EQ(alloc.Read(handle, nullptr, output.size()), 0U);
   alloc.Free(handle);
+}
+
+TEST(SsdSlabAllocatorTest, InvalidBlockHandleThrowsInsteadOfWritingPageZero) {
+  InMemoryIOBackend backend;
+  SsdSlabAllocator alloc(&backend, {128}, 64ULL << 20, 0);
+  const uint64_t bogus_local_slot = (uint64_t{1} << 30);
+  const uint64_t bogus_handle     = bogus_local_slot + 1;
+  std::array<char, 128> payload{};
+  payload.fill('z');
+  EXPECT_THROW(alloc.Write(bogus_handle, payload.data(), payload.size()),
+               std::out_of_range);
+  EXPECT_THROW(alloc.Read(bogus_handle, payload.data(), payload.size()),
+               std::out_of_range);
+}
+
+TEST(SsdBuddyAllocatorTest, ReadAvoidsExtraHeaderReadAndBatchReadWorks) {
+  InMemoryIOBackend backend;
+  SsdBuddyAllocator alloc(&backend, 256, 4, 16 * 4096, 0);
+  std::array<char, 120> payload_a;
+  std::array<char, 120> payload_b;
+  payload_a.fill('a');
+  payload_b.fill('b');
+  const uint64_t h1 = alloc.AllocAndWrite(payload_a.data(), payload_a.size());
+  const uint64_t h2 = alloc.AllocAndWrite(payload_b.data(), payload_b.size());
+  ASSERT_NE(h1, SsdBlockAllocator::kInvalidHandle);
+  ASSERT_NE(h2, SsdBlockAllocator::kInvalidHandle);
+
+  const uint64_t single_reads_before = backend.read_page_calls.load();
+  const uint64_t batch_reads_before  = backend.batch_read_calls.load();
+  std::array<char, 120> out_a{};
+  EXPECT_EQ(alloc.Read(h1, out_a.data(), out_a.size()), payload_a.size());
+  EXPECT_EQ(out_a, payload_a);
+  EXPECT_EQ(backend.read_page_calls.load(), single_reads_before + 1);
+  EXPECT_EQ(backend.batch_read_calls.load(), batch_reads_before + 1);
+
+  std::array<char, 120> out_b{};
+  std::vector<size_t> out_sizes;
+  alloc.BatchRead({{h1, out_a.data()}, {h2, out_b.data()}}, out_sizes);
+  ASSERT_EQ(out_sizes.size(), 2u);
+  EXPECT_EQ(out_sizes[0], payload_a.size());
+  EXPECT_EQ(out_sizes[1], payload_b.size());
+  EXPECT_EQ(out_a, payload_a);
+  EXPECT_EQ(out_b, payload_b);
+  EXPECT_EQ(backend.batch_read_calls.load(), batch_reads_before + 2);
 }

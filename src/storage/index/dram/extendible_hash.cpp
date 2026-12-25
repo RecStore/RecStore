@@ -144,6 +144,11 @@ int Block::Insert(
     if (lock < 0)
       return -2;
   }
+  while (insert_lock.test_and_set(std::memory_order_acquire)) {
+#  if defined(__x86_64__) || defined(_M_X64)
+    __builtin_ia32_pause();
+#  endif
+  }
   for (unsigned i = 0; i < kNumSlot; ++i) {
     if (_[i].key == key) {
       Value_t previous =
@@ -151,7 +156,8 @@ int Block::Insert(
       if (old_value != nullptr) {
         *old_value = previous;
       }
-      ret  = i;
+      ret = i;
+      insert_lock.clear(std::memory_order_release);
       lock = sema;
       while (!CAS(&sema, &lock, lock - 1)) {
         lock = sema;
@@ -173,6 +179,7 @@ int Block::Insert(
       LOCK = INVALID;
     }
   }
+  insert_lock.clear(std::memory_order_release);
   lock = sema;
   while (!CAS(&sema, &lock, lock - 1)) {
     lock = sema;
@@ -306,13 +313,26 @@ ExtendibleHash::ExtendibleHash(const BaseKVConfig& config)
               << "ExtendibleHash config has invalid 'initial_capacity'=0";
           return 1;
         }
-        return init_cap;
+        size_t rounded = 1;
+        while (rounded < init_cap &&
+               rounded <= (std::numeric_limits<size_t>::max() >> 1)) {
+          rounded <<= 1;
+        }
+        if (rounded != init_cap) {
+          LOG(WARNING) << "ExtendibleHash rounding 'initial_capacity' from "
+                       << init_cap << " to power of two " << rounded;
+        }
+        return rounded;
       }()},
       global_depth{0} {
   // Customize based on config, e.g.
   LOG(INFO) << "DRAM index init";
-  global_depth = static_cast<size_t>(log2(dir.capacity));
-  for (unsigned i = 0; i < dir.capacity; ++i) {
+  size_t depth = 0;
+  while ((size_t{1} << depth) < dir.capacity) {
+    ++depth;
+  }
+  global_depth = depth;
+  for (size_t i = 0; i < dir.capacity; ++i) {
     dir._[i]          = new Block(global_depth);
     dir._[i]->pattern = i;
   }
@@ -340,8 +360,12 @@ size_t ExtendibleHash::UniqueBlocks() const {
 }
 
 void Directory::LSBUpdate(
-    int local_depth, int global_depth, int dir_cap, int x, Block** s) {
-  int depth_diff = global_depth - local_depth;
+    size_t local_depth,
+    size_t global_depth,
+    size_t dir_cap,
+    size_t x,
+    Block** s) {
+  size_t depth_diff = global_depth - local_depth;
   if (depth_diff == 0) {
     if ((x % dir_cap) >= dir_cap / 2) {
       _[x - dir_cap / 2] = s[0];
@@ -427,7 +451,7 @@ Value_t ExtendibleHash::Insert(Key_t& key, Value_t value) {
 
 #ifdef LSB
     s[0]->pattern = (key_hash % (size_t)mypow(2, s[0]->local_depth - 1));
-    s[1]->pattern = s[0]->pattern + (1 << (s[0]->local_depth - 1));
+    s[1]->pattern = s[0]->pattern + (size_t{1} << (s[0]->local_depth - 1));
 #else
     s[0]->pattern =
         (key_hash >> (8 * sizeof(key_hash) - s[0]->local_depth + 1)) << 1;
@@ -687,8 +711,11 @@ size_t BatchShardIndex() {
 void ExtendibleHash::BatchGet(
     base::ConstArray<Key_t> keys, Value_t* pointers, unsigned tid) {
   (void)tid;
-  if (pointers == nullptr || keys.Size() == 0) {
-    LOG(FATAL) << "Invalid pointers array or empty keys";
+  if (keys.Size() == 0) {
+    return;
+  }
+  if (pointers == nullptr) {
+    LOG(FATAL) << "Invalid pointers array";
   }
   // One shared shard lock for the whole batch: structural writers acquire all
   // shards exclusively (see the header invariant), so one thread-local shard
@@ -722,8 +749,11 @@ void ExtendibleHash::BatchPutImpl(
     Value_t* pointers,
     Value_t* old_pointers,
     unsigned tid) {
-  if (pointers == nullptr || keys.Size() == 0) {
-    LOG(FATAL) << "Invalid pointers array or empty keys";
+  if (keys.Size() == 0) {
+    return;
+  }
+  if (pointers == nullptr) {
+    LOG(FATAL) << "Invalid pointers array";
   }
   const size_t shard_idx = BatchShardIndex();
   size_t i               = 0;
