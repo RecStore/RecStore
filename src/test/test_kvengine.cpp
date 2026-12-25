@@ -2811,6 +2811,82 @@ TEST(KVEngineTableValueSizeTest, RegisteredTagBoundsReadsAndWrites) {
   std::filesystem::remove_all(test_dir);
 }
 
+// The non-direct (BatchRead) branch of BatchGetFlat is used by SSD and tiered
+// stores; it must reject a requested row width that differs from the
+// registered table value size just like the direct branch does.
+TEST(KVEngineTableValueSizeTest, SsdNonDirectReadRejectsMismatchedRowBytes) {
+  std::string reason;
+  if (!test_utils::CanUseIoUring(&reason))
+    GTEST_SKIP() << reason;
+
+  const std::string test_dir =
+      "/tmp/test_kv_ssd_table_value_size_" + std::to_string(getpid());
+  std::filesystem::remove_all(test_dir);
+  std::filesystem::create_directories(test_dir);
+
+  BaseKVConfig config;
+  config.num_threads_ = 2;
+  config.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 1024},
+      {"index", {{"type", "DRAM_UNORDERED_MAP"}}},
+      {"value",
+       {{"type", "SSD_VALUE_STORE"},
+        {"path", test_dir + "/value_pages.db"},
+        {"default_value_size_hint", 512},
+        {"ssd_allocator",
+         {{"type", "SSD_SLAB"},
+          {"capacity_bytes", 128ULL << 20},
+          {"size_classes", {128, 256, 512, 1024, 4096}},
+          {"io",
+           {{"type", "IOURING"},
+            {"queue_depth", 64},
+            {"base_offset_bytes", 4096}}}}}}}};
+  std::unique_ptr<BaseKV> engine = CreateCompositeEngine(config);
+  ASSERT_NE(engine, nullptr);
+
+  constexpr uint8_t kTag          = 21;
+  constexpr int64_t kDim          = 128;
+  constexpr size_t kExpectedBytes = static_cast<size_t>(kDim) * sizeof(float);
+  engine->RegisterTableValueSize(kTag, kExpectedBytes);
+  const uint64_t key = (static_cast<uint64_t>(kTag) << 56) | 1;
+  std::vector<float> row(static_cast<size_t>(kDim));
+  for (int64_t i = 0; i < kDim; ++i)
+    row[static_cast<size_t>(i)] = static_cast<float>(i + 1);
+  engine->Put(key,
+              std::string_view(
+                  reinterpret_cast<const char*>(row.data()), kExpectedBytes),
+              0);
+
+  const std::vector<uint64_t> keys = {key};
+  // Requesting half the registered width used to copy 512 B into a 256 B row.
+  constexpr int64_t kNarrowDim = 64;
+  std::vector<float> narrow(static_cast<size_t>(kNarrowDim) * 2, -7.0f);
+  EXPECT_FALSE(engine->BatchGetFlat(
+      base::ConstArray<uint64_t>(keys), narrow.data(), 1, kNarrowDim, 0));
+  for (size_t i = static_cast<size_t>(kNarrowDim); i < narrow.size(); ++i) {
+    EXPECT_FLOAT_EQ(narrow[i], -7.0f) << "guard overwritten at " << i;
+  }
+
+  // Requesting a wider row used to leave the tail of the row untouched.
+  constexpr int64_t kWideDim = 192;
+  std::vector<float> wide(static_cast<size_t>(kWideDim), -9.0f);
+  EXPECT_FALSE(engine->BatchGetFlat(
+      base::ConstArray<uint64_t>(keys), wide.data(), 1, kWideDim, 0));
+  for (size_t i = 0; i < wide.size(); ++i) {
+    EXPECT_FLOAT_EQ(wide[i], -9.0f) << "row written at " << i;
+  }
+
+  std::vector<float> exact(static_cast<size_t>(kDim), 0.0f);
+  ASSERT_TRUE(engine->BatchGetFlat(
+      base::ConstArray<uint64_t>(keys), exact.data(), 1, kDim, 0));
+  for (int64_t i = 0; i < kDim; ++i)
+    EXPECT_FLOAT_EQ(exact[static_cast<size_t>(i)], row[static_cast<size_t>(i)]);
+
+  engine.reset();
+  std::filesystem::remove_all(test_dir);
+}
+
 TEST(KVEngineTableValueSizeTest,
      RowWiseAdaGradUpdatesNonSizeClassRowsOnR2Slab) {
   const std::string test_dir =

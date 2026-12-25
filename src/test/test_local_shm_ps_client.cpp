@@ -726,6 +726,10 @@ TEST_F(LocalShmPSClientTest, TimedOutGetQuarantinesItsSlot) {
   const uint32_t first_slot = first.slot_id;
   EXPECT_EQ(client.WaitGetParameterFlat(&first), -1);
   EXPECT_TRUE(first.quarantined);
+  // A client-side timeout must not rewrite the shared status_code while the
+  // server may still complete this slot.
+  EXPECT_EQ(client.region_.slot_header(first_slot)->status_code,
+            static_cast<uint32_t>(LocalStatusCode::kOk));
   client.ReleaseGetParameterFlat(&first);
   EXPECT_EQ(client.QuarantinedSlotCount(), 1u);
   // The request never reached the server (still kReady), so the slot must stay

@@ -610,7 +610,15 @@ int RdmaDistributedExecutor::WaitUpdateRpcs(
     for (++index; index < shard_rpcs->size(); ++index) {
       try {
         const auto [client_index, rpc_id] = (*shard_rpcs)[index];
-        ClientAt(client_index)->RevokeRPCResource(rpc_id);
+        auto* client                      = ClientAt(client_index);
+        // Wait for each healthy shard before releasing its slot; revoking an
+        // in-flight RPC would let a new request overwrite a live payload.
+        try {
+          client->WaitUpdateParameter(rpc_id);
+        } catch (...) {
+          // Preserve the first error while still draining later shards.
+        }
+        client->RevokeRPCResource(rpc_id);
       } catch (...) {
         // Preserve the operation error while still releasing later shards.
       }

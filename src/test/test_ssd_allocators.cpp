@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -394,6 +395,83 @@ TEST(SsdBuddyAllocatorTest, AllocatableCapacityMatchesExpected) {
     ++actual;
   }
   EXPECT_EQ(actual, expected);
+}
+
+TEST(SsdBuddyAllocatorTest, RandomAllocFreeNeverOverlapsAndRecoversCapacity) {
+  constexpr int kMinBlockSize       = 64;
+  constexpr int kNumLevels          = 4;
+  constexpr uint64_t kCapacityBytes = kMinBlockSize * 64;
+  constexpr uint64_t kTotalUnits    = kCapacityBytes / kMinBlockSize;
+  InMemoryIOBackend backend;
+  SsdBuddyAllocator alloc(
+      &backend, kMinBlockSize, kNumLevels, kCapacityBytes, 0);
+  std::mt19937 rng(1234567);
+  const std::array<size_t, 6> sizes = {1, 40, 64, 120, 200, 500};
+  std::unordered_map<uint64_t, uint64_t> live;
+  std::vector<uint64_t> order;
+
+  auto check_no_overlap = [&] {
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    ranges.reserve(live.size());
+    for (const auto& entry : live) {
+      ranges.emplace_back(entry.first, entry.first + entry.second);
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i) {
+      ASSERT_LE(ranges[i - 1].second, ranges[i].first)
+          << "overlap between [" << ranges[i - 1].first << ","
+          << ranges[i - 1].second << ") and [" << ranges[i].first << ","
+          << ranges[i].second << ")";
+    }
+  };
+
+  for (int round = 0; round < 10000; ++round) {
+    const bool do_alloc = order.empty() || (rng() % 100 < 60);
+    if (do_alloc) {
+      const size_t size     = sizes[rng() % sizes.size()];
+      const uint64_t handle = alloc.Alloc(size);
+      if (handle == SsdBlockAllocator::kInvalidHandle)
+        continue;
+      const uint64_t units =
+          uint64_t{1} << BuddyLevelForRequest(size, kMinBlockSize, kNumLevels);
+      ASSERT_GE(handle, 1u);
+      ASSERT_LE(handle + units, kTotalUnits);
+      live.emplace(handle, units);
+      order.push_back(handle);
+    } else {
+      const size_t index    = rng() % order.size();
+      const uint64_t handle = order[index];
+      order[index]          = order.back();
+      order.pop_back();
+      live.erase(handle);
+      alloc.Free(handle);
+    }
+    if (round % 100 == 0)
+      check_no_overlap();
+  }
+
+  for (uint64_t handle : order) {
+    live.erase(handle);
+    alloc.Free(handle);
+  }
+  const size_t expected =
+      ExpectedBuddyAllocCount(1, kMinBlockSize, kNumLevels, kCapacityBytes);
+  ASSERT_EQ(expected, 56u);
+
+  for (int pass = 0; pass < 2; ++pass) {
+    size_t actual = 0;
+    std::vector<uint64_t> handles;
+    while (true) {
+      const uint64_t handle = alloc.Alloc(1);
+      if (handle == SsdBlockAllocator::kInvalidHandle)
+        break;
+      handles.push_back(handle);
+      ++actual;
+    }
+    EXPECT_EQ(actual, expected) << "pass=" << pass;
+    for (uint64_t handle : handles)
+      alloc.Free(handle);
+  }
 }
 
 TEST(SsdBuddyAllocatorTest, OneGiBWith128BAllocHasExpectedUsableCapacity) {

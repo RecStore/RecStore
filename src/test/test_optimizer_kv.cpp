@@ -1529,4 +1529,97 @@ TEST_F(OptimizerKvTest, AdaGradRejectsNegativeDimAndMatchesSsdParity) {
   }
 }
 
+// Copied-read paths (read_epochs and SSD) make the composite engine decline
+// the in-place SGD update, so SGD::UpdateFlat must fetch owned rows, apply
+// duplicates in input order, and publish the updated rows back with BatchPut.
+TEST_F(OptimizerKvTest, SgdFlatFallbackPersistsCopiedReadUpdates) {
+  constexpr int64_t kDim      = 4;
+  constexpr uint64_t kTableId = 37;
+  const size_t row_bytes      = static_cast<size_t>(kDim) * sizeof(float);
+  const uint64_t tag          = MakeTensorTag(kTableId, 0, 1);
+  EmbeddingTableConfig table_config{64, static_cast<uint64_t>(kDim)};
+  table_config.table_id = kTableId;
+
+  auto run_case = [&](BaseKV* engine, const std::string& label) {
+    SCOPED_TRACE(label);
+    SGD optimizer(kLearningRate);
+    optimizer.Init({"table"}, table_config, engine);
+
+    std::unordered_map<uint64_t, std::vector<float>> expected;
+    expected[0] = {1.0f, 2.0f, 3.0f, 4.0f};
+    expected[1] = {-1.0f, 0.5f, 2.0f, -3.0f};
+    for (const auto& entry : expected) {
+      engine->Put(TaggedKey(entry.first, tag), FloatBytes(entry.second), 0);
+    }
+
+    const std::vector<uint64_t> raw_keys = {0, 2, 0, 1, 2, 3};
+    for (int step = 0; step < 3; ++step) {
+      std::vector<uint64_t> keys;
+      keys.reserve(raw_keys.size());
+      std::vector<float> grads(static_cast<size_t>(raw_keys.size()) * kDim);
+      for (size_t row = 0; row < raw_keys.size(); ++row) {
+        keys.push_back(TaggedKey(raw_keys[row], tag));
+        auto& param = expected[raw_keys[row]];
+        if (param.empty())
+          param.assign(static_cast<size_t>(kDim), 0.0f);
+        for (int64_t col = 0; col < kDim; ++col) {
+          const float grad = (step + 1) * 0.1f * static_cast<float>(row + 1) -
+                             0.01f * static_cast<float>(col);
+          grads[row * kDim + static_cast<size_t>(col)] = grad;
+          param[static_cast<size_t>(col)] -= kLearningRate * grad;
+        }
+      }
+      optimizer.UpdateFlat(
+          "table", keys, grads.data(), raw_keys.size(), kDim, 0);
+
+      for (const auto& entry : expected) {
+        std::string value;
+        engine->Get(TaggedKey(entry.first, tag), value, 0);
+        ASSERT_EQ(value.size(), row_bytes)
+            << "key=" << entry.first << " step=" << step;
+        const auto actual = FloatValues(value);
+        for (int64_t col = 0; col < kDim; ++col) {
+          EXPECT_NEAR(actual[static_cast<size_t>(col)],
+                      entry.second[static_cast<size_t>(col)],
+                      1e-6f)
+              << "key=" << entry.first << " step=" << step << " col=" << col;
+        }
+      }
+    }
+  };
+
+  {
+    BaseKVConfig config = DramConfig(64, kDim, "sgd-dram-inplace");
+    auto engine         = std::make_unique<CountingComposite>(
+        std::make_unique<DramUnorderedMapIndex>(config),
+        std::make_unique<DramValueStore>(config),
+        /*num_threads=*/2,
+        /*read_epochs=*/false,
+        /*retired_rows_limit=*/65536,
+        row_bytes);
+    run_case(engine.get(), "dram_in_place");
+  }
+  {
+    BaseKVConfig config = DramConfig(64, kDim, "sgd-dram-read-epochs");
+    auto engine         = std::make_unique<CountingComposite>(
+        std::make_unique<DramUnorderedMapIndex>(config),
+        std::make_unique<DramValueStore>(config),
+        /*num_threads=*/2,
+        /*read_epochs=*/true,
+        /*retired_rows_limit=*/65536,
+        row_bytes);
+    run_case(engine.get(), "dram_read_epochs");
+  }
+  std::string reason;
+  if (!test_utils::CanUseIoUring(&reason)) {
+    GTEST_SKIP() << reason;
+  }
+  {
+    BaseKVConfig config = SsdConfig(64, kDim, "sgd-ssd-read-epochs");
+    config.json_config_["read_epochs"] = true;
+    auto engine = std::make_unique<CountingComposite>(config);
+    run_case(engine.get(), "ssd_read_epochs");
+  }
+}
+
 } // namespace
