@@ -21,11 +21,14 @@ struct GpuCacheLookupResult {
   torch::Tensor values;
   torch::Tensor missing_keys_cpu;
   torch::Tensor missing_positions_cpu;
+  torch::Tensor missing_keys_gpu;
+  torch::Tensor missing_positions_gpu;
   int64_t missing_count = 0;
 };
 
-GpuCacheLookupResult
-QueryGpuCache(const torch::Tensor& keys, int64_t embedding_dim);
+GpuCacheLookupResult QueryGpuCache(const torch::Tensor& keys,
+                                   int64_t embedding_dim,
+                                   bool copy_positions_to_cpu = true);
 // Returns (values, miss_mask). A true entry in miss_mask means the key was not
 // resident when the kernel ran, and the corresponding values row is undefined;
 // the caller must backfill those keys through the ordinary lookup path.

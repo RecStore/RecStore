@@ -58,6 +58,16 @@ public:
 
   void ClearPlan() { last_update_.clear(); }
 
+  void PrunePlan(int64_t committed_step) {
+    for (auto it = last_update_.begin(); it != last_update_.end();) {
+      if (it->second <= committed_step) {
+        it = last_update_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
   std::vector<int64_t> UpdatedIds() const {
     std::vector<int64_t> ids;
     ids.reserve(last_update_.size());
@@ -82,6 +92,9 @@ public:
 
   CacheLookup Lookup(const int64_t* ids, size_t count) {
     CacheLookup result;
+    result.hit_positions.reserve(count);
+    result.hit_slots.reserve(count);
+    result.missing_positions.reserve(count);
     for (size_t i = 0; i < count; ++i) {
       auto it = entries_.find(ids[i]);
       if (it == entries_.end()) {
@@ -105,6 +118,7 @@ public:
     CacheCommit result;
     if (ps_aggregation) {
       std::unordered_set<int64_t> local_only;
+      local_only.reserve(local_count);
       for (size_t i = 0; i < local_count; ++i) {
         if (exclusive[i])
           local_only.insert(local[i]);
@@ -123,6 +137,8 @@ public:
     }
     const auto* ids  = ps_aggregation ? local : active;
     const auto count = ps_aggregation ? local_count : active_count;
+    result.slots.reserve(count);
+    result.rows.reserve(count);
     for (size_t i = 0; i < count; ++i) {
       auto it = entries_.find(ids[i]);
       if (it != entries_.end()) {

@@ -12,12 +12,19 @@ def _quote_single(text: str) -> str:
     return text.replace("'", "'\"'\"'")
 
 
-def ssh_run(host: str, command: str, *, capture: bool = False) -> subprocess.CompletedProcess[str]:
+def ssh_run(
+    host: str,
+    command: str,
+    *,
+    capture: bool = False,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["ssh", host, command],
         check=True,
         text=True,
         capture_output=capture,
+        timeout=timeout,
     )
 
 

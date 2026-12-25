@@ -157,11 +157,28 @@ set(_recstore_wheel_dep_dirs
 # local_shm_ps_server executable and by C++ tests.  The extension needs just
 # liblocal_shm_ps_client.so + liblocal_shm_common.so (see its DT_NEEDED), and
 # nothing dlopen()s the runtime, so shipping it only adds ~35 MB.
+# Project-built runtime shared libraries are installed directly from their
+# CMake targets so clean wheel builds never skip them during configure time.
+set(_recstore_wheel_targets
+    brpc_ps_client
+    dist_brpc_ps_client
+    local_shm_ps_client
+    local_shm_common
+)
+if(TARGET framework_gpu_cache AND TARGET gpu_cache)
+  list(APPEND _recstore_wheel_targets gpu_cache)
+endif()
+foreach(_wheel_target IN LISTS _recstore_wheel_targets)
+  if(TARGET ${_wheel_target})
+    set_property(TARGET ${_wheel_target} APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
+    install(TARGETS ${_wheel_target}
+            LIBRARY DESTINATION recstore/native
+            COMPONENT python)
+  endif()
+endforeach()
+
+# Third-party runtime dependencies are resolved from prebuilt locations.
 set(_recstore_wheel_sonames
-    libbrpc_ps_client.so
-    libdist_brpc_ps_client.so
-    liblocal_shm_ps_client.so
-    liblocal_shm_common.so
     libglog.so.0
     libgflags.so.2.2
     libprotobuf.so.32
@@ -175,9 +192,6 @@ set(_recstore_wheel_sonames
     libcrypto.so.1.1
     libtbb.so.12
 )
-if(TARGET framework_gpu_cache)
-  list(APPEND _recstore_wheel_sonames libgpu_cache.so)
-endif()
 
 set(RECSTORE_WHEEL_NATIVE_DEPS "")
 foreach(_soname IN LISTS _recstore_wheel_sonames)
@@ -273,13 +287,18 @@ else()
   set(RECSTORE_PYTHON_VERSION "unknown")
 endif()
 
+option(RECSTORE_WRITE_SOURCE_VERSION_INFO
+       "Also write generated version_info.py into the source tree for PYTHONPATH runs"
+       OFF)
 set(_recstore_version_info_template
     "${PROJECT_SOURCE_DIR}/src/python/version_info.py.in")
 configure_file("${_recstore_version_info_template}"
                "${CMAKE_BINARY_DIR}/version_info.py" @ONLY)
-configure_file("${_recstore_version_info_template}"
-               "${PROJECT_SOURCE_DIR}/src/python/pytorch/recstore/version_info.py"
-               @ONLY)
+if(RECSTORE_WRITE_SOURCE_VERSION_INFO)
+  configure_file("${_recstore_version_info_template}"
+                 "${PROJECT_SOURCE_DIR}/src/python/pytorch/recstore/version_info.py"
+                 @ONLY)
+endif()
 
 install(FILES "${CMAKE_BINARY_DIR}/version_info.py"
         DESTINATION recstore

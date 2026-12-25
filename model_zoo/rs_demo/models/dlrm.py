@@ -31,24 +31,30 @@ except ImportError:
             def __init__(self, num_sparse_features: int) -> None:
                 super().__init__()
                 self.num_sparse_features = int(num_sparse_features)
+                num_features = self.num_sparse_features + 1
+                row_idx, col_idx = torch.triu_indices(num_features, num_features, offset=1)
+                self.register_buffer("triu_row", row_idx, persistent=False)
+                self.register_buffer("triu_col", col_idx, persistent=False)
 
             def forward(self, embedded_dense, embedded_sparse):
                 features = torch.cat([embedded_dense.unsqueeze(1), embedded_sparse], dim=1)
-                interactions: list[torch.Tensor] = []
                 num_features = features.shape[1]
-                for left in range(num_features):
-                    for right in range(left + 1, num_features):
-                        interactions.append(
-                            (features[:, left, :] * features[:, right, :]).sum(dim=1, keepdim=True)
-                        )
-                if interactions:
-                    pairwise = torch.cat(interactions, dim=1)
+                if num_features == self.num_sparse_features + 1:
+                    row_idx = self.triu_row.to(device=features.device)
+                    col_idx = self.triu_col.to(device=features.device)
                 else:
+                    row_idx, col_idx = torch.triu_indices(
+                        num_features, num_features, offset=1, device=features.device
+                    )
+                if row_idx.numel() == 0:
                     pairwise = torch.empty(
                         (embedded_dense.shape[0], 0),
                         dtype=embedded_dense.dtype,
                         device=embedded_dense.device,
                     )
+                else:
+                    dot_matrix = torch.bmm(features, features.transpose(1, 2))
+                    pairwise = dot_matrix[:, row_idx, col_idx]
                 return torch.cat([embedded_dense, pairwise], dim=1)
 
         class OverArch(torch.nn.Module):

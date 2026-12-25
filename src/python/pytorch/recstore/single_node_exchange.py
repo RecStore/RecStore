@@ -889,58 +889,17 @@ def exchange_sparse_grads(
     return _gather_payloads(payload, world_size=world_size, backend=backend)
 
 
-def reassemble_lookup_embedding_responses(
-    responses: list[LookupEmbeddingResponsePayload],
-    *,
+def _validate_reassembly_detailed(
+    filtered: list[LookupEmbeddingResponsePayload],
     requestor_rank: int,
     total_rows: int,
-) -> torch.Tensor:
-    if not isinstance(total_rows, int) or isinstance(total_rows, bool) or total_rows < 0:
-        raise ValueError(f"total_rows must be a non-negative integer, got {total_rows!r}")
-    filtered = [
-        payload
-        for payload in responses
-        if torch.any(payload.requestor_ranks == int(requestor_rank))
-    ]
-    if total_rows == 0:
-        if not filtered:
-            return torch.empty((0, 0), dtype=torch.float32)
-        embedding_dim = int(filtered[0].embeddings.shape[1])
-        return torch.empty(
-            (0, embedding_dim),
-            dtype=filtered[0].embeddings.dtype,
-            device=filtered[0].embeddings.device,
-        )
-    if not filtered:
-        raise ValueError(f"no lookup embedding responses found for requestor_rank={requestor_rank}")
-
-    embedding_dim = int(filtered[0].embeddings.shape[1])
-    rebuilt = torch.empty(
-        (total_rows, embedding_dim),
-        dtype=filtered[0].embeddings.dtype,
-        device=filtered[0].embeddings.device,
-    )
-    seen_positions = torch.zeros((total_rows,), dtype=torch.bool, device=rebuilt.device)
-
+    device: torch.device,
+) -> None:
+    """Slow diagnostic path invoked only when fast-path validation fails."""
+    seen_positions = torch.zeros((total_rows,), dtype=torch.bool, device=device)
     for payload in filtered:
-        if int(payload.embeddings.shape[1]) != embedding_dim:
-            raise ValueError("embedding response payloads must share the same embedding dimension")
-        if (
-            payload.embeddings.device != rebuilt.device
-            or payload.requestor_ranks.device != rebuilt.device
-            or payload.row_positions.device != rebuilt.device
-        ):
-            payload = LookupEmbeddingResponsePayload(
-                rank=payload.rank,
-                requestor_ranks=payload.requestor_ranks.to(rebuilt.device),
-                row_positions=payload.row_positions.to(rebuilt.device),
-                embeddings=payload.embeddings.to(rebuilt.device),
-            )
-        if payload.embeddings.dtype != rebuilt.dtype:
-            raise ValueError("embedding response payloads must share the same dtype")
         requestor_mask = payload.requestor_ranks == int(requestor_rank)
         selected_positions = payload.row_positions[requestor_mask].to(dtype=torch.int64)
-        selected_embeddings = payload.embeddings[requestor_mask]
         if selected_positions.numel() == 0:
             continue
         out_of_bounds = torch.logical_or(selected_positions < 0, selected_positions >= total_rows)
@@ -958,9 +917,7 @@ def reassemble_lookup_embedding_responses(
         if bool(previously_seen.any().item()):
             duplicate = int(selected_positions[previously_seen][0].item())
             raise ValueError(f"duplicate row position detected during reassembly: {duplicate}")
-        rebuilt.index_copy_(0, selected_positions, selected_embeddings)
         seen_positions.index_fill_(0, selected_positions, True)
-
     if not bool(seen_positions.all().item()):
         missing_positions = (
             torch.nonzero(~seen_positions, as_tuple=False).view(-1).cpu().tolist()
@@ -968,5 +925,94 @@ def reassemble_lookup_embedding_responses(
         raise ValueError(
             "lookup embedding responses did not cover every requested row position; "
             f"missing positions: {missing_positions}"
+        )
+
+
+def reassemble_lookup_embedding_responses(
+    responses: list[LookupEmbeddingResponsePayload],
+    *,
+    requestor_rank: int,
+    total_rows: int,
+) -> torch.Tensor:
+    if not isinstance(total_rows, int) or isinstance(total_rows, bool) or total_rows < 0:
+        raise ValueError(f"total_rows must be a non-negative integer, got {total_rows!r}")
+    if total_rows == 0:
+        for payload in responses:
+            if torch.any(payload.requestor_ranks == int(requestor_rank)):
+                embedding_dim = int(payload.embeddings.shape[1])
+                return torch.empty(
+                    (0, embedding_dim),
+                    dtype=payload.embeddings.dtype,
+                    device=payload.embeddings.device,
+                )
+        return torch.empty((0, 0), dtype=torch.float32)
+
+    if not responses:
+        raise ValueError(f"no lookup embedding responses found for requestor_rank={requestor_rank}")
+
+    target_device = None
+    target_dtype = None
+    embedding_dim = None
+    rebuilt = None
+    seen_counts = None
+    has_oob = None
+    matched_any = None
+
+    normalized_payloads: list[LookupEmbeddingResponsePayload] = []
+    for payload in responses:
+        requestor_mask = payload.requestor_ranks == int(requestor_rank)
+        if target_device is None:
+            if not bool(requestor_mask.any().item()):
+                continue
+            target_device = payload.embeddings.device
+            target_dtype = payload.embeddings.dtype
+            embedding_dim = int(payload.embeddings.shape[1])
+            rebuilt = torch.empty(
+                (total_rows, embedding_dim),
+                dtype=target_dtype,
+                device=target_device,
+            )
+            seen_counts = torch.zeros(
+                (total_rows,), dtype=torch.int32, device=target_device
+            )
+            has_oob = torch.zeros((), dtype=torch.bool, device=target_device)
+            matched_any = torch.ones((), dtype=torch.bool, device=target_device)
+        if int(payload.embeddings.shape[1]) != embedding_dim:
+            raise ValueError("embedding response payloads must share the same embedding dimension")
+        if (
+            payload.embeddings.device != target_device
+            or payload.requestor_ranks.device != target_device
+            or payload.row_positions.device != target_device
+        ):
+            payload = LookupEmbeddingResponsePayload(
+                rank=payload.rank,
+                requestor_ranks=payload.requestor_ranks.to(target_device),
+                row_positions=payload.row_positions.to(target_device),
+                embeddings=payload.embeddings.to(target_device),
+            )
+            requestor_mask = payload.requestor_ranks == int(requestor_rank)
+        if payload.embeddings.dtype != target_dtype:
+            raise ValueError("embedding response payloads must share the same dtype")
+        normalized_payloads.append(payload)
+
+        matched_any = matched_any | requestor_mask.any()
+        selected_positions = payload.row_positions[requestor_mask].to(dtype=torch.int64)
+        selected_embeddings = payload.embeddings[requestor_mask]
+        if selected_positions.numel() == 0:
+            continue
+        oob = torch.logical_or(selected_positions < 0, selected_positions >= total_rows)
+        has_oob = has_oob | oob.any()
+        safe_positions = selected_positions.clamp(0, total_rows - 1)
+        valid_mask = (~oob).to(dtype=torch.int32)
+        seen_counts.index_add_(0, safe_positions, valid_mask)
+        # Only scatter rows that fit in bounds; OOB triggers detailed error below.
+        rebuilt.index_copy_(0, safe_positions, selected_embeddings)
+
+    # Single combined validation sync replaces 4W+1 per-payload syncs and W sorts.
+    if target_device is None or not bool(matched_any.item()):
+        raise ValueError(f"no lookup embedding responses found for requestor_rank={requestor_rank}")
+    if bool(((seen_counts != 1).any() | has_oob).item()):
+        _validate_reassembly_detailed(
+            normalized_payloads, int(requestor_rank), total_rows, target_device
         )
     return rebuilt
