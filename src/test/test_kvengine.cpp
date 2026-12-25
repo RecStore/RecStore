@@ -605,6 +605,11 @@ TEST(KVEngineCompositeRollbackTest,
   params.first_moment_tag  = 1;
   params.second_moment_tag = 2;
 
+  const size_t row_bytes = static_cast<size_t>(kDim) * sizeof(float);
+  engine.RegisterTableValueSize(params.parameter_tag, row_bytes);
+  engine.RegisterTableValueSize(params.first_moment_tag, row_bytes);
+  engine.RegisterTableValueSize(params.second_moment_tag, row_bytes);
+
   const uint64_t param_key = (uint64_t{0} << 56) | row_id;
   const uint64_t m1_key    = (uint64_t{1} << 56) | row_id;
   const uint64_t m2_key    = (uint64_t{2} << 56) | row_id;
