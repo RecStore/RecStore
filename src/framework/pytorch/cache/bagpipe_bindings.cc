@@ -22,6 +22,9 @@ public:
   }
 
   void clear_plan() { metadata_.ClearPlan(); }
+  void prune_plan(int64_t committed_step) {
+    metadata_.PrunePlan(committed_step);
+  }
   torch::Tensor updated_ids() const { return Tensor(metadata_.UpdatedIds()); }
 
   torch::Tensor prefetch(const torch::Tensor& ids,
@@ -93,6 +96,7 @@ void RegisterBagpipeMetadataOps(torch::Library& m) {
       .def("size", &BagPipeMetadataBinding::size)
       .def("previous", &BagPipeMetadataBinding::previous)
       .def("clear_plan", &BagPipeMetadataBinding::clear_plan)
+      .def("prune_plan", &BagPipeMetadataBinding::prune_plan)
       .def("updated_ids", &BagPipeMetadataBinding::updated_ids)
       .def("prefetch", &BagPipeMetadataBinding::prefetch)
       .def("lookup", &BagPipeMetadataBinding::lookup)

@@ -32,8 +32,6 @@ if [[ -e "$output_dir" ]]; then
 fi
 mkdir -p "$output_dir/logs"
 
-SSHPASS=1234
-
 if [[ -z "${SSHPASS:-}" ]]; then
     read -r -s -p "Password for root@${remote_host}: " SSHPASS
     echo

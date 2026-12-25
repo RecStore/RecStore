@@ -26,6 +26,14 @@ class _Plan:
     previous_update: torch.Tensor
 
 
+def _to_device_pinned(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+    if tensor.device == device:
+        return tensor
+    if device.type == "cuda" and tensor.device.type == "cpu" and tensor.numel() > 0:
+        return tensor.pin_memory().to(device, non_blocking=True)
+    return tensor.to(device)
+
+
 class BagPipeCacheController:
     def __init__(self, embedding_module, kv_client, *, cache_capacity,
                  embedding_dim, table_offsets, master_table_name, device,
@@ -59,6 +67,7 @@ class BagPipeCacheController:
         self._session = int(session.item())
         self._prescan = []
         self._plans = []
+        self._online_updated_ids = set()
         self._queue = deque()
         self._enqueued = 0
         self._updated = 0
@@ -150,12 +159,52 @@ class BagPipeCacheController:
             raw = raw.cpu()
             rank_ids = [raw]
             if self._world > 1:
-                rank_ids = [None] * self._world
-                # Online planning exchanges IDs only, never embedding values.
-                dist.all_gather_object(rank_ids, raw)
+                # Exchange sizes and padded ID tensors instead of pickling via
+                # all_gather_object on every online step.
+                comm_device = (
+                    self.device
+                    if dist.get_backend() == "nccl"
+                    else torch.device("cpu")
+                )
+                local_size = torch.tensor(
+                    [raw.numel()], dtype=torch.int64, device=comm_device
+                )
+                all_sizes = [
+                    torch.empty(1, dtype=torch.int64, device=comm_device)
+                    for _ in range(self._world)
+                ]
+                dist.all_gather(all_sizes, local_size)
+                sizes = [int(s.item()) for s in all_sizes]
+                max_len = max(sizes)
+                if max_len == 0:
+                    rank_ids = [
+                        torch.empty(0, dtype=torch.int64)
+                        for _ in range(self._world)
+                    ]
+                else:
+                    local_buf = torch.empty(
+                        max_len, dtype=torch.int64, device=comm_device
+                    )
+                    if raw.numel():
+                        local_buf[: raw.numel()].copy_(
+                            _to_device_pinned(raw, comm_device)
+                            if comm_device.type == "cuda"
+                            else raw
+                        )
+                    gathered = [
+                        torch.empty(
+                            max_len, dtype=torch.int64, device=comm_device
+                        )
+                        for _ in range(self._world)
+                    ]
+                    dist.all_gather(gathered, local_buf)
+                    rank_ids = [
+                        gathered[r][: sizes[r]].cpu()
+                        for r in range(self._world)
+                    ]
             plan = self._make_plan(step, raw, rank_ids)
-        ids_dev = plan.unique_ids.to(self.device)
-        inverse_dev = plan.inverse.to(self.device)
+        ids_dev = _to_device_pinned(plan.unique_ids, self.device)
+        inverse_dev = _to_device_pinned(plan.inverse, self.device)
         prefetch = None
         inflight = sum(item[4] is not None for item in self._queue)
         if inflight < self.max_inflight_prefetch:
@@ -174,6 +223,13 @@ class BagPipeCacheController:
             rank=self._rank, world=self._world, lr=lr,
             divisor=self._world if self.aggregation == "ps" else 1)
 
+    def validation_ids(self):
+        if self._plans:
+            return torch.unique(torch.cat([p.active_ids for p in self._plans]))
+        if self._online_updated_ids:
+            return torch.tensor(sorted(self._online_updated_ids), dtype=torch.int64)
+        return torch.empty(0, dtype=torch.int64)
+
     def _wait_pending(self):
         if self._pending is None:
             return
@@ -182,14 +238,18 @@ class BagPipeCacheController:
         self.kv_client.sparse_gradient_commit_wait(handle)
         self._pending = None
         self._committed_step = step
+        if not self._use_prescan:
+            self._online_updated_ids.update(plan.active_ids.tolist())
+            if hasattr(self._metadata, "prune_plan"):
+                self._metadata.prune_plan(self._committed_step)
         # Local-only rows can be updated without a PS value round trip.
         slots, rows, invalidated = self._metadata.commit(
             plan.active_ids, plan.unique_ids, plan.exclusive,
             self.aggregation == "ps")
         self._add("bagpipe_invalidated_ids", invalidated)
         if slots.numel():
-            slot_ids = slots.to(self.device)
-            row_ids = rows.to(grads.device)
+            slot_ids = _to_device_pinned(slots, self.device)
+            row_ids = _to_device_pinned(rows, grads.device)
             local_grads = grads.index_select(0, row_ids)
             if self.aggregation == "ps":
                 local_grads.div_(self._world)
@@ -214,8 +274,8 @@ class BagPipeCacheController:
         rows = torch.empty((plan.unique_ids.numel(), self.embedding_dim), device=self.device)
         hit_positions, hit_slots, missing = self._metadata.lookup(plan.unique_ids)
         if hit_slots.numel():
-            rows.index_copy_(0, hit_positions.to(self.device),
-                             self._values.index_select(0, hit_slots.to(self.device)))
+            rows.index_copy_(0, _to_device_pinned(hit_positions, self.device),
+                             self._values.index_select(0, _to_device_pinned(hit_slots, self.device)))
         self._add("bagpipe_cache_hit_ids", hit_slots.numel())
         demand = missing
         if prefetch is not None:
@@ -226,22 +286,22 @@ class BagPipeCacheController:
             ready = pref_ids[source] == missing_ids
             positions = missing[ready]
             if positions.numel():
-                rows.index_copy_(0, positions.to(self.device),
-                                 values.index_select(0, source[ready].to(values.device)).to(self.device))
+                rows.index_copy_(0, _to_device_pinned(positions, self.device),
+                                 _to_device_pinned(values.index_select(0, _to_device_pinned(source[ready], values.device)), self.device))
             demand = missing[~ready]
         if demand.numel():
             ids = plan.unique_ids[demand]
             values = self.kv_client.pull(self.master_table_name, ids)
             if values.shape != (demand.numel(), self.embedding_dim) or values.dtype != torch.float32:
                 raise RuntimeError("PS returned invalid embedding shape or dtype")
-            rows.index_copy_(0, demand.to(self.device), values.to(self.device))
+            rows.index_copy_(0, _to_device_pinned(demand, self.device), _to_device_pinned(values, self.device))
             self._add("bagpipe_demand_ids", demand.numel())
         # The batch tensor also serves oversized batches; admission is bounded.
         slots, sources, evicted = self._metadata.admit(plan.unique_ids[missing])
         self._add("bagpipe_evicted_ids", evicted)
         if slots.numel():
-            self._values.index_copy_(0, slots.to(self.device),
-                                     rows.index_select(0, missing[sources].to(self.device)))
+            self._values.index_copy_(0, _to_device_pinned(slots, self.device),
+                                     rows.index_select(0, _to_device_pinned(missing[sources], self.device)))
         self._current_rows = rows
         self._add("bagpipe_prefill_ms", (time.perf_counter() - start) * 1e3)
 

@@ -217,12 +217,15 @@ public:
                                  float learning_rate);
 
 private:
+  static std::shared_ptr<BasePSClient> SnapshotPSClient();
+
   SparseGradientCommitRuntime sparse_commits_;
   framework::PendingCacheUpdates pending_updates_;
   int64_t embedding_dim_;
   std::string ps_backend_name_ = "unknown";
+  static std::mutex ps_client_mutex_;
   static BasePSClient* ps_client_;
-  static std::unique_ptr<BasePSClient> ps_client_holder_;
+  static std::shared_ptr<BasePSClient> ps_client_holder_;
 
 #ifdef USE_FAKE_KVCLIENT
   std::unordered_map<uint64_t, std::vector<float>> store_;

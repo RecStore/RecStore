@@ -209,9 +209,10 @@ class ShardedRecstoreClient:
         self._active_shard: int | None = None
         self._next_prefetch_id = 1
         self._prefetch_contexts: dict[int, tuple[int, list[tuple[int, torch.Tensor, Any]]]] = {}
-        # Output-buffer cache: avoids torch.empty() + page-fault overhead
-        # on every emb_read / emb_wait_result.  Keyed by (num_rows, dim).
-        # Disable with RECSTORE_OUTPUT_CACHE=0.
+        # Output-buffer cache: disabled by default to prevent aliasing overwrites
+        # across consecutive emb_read / emb_wait_result / wait_and_get calls.
+        # Opt in explicitly with RECSTORE_OUTPUT_CACHE=1 when caller guarantees
+        # the previous returned tensor is no longer live.
         self._read_cache: dict[tuple[int, int], torch.Tensor] = {}
         self._kv_prefetch_next_id = 1
         self._kv_prefetch_contexts: dict[int, tuple[int, list[tuple[int, torch.Tensor, Any]]]] = {}
@@ -448,7 +449,7 @@ class ShardedRecstoreClient:
         if self._uses_native_distributed_backend():
             return self._client.emb_read(self._normalize_ids(keys), embedding_dim)
         key_rc = (int(keys.shape[0]), int(embedding_dim))
-        _rc_enabled = os.environ.get("RECSTORE_OUTPUT_CACHE", "1") != "0"
+        _rc_enabled = os.environ.get("RECSTORE_OUTPUT_CACHE", "0") == "1"
         if _rc_enabled and key_rc in self._read_cache:
             out = self._read_cache[key_rc]
         else:
@@ -493,7 +494,7 @@ class ShardedRecstoreClient:
         if total_rows == 0:
             return torch.empty((0, embedding_dim), dtype=torch.float32)
         key_rc = (int(total_rows), int(embedding_dim))
-        _rc_enabled = os.environ.get("RECSTORE_OUTPUT_CACHE", "1") != "0"
+        _rc_enabled = os.environ.get("RECSTORE_OUTPUT_CACHE", "0") == "1"
         if _rc_enabled and key_rc in self._read_cache:
             out = self._read_cache[key_rc]
         else:
@@ -1234,7 +1235,7 @@ class ShardedRecstoreClient:
         if total_rows == 0:
             return torch.empty((0, embedding_dim), dtype=torch.float32, device=device)
         key_rc = (int(total_rows), int(embedding_dim))
-        _rc_enabled = os.environ.get("RECSTORE_OUTPUT_CACHE", "1") != "0"
+        _rc_enabled = os.environ.get("RECSTORE_OUTPUT_CACHE", "0") == "1"
         if _rc_enabled and key_rc in self._read_cache:
             out = self._read_cache[key_rc]
         else:

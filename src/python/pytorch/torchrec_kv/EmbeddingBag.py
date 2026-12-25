@@ -73,83 +73,6 @@ logger = logging.getLogger(__name__)
 
 _LOCAL_FAST_PATH_BACKENDS = {"local_shm", "hierkv"}
 
-class _RecStoreEBCFunction(Function):
-    @staticmethod
-    def forward(
-        ctx,
-        module: "RecStoreEmbeddingBagCollection",
-        feature_keys: List[str],
-        features_values: torch.Tensor,
-        features_lengths: torch.Tensor,
-    ) -> torch.Tensor:
-        ctx.save_for_backward(features_values, features_lengths)
-        ctx.module = module
-        ctx.feature_keys = feature_keys
-
-        config = module.embedding_bag_configs()[0]
-        
-        all_embeddings = module.kv_client.pull(name=config.name, ids=features_values)
-
-        all_embeddings.requires_grad = True
-
-        local_indices = torch.arange(
-            len(features_values), device=features_values.device, dtype=torch.long
-        )
-
-        offsets = torch.cat(
-            [torch.tensor([0], device=features_lengths.device), torch.cumsum(features_lengths, 0)[:-1]]
-        )
-
-        pooled_output = F.embedding_bag(
-            input=local_indices,
-            weight=all_embeddings,
-            offsets=offsets,
-            mode="sum",
-            sparse=False,
-        )
-
-        batch_size = features_lengths.numel() // len(module.feature_keys)
-        embedding_dim = config.embedding_dim
-        
-        return pooled_output.view(batch_size, len(feature_keys), embedding_dim)
-
-    @staticmethod
-    def backward(
-        ctx, grad_output_values: torch.Tensor
-    ) -> Tuple[None, None, None, None]:
-        features_values, features_lengths = ctx.saved_tensors
-        module: "RecStoreEmbeddingBagCollection" = ctx.module
-        feature_keys: List[str] = ctx.feature_keys
-
-        batch_size = features_lengths.numel() // len(feature_keys)
-        grad_output_reshaped = grad_output_values.view(batch_size, len(feature_keys), -1)
-
-        lengths_cpu = features_lengths.cpu()
-        values_cpu = features_values.cpu()
-        
-        offsets = torch.cat([torch.tensor([0]), torch.cumsum(lengths_cpu, 0)])
-
-        for i, key in enumerate(feature_keys):
-            config_name = module._config_names[key]
-            
-            for sample_idx in range(batch_size):
-                feature_in_batch_idx = sample_idx * len(feature_keys) + i
-                start, end = offsets[feature_in_batch_idx], offsets[feature_in_batch_idx + 1]
-                
-                num_items_in_bag = end - start
-                if num_items_in_bag > 0:
-                    ids_to_update = values_cpu[start:end]
-                    grad_for_bag = grad_output_reshaped[sample_idx, i]
-                    module._trace.append(
-                        {
-                            "name": config_name,
-                            "ids": ids_to_update.detach(),
-                            "grad": grad_for_bag.detach(),
-                            "count": int(num_items_in_bag),
-                        }
-                    )
-        return None, None, None, None
-
 
 class RecStoreEmbeddingBagCollection(torch.nn.Module):
     def __init__(self, embedding_bag_configs: List[Dict[str, Any]], lr: float = 0.01,
@@ -380,18 +303,26 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
             self.reset_perf_stats()
         return stats
 
-    def _append_trace(self, name: str, ids: torch.Tensor, grad: torch.Tensor) -> None:
+    def _append_trace(
+        self,
+        name: str,
+        ids: torch.Tensor,
+        grad: torch.Tensor,
+        *,
+        is_unique: bool = False,
+    ) -> None:
         grad_view = grad.detach().to(torch.float32)
         ids_view = ids.detach().to(device=grad_view.device, dtype=torch.int64)
         if ids_view.numel() == 0:
             return
-        self._trace.append(
-            {
-                "name": name,
-                "ids": ids_view,
-                "grads": grad_view,
-            }
-        )
+        entry = {
+            "name": name,
+            "ids": ids_view,
+            "grads": grad_view,
+        }
+        if is_unique:
+            entry["is_unique"] = True
+        self._trace.append(entry)
 
     def record_pooled_grad(
         self,
@@ -1664,18 +1595,12 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
                 fused_values_all = fused_values_all.contiguous()
             if fused_values_all.device != compute_device:
                 fused_values_all = fused_values_all.to(compute_device)
-            if use_single_node_fast_path:
-                # GPU-resident paths keep the fused IDs on device for trace and
-                # lookup; they never need a CPU copy.
-                trace_ids = fused_values_all
-                cpu_ids = None
-            else:
-                cpu_ids = (
-                    fused_values_all.to("cpu")
-                    if fused_values_all.device.type != "cpu"
-                    else fused_values_all
-                )
-                trace_ids = cpu_ids
+            # Keep fused IDs on compute_device to avoid unconditional D2H/H2D
+            # round-trips on non-single-node paths (RDMA, bRPC, GPU cache,
+            # fused prefetch). Consumers that need CPU IDs convert lazily.
+            trace_ids = fused_values_all
+            cpu_ids = None
+            trace_hook_registered = False
 
             lengths_total = torch.cat(lengths_total_list, dim=0) if len(lengths_total_list) > 0 else torch.empty((0,), dtype=torch.int32, device=compute_device)
 
@@ -1797,25 +1722,44 @@ class RecStoreEmbeddingBagCollection(torch.nn.Module):
                 lookup_ids, lookup_inverse = self._dedupe_lookup_ids(
                     fused_values_all
                 )
-                all_embeddings = self._pull_fused_rows(
+                unique_embeddings = self._pull_fused_rows(
                     lookup_ids,
                     target_device=compute_device,
                 )
+                # Hook the deduplicated tensor before index_select so autograd
+                # aggregates duplicate-ID gradients once on device and the
+                # optimizer can skip a second torch.unique.
+                unique_embeddings.requires_grad_()
+
+                def grad_hook_unique(
+                    grad,
+                    ids=lookup_ids,
+                    master_name=self._master_config.name,
+                ):
+                    self._append_trace(
+                        master_name, ids, grad, is_unique=True
+                    )
+
+                unique_embeddings.register_hook(grad_hook_unique)
                 all_embeddings = self._expand_deduped_embeddings(
-                    all_embeddings, lookup_inverse
+                    unique_embeddings, lookup_inverse
                 )
-            all_embeddings.requires_grad_()
+                trace_hook_registered = True
+            if not trace_hook_registered:
+                all_embeddings.requires_grad_()
 
-            def grad_hook_fused(grad, ids=trace_ids, master_name=self._master_config.name):
-                self._append_trace(master_name, ids, grad)
+                def grad_hook_fused(
+                    grad, ids=trace_ids, master_name=self._master_config.name
+                ):
+                    self._append_trace(master_name, ids, grad)
 
-            all_embeddings.register_hook(grad_hook_fused)
+                all_embeddings.register_hook(grad_hook_fused)
 
             # Pool across all bags (feature-major order)
             pool_device = all_embeddings.device
             local_indices = torch.arange(len(fused_values_all), device=pool_device, dtype=torch.long)
             offsets = torch.cat([
-                torch.tensor([0], device=pool_device),
+                torch.zeros((1,), device=pool_device, dtype=lengths_total.dtype),
                 torch.cumsum(lengths_total.to(device=pool_device), 0)[:-1]
                 if lengths_total.numel() > 0
                 else torch.empty((0,), device=pool_device, dtype=lengths_total.dtype)
