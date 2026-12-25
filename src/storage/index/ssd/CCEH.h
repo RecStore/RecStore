@@ -165,6 +165,10 @@ public:
   void BatchGet(base::ConstArray<Key_t> keys,
                 Value_t* pointers,
                 unsigned tid) override;
+  void BatchDelete(base::ConstArray<Key_t> keys,
+                   DeleteStatus* statuses = nullptr,
+                   Value_t* old_values    = nullptr,
+                   unsigned tid           = 0);
 
   bool crashed = true;
   std::unique_ptr<IOBackend> io_backend;
@@ -200,6 +204,11 @@ private:
 
   void initCCEH(size_t);
   bool loadDirectoryCache();
+  static constexpr size_t kSegmentLockStripes = 4096;
+  struct alignas(64) SegmentLockStripe {
+    std::shared_mutex mutex;
+  };
+  size_t segment_lock_stripe(PageID_t page_id) const;
   std::shared_mutex& get_segment_lock(PageID_t page_id) const;
 
   // All allocation happens while dir_mutex is held exclusively.
@@ -266,9 +275,7 @@ private:
   PageID_t root_page_id       = kRootPageId;
   DirectoryCache dir_cache_;
   mutable std::shared_mutex dir_mutex;
-  mutable std::mutex segment_locks_mutex;
-  mutable std::unordered_map<PageID_t, std::unique_ptr<std::shared_mutex>>
-      segment_locks;
+  mutable std::unique_ptr<SegmentLockStripe[]> segment_locks_;
   std::atomic<uint64_t> expansion_limit_hits_{0};
   // Test-only: RECSTORE_CCEH_MAX_DEPTH clamps the directory depth so tests can
   // reach the cap without inserting ~33M keys.

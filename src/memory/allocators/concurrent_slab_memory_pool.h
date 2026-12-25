@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <set>
 #include <string>
@@ -298,12 +299,28 @@ public:
   }
 
   char* New(int memory_size) override {
+    if (memory_size < 0 ||
+        memory_size > std::numeric_limits<int>::max() - kMetaDataSize) {
+      return nullptr;
+    }
     if (PERFECT_FIT_MOD) {
+      if (allocated_slab_sizes_.find(memory_size) ==
+          allocated_slab_sizes_.end()) {
+        return nullptr;
+      }
       return NewInternal(memory_size);
     }
     auto iter = allocated_slab_sizes_.lower_bound(kMetaDataSize + memory_size);
-    CHECK(iter != allocated_slab_sizes_.end());
-    char* ptr                    = NewInternal(*iter);
+    if (iter == allocated_slab_sizes_.end()) {
+      RECSTORE_LOG_EVERY_MS(WARNING, 5000)
+          << "ConcurrentSlabMemoryPool: request exceeds max slab class, size="
+          << memory_size;
+      return nullptr;
+    }
+    char* ptr = NewInternal(*iter);
+    if (ptr == nullptr) {
+      return nullptr;
+    }
     *reinterpret_cast<int*>(ptr) = memory_size;
     return ptr + kMetaDataSize;
   }
@@ -322,11 +339,13 @@ public:
     const int slab_size  = chunk->SlabSize();
     ThreadLocalPool& tls = PoolTls();
     SlabChunk*& hot      = tls.hot_by_slab[slab_size];
-    if (hot == nullptr && !chunk->Full()) {
+    if (was_full) {
+      // Return freed full chunks to the shared partial list instead of caching
+      // them in a reclaimer thread's TLS hot slot.
+      TryEnqueuePartial(slab_size, chunk);
+    } else if (hot == nullptr && !chunk->Full()) {
       chunk->ClearListedInPartial();
       hot = chunk;
-    } else if (was_full) {
-      TryEnqueuePartial(slab_size, chunk);
     }
     total_malloc_.fetch_sub(1, std::memory_order_relaxed);
     return true;
@@ -464,7 +483,10 @@ private:
       }
 
       SlabChunk* chunk = AcquireChunk(slab_size, &hot, tls.recover_active);
-      char* ptr        = chunk->Malloc();
+      if (chunk == nullptr) {
+        return nullptr;
+      }
+      char* ptr = chunk->Malloc();
       if (ptr != nullptr) {
         total_malloc_.fetch_add(1, std::memory_order_relaxed);
         return ptr;
@@ -536,7 +558,7 @@ private:
       return chunk;
     }
 
-    LOG(FATAL) << fmt::format(
+    RECSTORE_LOG_EVERY_MS(WARNING, 5000) << fmt::format(
         "ConcurrentSlabMemoryPool OOM, slab_size={}, total_malloc={}",
         slab_size,
         total_malloc_.load(std::memory_order_relaxed));

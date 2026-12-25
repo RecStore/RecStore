@@ -440,3 +440,51 @@ TEST_F(ConcurrentSlabMemoryPoolTest, SizedFactorySupportsRowsBeyondDefaultCap) {
   delete pool;
   base::file_util::Delete(path_ + "_wide", false);
 }
+
+TEST_F(ConcurrentSlabMemoryPoolTest, ReturnsNullOnOversizeOrNegativeRequest) {
+  EXPECT_EQ(pool_->New(-1), nullptr);
+  EXPECT_EQ(pool_->New(1025), nullptr);
+  EXPECT_EQ(pool_->New(4096), nullptr);
+  EXPECT_EQ(pool_->total_malloc(), 0u);
+}
+
+TEST_F(ConcurrentSlabMemoryPoolTest, ReturnsNullOnPoolExhaustion) {
+  const std::string oom_path = path_ + "_oom";
+  base::file_util::Delete(oom_path, false);
+  auto* small_pool = base::Factory<
+      base::MallocApi,
+      const std::string&,
+      int64,
+      const std::string&,
+      const std::vector<int>&>::NewInstance("CONCURRENT_SLAB_MEMORY_POOL",
+                                            oom_path,
+                                            1 * 1024 * 1024,
+                                            "DRAM",
+                                            std::vector<int>{8 + 1024});
+  ASSERT_NE(small_pool, nullptr);
+
+  std::vector<char*> ptrs;
+  char* p = nullptr;
+  while ((p = small_pool->New(1024)) != nullptr) {
+    ptrs.push_back(p);
+  }
+  EXPECT_FALSE(ptrs.empty());
+  EXPECT_EQ(small_pool->New(1024), nullptr);
+
+  // Freeing from a separate thread must make the chunk reusable via partial.
+  std::thread freethread([small_pool, &ptrs]() {
+    ASSERT_TRUE(small_pool->Free(ptrs.back()));
+    ptrs.pop_back();
+  });
+  freethread.join();
+
+  char* reused = small_pool->New(1024);
+  ASSERT_NE(reused, nullptr);
+  EXPECT_TRUE(small_pool->Free(reused));
+  for (char* ptr : ptrs) {
+    EXPECT_TRUE(small_pool->Free(ptr));
+  }
+  EXPECT_EQ(small_pool->total_malloc(), 0u);
+  delete small_pool;
+  base::file_util::Delete(oom_path, false);
+}
