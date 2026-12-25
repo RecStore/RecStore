@@ -133,6 +133,9 @@ public:
   bool RetainsValueBytesUntilRetire() const override { return true; }
 
   const char* DirectPtr(uint64_t handle) const override {
+    if (handle == kValueHandleNone) {
+      return nullptr;
+    }
     return allocator_->GetMallocData(DecodeOffset(handle));
   }
 
@@ -172,17 +175,19 @@ public:
     char* dst                = static_cast<char*>(out_buf);
     const unsigned row_shift = Log2PowerOfTwo(row_bytes);
     for (size_t row = 0; row < num_rows; ++row) {
-      char* row_dst = dst + (row << row_shift);
-      if (handles[row] == kValueHandleNone) {
+      char* row_dst         = dst + (row << row_shift);
+      const uint64_t handle = handles[row];
+      if (handle == kValueHandleNone) {
         std::memset(row_dst, 0, row_bytes);
         ++local_missing;
         continue;
       }
-      const char* src = Ptr(handles[row]);
+      const int64 offset = DecodeOffset(handle);
+      const char* src    = allocator_->GetMallocData(offset);
       if (src == nullptr) {
         return false;
       }
-      if (SlotCapacity(handles[row]) < row_bytes) {
+      if (StoredSize(static_cast<uint64_t>(offset)) < row_bytes) {
         return false;
       }
       std::memcpy(row_dst, src, row_bytes);

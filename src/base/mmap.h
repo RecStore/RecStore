@@ -94,15 +94,19 @@ private:
     if (read_only_existing) {
       struct stat st {};
       if (fstat(fd_, &st) != 0) {
+        const int err = errno;
+        Close();
         throw std::runtime_error(
-            "fstat failed: " + std::string(std::strerror(errno)));
+            "fstat failed: " + std::string(std::strerror(err)));
       }
       length = static_cast<size_t>(st.st_size);
     } else if (options.writable && length > 0) {
       const off_t required_size = static_cast<off_t>(offset + length);
       if (ftruncate(fd_, required_size) != 0) {
+        const int err = errno;
+        Close();
         throw std::runtime_error(
-            "ftruncate failed: " + std::string(std::strerror(errno)));
+            "ftruncate failed: " + std::string(std::strerror(err)));
       }
     }
 
@@ -122,9 +126,11 @@ private:
     data_ =
         ::mmap(nullptr, size_, prot, flags, fd_, static_cast<off_t>(offset));
     if (data_ == MAP_FAILED) {
-      data_ = nullptr;
+      const int err = errno;
+      data_         = nullptr;
+      Close();
       throw std::runtime_error(
-          "mmap failed: " + std::string(std::strerror(errno)));
+          "mmap failed: " + std::string(std::strerror(err)));
     }
   }
 

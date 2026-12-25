@@ -148,10 +148,10 @@ public:
     UpdatePartialAfterFree(slab, block_idx, b);
 
     if (b.used_count == 0) {
-      const uint64_t off               = b.byte_offset;
+      const uint64_t off = b.byte_offset;
+      RemoveFromPartial(slab, block_idx);
       slab.blocks[block_idx]           = Block{};
       slab.blocks[block_idx].tombstone = true;
-      RemoveFromPartial(slab, block_idx);
       slab.tombstone_indices.push_back(block_idx);
       slab_lock.unlock();
       std::lock_guard<std::mutex> g_lock(global_mu_);
@@ -337,6 +337,8 @@ public:
     std::vector<uint32_t> lengths(entries.size(), 0);
     std::vector<PagePatch> patches;
     patches.reserve(entries.size() * 2);
+    std::unique_lock<std::mutex> slab_lock;
+    uint16_t locked_slab = 0;
     for (size_t i = 0; i < entries.size(); ++i) {
       const uint64_t handle = handles[i];
       if (handle == kInvalidHandle) {
@@ -345,15 +347,26 @@ public:
       uint16_t slab_idx;
       uint64_t local_slot_id;
       Decode(handle, slab_idx, local_slot_id);
-      if (entries[i].data_size > SlotCapacity(handle))
+      const auto& slab = *slabs_.at(slab_idx);
+      if (entries[i].data_size + kHeaderSize > slab.slot_size)
         throw std::invalid_argument("SSD slab batch write exceeds slot size");
-      const uint64_t byte_off = ResolveSlotByteOffset(slab_idx, local_slot_id);
-      lengths[i]              = static_cast<uint32_t>(entries[i].data_size);
+      if (!slab_lock.owns_lock() || locked_slab != slab_idx) {
+        if (slab_lock.owns_lock())
+          slab_lock.unlock();
+        slab_lock   = std::unique_lock<std::mutex>(slab.mu);
+        locked_slab = slab_idx;
+      }
+      const uint64_t byte_off =
+          ResolveSlotByteOffsetLocked(slab, local_slot_id);
+      lengths[i] = static_cast<uint32_t>(entries[i].data_size);
       AddPagePatch(patches, byte_off, &lengths[i], sizeof(lengths[i]));
       AddPagePatch(patches,
                    byte_off + kHeaderSize,
                    entries[i].data,
                    entries[i].data_size);
+    }
+    if (slab_lock.owns_lock()) {
+      slab_lock.unlock();
     }
     WritePages(patches);
   }
@@ -471,12 +484,15 @@ private:
     size_t size     = 0;
   };
 
+  static constexpr size_t kNotInPartial = std::numeric_limits<size_t>::max();
+
   struct Block {
     uint64_t byte_offset = 0;
     uint64_t cursor      = 0;
     uint64_t used_count  = 0;
     std::vector<uint64_t> free_in_block;
-    bool tombstone = false;
+    size_t partial_pos = kNotInPartial;
+    bool tombstone     = false;
   };
 
   struct SlabPool {
@@ -493,23 +509,30 @@ private:
   }
 
   static void RemoveFromPartial(SlabPool& slab, uint64_t block_idx) {
-    auto& v = slab.partial_blocks;
-    v.erase(std::remove(v.begin(), v.end(), block_idx), v.end());
+    Block& b = slab.blocks[block_idx];
+    if (b.partial_pos == kNotInPartial) {
+      return;
+    }
+    auto& v             = slab.partial_blocks;
+    const size_t pos    = b.partial_pos;
+    const uint64_t last = v.back();
+    v.pop_back();
+    if (pos < v.size()) {
+      v[pos]                        = last;
+      slab.blocks[last].partial_pos = pos;
+    }
+    b.partial_pos = kNotInPartial;
   }
 
   static void
-  AddToPartialIfSpace(SlabPool& slab, uint64_t block_idx, const Block& b) {
-    if (HasSpace(b, slab)) {
-      if (std::find(slab.partial_blocks.begin(),
-                    slab.partial_blocks.end(),
-                    block_idx) == slab.partial_blocks.end()) {
-        slab.partial_blocks.push_back(block_idx);
-      }
+  AddToPartialIfSpace(SlabPool& slab, uint64_t block_idx, Block& b) {
+    if (HasSpace(b, slab) && b.partial_pos == kNotInPartial) {
+      b.partial_pos = slab.partial_blocks.size();
+      slab.partial_blocks.push_back(block_idx);
     }
   }
 
-  void
-  UpdatePartialAfterAlloc(SlabPool& slab, uint64_t block_idx, const Block& b) {
+  void UpdatePartialAfterAlloc(SlabPool& slab, uint64_t block_idx, Block& b) {
     if (HasSpace(b, slab)) {
       AddToPartialIfSpace(slab, block_idx, b);
     } else {
@@ -517,8 +540,7 @@ private:
     }
   }
 
-  void
-  UpdatePartialAfterFree(SlabPool& slab, uint64_t block_idx, const Block& b) {
+  void UpdatePartialAfterFree(SlabPool& slab, uint64_t block_idx, Block& b) {
     AddToPartialIfSpace(slab, block_idx, b);
   }
 
@@ -534,11 +556,13 @@ private:
     const uint64_t block_idx     = local_slot_id / slab.slots_per_block;
     const uint64_t slot_in_block = local_slot_id % slab.slots_per_block;
     if (block_idx >= slab.blocks.size()) {
-      return 0;
+      throw std::out_of_range(
+          "SsdSlabAllocator handle references invalid block");
     }
     const Block& b = slab.blocks[block_idx];
     if (b.tombstone) {
-      return 0;
+      throw std::runtime_error(
+          "SsdSlabAllocator handle references tombstone block");
     }
     return b.byte_offset + slot_in_block * slab.slot_size;
   }
@@ -643,7 +667,34 @@ private:
       cursor += run.page_count;
       io_entries.push_back({run.first_page, run.buf, run.page_count});
     }
-    backend_->BatchReadPages(io_entries);
+    std::vector<uint8_t> full_overwrite(pages.size(), 0);
+    for (const auto& patch : patches) {
+      if (patch.offset == 0 && patch.size == PAGE_SIZE) {
+        const size_t index = static_cast<size_t>(
+            std::lower_bound(pages.begin(), pages.end(), patch.page) -
+            pages.begin());
+        full_overwrite[index] = 1;
+      }
+    }
+    std::vector<IOBackend::IOEntry> read_entries;
+    read_entries.reserve(pages.size());
+    for (size_t i = 0; i < pages.size(); ++i) {
+      if (full_overwrite[i]) {
+        continue;
+      }
+      const PageRun& run = runs[page_run[i]];
+      char* dst          = run.buf + (pages[i] - run.first_page) * PAGE_SIZE;
+      if (!read_entries.empty() &&
+          read_entries.back().page_id + read_entries.back().page_count ==
+              pages[i]) {
+        ++read_entries.back().page_count;
+      } else {
+        read_entries.push_back({pages[i], dst, 1});
+      }
+    }
+    if (!read_entries.empty()) {
+      backend_->BatchReadPages(read_entries);
+    }
     for (const auto& patch : patches) {
       const size_t index = static_cast<size_t>(
           std::lower_bound(pages.begin(), pages.end(), patch.page) -

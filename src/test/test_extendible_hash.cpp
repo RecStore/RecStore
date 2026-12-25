@@ -551,3 +551,57 @@ TEST(ExtendibleHashBlockTest, SplitReleasesSplittingFlag) {
   delete split[1];
   delete[] split;
 }
+
+TEST(ExtendibleHashRegressionTest, NonPowerOfTwoInitialCapacityDoesNotSpin) {
+  BaseKVConfig config;
+  config.json_config_ = {{"initial_capacity", 1000}};
+  ExtendibleHash index(config);
+
+  for (Key_t key = 1; key <= 2000; ++key) {
+    index.Put(key, key * 10, 0);
+  }
+  for (Key_t key = 1; key <= 2000; ++key) {
+    Value_t value = 0;
+    index.Get(key, value, 0);
+    EXPECT_EQ(value, key * 10) << "key=" << key;
+  }
+}
+
+TEST(ExtendibleHashRegressionTest, EmptyBatchGetAndBatchPutAreNoOps) {
+  BaseKVConfig config;
+  config.json_config_ = {{"initial_capacity", 16}};
+  ExtendibleHash index(config);
+  std::vector<Key_t> empty_keys;
+  base::ConstArray<Key_t> keys_view(empty_keys);
+  index.BatchGet(keys_view, nullptr, 0);
+  index.BatchPut(keys_view, nullptr, 0);
+  index.BatchPutWithOld(keys_view, nullptr, nullptr, 0);
+  SUCCEED();
+}
+
+TEST(ExtendibleHashBlockTest, ConcurrentDuplicateInsertDoesNotDuplicateSlots) {
+  Block block(4);
+  constexpr int kThreads = 8;
+  constexpr Key_t kKey   = 42;
+  std::atomic<bool> go{false};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&block, &go, t]() {
+      while (!go.load(std::memory_order_acquire)) {
+      }
+      Key_t key = kKey;
+      block.Insert(key, static_cast<Value_t>(t + 1), 0, nullptr);
+    });
+  }
+  go.store(true, std::memory_order_release);
+  for (auto& th : threads) {
+    th.join();
+  }
+  int matches = 0;
+  for (size_t i = 0; i < Block::kNumSlot; ++i) {
+    if (block._[i].key == kKey) {
+      ++matches;
+    }
+  }
+  EXPECT_EQ(matches, 1);
+}

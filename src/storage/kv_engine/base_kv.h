@@ -292,6 +292,10 @@ public:
   //
   // A true return means the rows were updated in place. False asks the caller
   // to run the allocating BatchGet/BatchPut path instead.
+  // Allows optimizers whose contract skips missing rows (for example AdaGrad)
+  // to disable background zero-row pre-insertion on read misses.
+  virtual void SetAsyncMissingInsertAllowed(bool allowed) { (void)allowed; }
+
   virtual bool ApplyAdaGradUpdateFlat(
       base::ConstArray<uint64_t> keys,
       const float* const* grad_rows,

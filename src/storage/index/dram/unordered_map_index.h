@@ -53,7 +53,15 @@ public:
     return DeleteStatus::kDeleted;
   }
 
-  size_t Capacity() override { return map_.size(); }
+  double Utilization() override {
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    return static_cast<double>(map_.load_factor()) * 100.0;
+  }
+
+  size_t Capacity() override {
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    return map_.size();
+  }
 
 private:
   mutable std::shared_mutex mu_;

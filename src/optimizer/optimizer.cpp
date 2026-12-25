@@ -167,6 +167,15 @@ void CheckUpdateKeyTag(
   }
 }
 
+void CheckUpdateKeyTags(const uint64_t* keys,
+                        size_t count,
+                        TAG_TYPE expected,
+                        const std::string& table) {
+  for (size_t i = 0; i < count; ++i) {
+    CheckUpdateKeyTag(keys[i], expected, table);
+  }
+}
+
 int InitOrReuseTensor(
     std::unordered_map<std::string, SparseTensor*>* tensor_map,
     const std::string& name,
@@ -203,6 +212,13 @@ std::unique_ptr<Optimizer> CreateOptimizer(const json& config) {
   }
   if (type == "SGD")
     return std::make_unique<SGD>(learning_rate);
+  if (type == "AdaGrad") {
+    const float epsilon = config.value("epsilon", 1e-10f);
+    if (!std::isfinite(epsilon) || epsilon < 0.0f) {
+      throw std::invalid_argument("cache_ps.optimizer.epsilon is invalid");
+    }
+    return std::make_unique<AdaGrad>(learning_rate, epsilon);
+  }
   if (type == "RowWiseAdagrad") {
     const float epsilon = config.value("epsilon", 1e-10f);
     if (!std::isfinite(epsilon) || epsilon < 0.0f) {
@@ -231,6 +247,7 @@ std::unique_ptr<Optimizer> CreateOptimizer(const json& config) {
 int SGD::Init(const std::vector<std::string> table_name,
               const EmbeddingTableConfig& config,
               BaseKV* base_kv) {
+  ValidateAndClaimTableId(config.table_id, table_name, "SGD");
   LOG(INFO) << "SGD::Init called with " << table_name.size() << " table(s)";
   int param_tag = -1;
   const int k   = TensorsPerTable();
@@ -263,7 +280,7 @@ void SGD::Update(
   int size                   = reader->item_size();
   std::vector<uint64_t> keys = CollectReaderKeys(reader);
   if (!keys.empty()) {
-    CheckUpdateKeyTag(keys[0], it->second->Tag(), table);
+    CheckUpdateKeyTags(keys.data(), keys.size(), it->second->Tag(), table);
   }
 
   const int64_t embedding_dim = it->second->EmbeddingDim();
@@ -307,7 +324,11 @@ void SGD::UpdateFlat(
         "SGD::UpdateFlat embedding_dim mismatch for table " + table);
   }
   if (keys.Size() > 0) {
-    CheckUpdateKeyTag(keys[0], it->second->Tag(), table);
+    CheckUpdateKeyTags(
+        keys.Data(),
+        static_cast<size_t>(keys.Size()),
+        it->second->Tag(),
+        table);
   }
 
   // Only ask for the sub-stage breakdown when the stage report is actually on;
@@ -402,6 +423,10 @@ void SGD::UpdateFlat(
 int AdaGrad::Init(const std::vector<std::string> table_name,
                   const EmbeddingTableConfig& config,
                   BaseKV* base_kv) {
+  ValidateAndClaimTableId(config.table_id, table_name, "AdaGrad");
+  if (base_kv != nullptr) {
+    base_kv->SetAsyncMissingInsertAllowed(false);
+  }
   int param_tag = -1;
   const int k   = TensorsPerTable();
   for (const auto& name : table_name) {
@@ -442,7 +467,7 @@ void AdaGrad::Update(
   if (size == 0)
     return;
   std::vector<uint64_t> keys = CollectReaderKeys(reader);
-  CheckUpdateKeyTag(keys[0], param_it->second->Tag(), table);
+  CheckUpdateKeyTags(keys.data(), keys.size(), param_it->second->Tag(), table);
 
   const int64_t embedding_dim = param_it->second->EmbeddingDim();
   if (embedding_dim <= 0) {
@@ -504,7 +529,11 @@ void AdaGrad::UpdateFlatRows(
   }
 
   if (keys.Size() > 0) {
-    CheckUpdateKeyTag(keys[0], param_it->second->Tag(), table);
+    CheckUpdateKeyTags(
+        keys.Data(),
+        static_cast<size_t>(keys.Size()),
+        param_it->second->Tag(),
+        table);
   }
 
   BaseKV::AdaGradUpdateParams fast_params;
@@ -587,6 +616,7 @@ void AdaGrad::UpdateFlatRows(
 int RowWiseAdaGrad::Init(const std::vector<std::string> table_name,
                          const EmbeddingTableConfig& config,
                          BaseKV* base_kv) {
+  ValidateAndClaimTableId(config.table_id, table_name, "RowWiseAdaGrad");
   int param_tag = -1;
   const int k   = TensorsPerTable();
   for (const auto& name : table_name) {
@@ -628,7 +658,7 @@ void RowWiseAdaGrad::Update(
   if (size == 0)
     return;
   std::vector<uint64_t> keys = CollectReaderKeys(reader);
-  CheckUpdateKeyTag(keys[0], param_it->second->Tag(), table);
+  CheckUpdateKeyTags(keys.data(), keys.size(), param_it->second->Tag(), table);
 
   const int64_t embedding_dim = param_it->second->EmbeddingDim();
   for (int i = 0; i < size; ++i) {
@@ -684,7 +714,11 @@ void RowWiseAdaGrad::UpdateFlatRows(
   }
 
   if (keys.Size() > 0) {
-    CheckUpdateKeyTag(keys[0], param_it->second->Tag(), table);
+    CheckUpdateKeyTags(
+        keys.Data(),
+        static_cast<size_t>(keys.Size()),
+        param_it->second->Tag(),
+        table);
   }
 
   BaseKV::AdaGradUpdateParams fast_params;
@@ -770,21 +804,18 @@ int AdamW::Init(const std::vector<std::string> table_name,
       config.table_id, AdamW::kTensorSecondMoment, AdamW::kTensorsPerTable);
   const TAG_TYPE step_tag = MakeTensorTag(
       config.table_id, AdamW::kTensorStep, AdamW::kTensorsPerTable);
+  // With tag 0xFF (table_id 63), AdamW::kStepKey encodes to 0xFFFFFFFFFFFFFFFF,
+  // colliding with the index sentinel INVALID.
+  if (step_tag == std::numeric_limits<TAG_TYPE>::max()) {
+    throw std::runtime_error(
+        "AdamW table_id " + std::to_string(config.table_id) +
+        " collides with the index INVALID sentinel key at kStepKey");
+  }
 
   // #400: the tags carry table_id, so two tables only collide when they are
   // registered under the same backend table_id. Reject that instead of letting
   // one table overwrite the other's parameter, moments and step.
-  for (const auto& name : table_name) {
-    const auto owner = table_id_owners_.find(config.table_id);
-    if (owner == table_id_owners_.end()) {
-      table_id_owners_.emplace(config.table_id, name);
-    } else if (owner->second != name) {
-      throw std::runtime_error(
-          "AdamW table_id " + std::to_string(config.table_id) +
-          " is already registered as '" + owner->second + "', so '" + name +
-          "' would share its parameter/moment/step keys (RecStore issue #400)");
-    }
-  }
+  ValidateAndClaimTableId(config.table_id, table_name, "AdamW");
 
   for (const auto& name : table_name) {
     std::vector<uint64_t> shape = {config.num_embeddings, config.embedding_dim};
@@ -876,7 +907,8 @@ void AdamW::UpdateRows(
   // Client keys must already name this table; otherwise a mis-tagged update
   // would write another table's rows into this one's key space.
   if (num_rows > 0) {
-    CheckUpdateKeyTag(keys[0], param_it->second->Tag(), table);
+    CheckUpdateKeyTags(
+        keys, static_cast<size_t>(num_rows), param_it->second->Tag(), table);
   }
 
   std::string step_value;

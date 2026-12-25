@@ -90,7 +90,8 @@ struct Block {
   // drain the count; without it a stream of inserters can keep `sema` positive
   // and starve the split forever.
   std::atomic<bool> splitting{false};
-  size_t pattern = 0;
+  std::atomic_flag insert_lock = ATOMIC_FLAG_INIT;
+  size_t pattern               = 0;
   size_t numElem(void);
 };
 
@@ -128,7 +129,7 @@ struct Directory {
   }
 
   void SanityCheck(void*);
-  void LSBUpdate(int, int, int, int, Block**);
+  void LSBUpdate(size_t, size_t, size_t, size_t, Block**);
 };
 
 class ExtendibleHash : public Index {

@@ -263,6 +263,7 @@ public:
   uint64_t Alloc(size_t size) override {
     if (clock_)
       return clock_->Alloc(size);
+    DrainRetiredSsdIfNeeded();
     return AllocPlain(size, !profiled_placement_);
   }
 
@@ -386,9 +387,12 @@ public:
       } else if (!IsOnSSD(handles[i])) {
         // Legacy placement never migrates DRAM rows. As in DramValueStore,
         // the caller's fixed-width hint permits copying directly to output.
-        std::memcpy(out + i * row_bytes,
-                    dram_store_.DirectPtr(DramRawHandle(handles[i])),
-                    row_bytes);
+        const uint64_t raw = DramRawHandle(handles[i]);
+        const char* src    = dram_store_.DirectPtr(raw);
+        if (src == nullptr || dram_store_.SlotCapacity(raw) < row_bytes) {
+          return false;
+        }
+        std::memcpy(out + i * row_bytes, src, row_bytes);
       } else {
         pending.push_back(handles[i]);
         rows.push_back(i);
@@ -449,13 +453,25 @@ public:
     if (handle == kValueHandleNone) {
       return;
     }
+    DrainRetiredSsdIfNeeded();
     if (IsOnSSD(handle)) {
       const uint64_t raw = SsdRawHandle(handle);
       if (cache_) {
         cache_->Invalidate(raw);
       }
       ssd_store_->Free(raw);
-      ssd_live_allocs_.fetch_sub(1, std::memory_order_relaxed);
+      if (ssd_static_) {
+        bool erased = false;
+        if (raw > 0) {
+          std::lock_guard<std::mutex> lock(ssd_static_mutex_);
+          erased = ssd_static_keys_.erase(raw - 1) > 0;
+        }
+        if (erased) {
+          ssd_live_allocs_.fetch_sub(1, std::memory_order_relaxed);
+        }
+      } else {
+        ssd_live_allocs_.fetch_sub(1, std::memory_order_relaxed);
+      }
       return;
     }
     const uint64_t raw = DramRawHandle(handle);
@@ -483,7 +499,18 @@ public:
         cache_->Invalidate(raw);
       }
       RetireSsdSlot(raw);
-      ssd_live_allocs_.fetch_sub(1, std::memory_order_relaxed);
+      if (ssd_static_) {
+        bool erased = false;
+        if (raw > 0) {
+          std::lock_guard<std::mutex> lock(ssd_static_mutex_);
+          erased = ssd_static_keys_.erase(raw - 1) > 0;
+        }
+        if (erased) {
+          ssd_live_allocs_.fetch_sub(1, std::memory_order_relaxed);
+        }
+      } else {
+        ssd_live_allocs_.fetch_sub(1, std::memory_order_relaxed);
+      }
       return;
     }
     const uint64_t raw = DramRawHandle(handle);
@@ -491,6 +518,13 @@ public:
     dram_store_.Retire(raw);
     dram_live_allocs_.fetch_sub(1, std::memory_order_relaxed);
     ReleaseDramReservation(cap);
+  }
+
+  bool RetainsValueBytesUntilRetire() const override {
+    if (clock_) {
+      return clock_->RetainsValueBytesUntilRetire();
+    }
+    return !ssd_static_;
   }
 
   const char* DirectPtr(uint64_t handle) const override {
@@ -650,6 +684,7 @@ public:
 
   void ResetStats() override {
     flat_read_calls_.store(0, std::memory_order_relaxed);
+    ssd_read_rows_.store(0, std::memory_order_relaxed);
     if (ssd_store_) {
       ssd_store_->ResetStats();
     }
@@ -908,18 +943,34 @@ private:
   }
 
   // Holds a retired SSD slot for a short grace period before returning it to
-  // the allocator. Entries drain on later retires, like DramValueStore's
-  // recycler; a slot still pending when the store is destroyed is released with
-  // the allocator.
-  void RetireSsdSlot(uint64_t raw) {
-    const auto now = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> lock(retired_mutex_);
-    retired_ssd_.emplace_back(now, raw);
+  // the allocator. Entries drain on later retires, Alloc, or Free; leftovers
+  // still pending when the store is destroyed are released with the allocator.
+  void DrainRetiredSsdLocked(std::chrono::steady_clock::time_point now) {
     const auto cutoff = now - std::chrono::microseconds(kRetireDelayUs);
     while (!retired_ssd_.empty() && retired_ssd_.front().first <= cutoff) {
       ssd_store_->Free(retired_ssd_.front().second);
       retired_ssd_.pop_front();
     }
+    if (retired_ssd_.empty()) {
+      has_retired_ssd_.store(false, std::memory_order_release);
+    }
+  }
+
+  void DrainRetiredSsdIfNeeded() {
+    if (!has_retired_ssd_.load(std::memory_order_acquire)) {
+      return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(retired_mutex_);
+    DrainRetiredSsdLocked(now);
+  }
+
+  void RetireSsdSlot(uint64_t raw) {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(retired_mutex_);
+    retired_ssd_.emplace_back(now, raw);
+    has_retired_ssd_.store(true, std::memory_order_release);
+    DrainRetiredSsdLocked(now);
   }
 
   static BaseKVConfig BuildDramConfig(const BaseKVConfig& config) {
@@ -1014,7 +1065,14 @@ private:
     if (raw != kValueHandleNone) {
       return MakeDramHandle(raw);
     }
-    ssd_live_allocs_.fetch_add(1, std::memory_order_relaxed);
+    bool is_new_static = false;
+    {
+      std::lock_guard<std::mutex> lock(ssd_static_mutex_);
+      is_new_static = ssd_static_keys_.insert(key).second;
+    }
+    if (is_new_static) {
+      ssd_live_allocs_.fetch_add(1, std::memory_order_relaxed);
+    }
     ssd_total_allocs_.fetch_add(1, std::memory_order_relaxed);
     return MakeSsdHandle(key + 1);
   }
@@ -1031,6 +1089,9 @@ private:
   std::mutex retired_mutex_;
   std::deque<std::pair<std::chrono::steady_clock::time_point, uint64_t>>
       retired_ssd_;
+  std::atomic<bool> has_retired_ssd_{false};
+  std::mutex ssd_static_mutex_;
+  std::unordered_set<uint64_t> ssd_static_keys_;
   bool profiled_placement_ = false;
   bool online_placement_   = false;
   std::vector<uint64_t> dram_profile_;
