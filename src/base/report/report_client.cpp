@@ -281,6 +281,7 @@ struct ConfigState {
   bool initialized = false;
   std::filesystem::path path;
   std::filesystem::file_time_type mtime{};
+  std::chrono::steady_clock::time_point last_stat_check{};
   ObservabilityConfig base;
   bool path_resolved = false;
   std::filesystem::path resolved_path;
@@ -488,13 +489,21 @@ ObservabilityConfig ResolveConfig() {
   std::lock_guard<std::mutex> lock(StateMutex());
   auto& state = State();
 
-  const std::filesystem::path& path = ConfigPath();
-  std::filesystem::file_time_type mtime{};
-  if (!path.empty()) {
-    std::error_code ec;
-    mtime = std::filesystem::last_write_time(path, ec);
-    if (ec) {
-      mtime = {};
+  const std::filesystem::path& path     = ConfigPath();
+  std::filesystem::file_time_type mtime = state.mtime;
+  const auto now                        = std::chrono::steady_clock::now();
+  const bool should_stat =
+      !state.initialized || state.path != path ||
+      (now - state.last_stat_check) >= std::chrono::seconds(1);
+  if (should_stat) {
+    state.last_stat_check = now;
+    mtime                 = {};
+    if (!path.empty()) {
+      std::error_code ec;
+      mtime = std::filesystem::last_write_time(path, ec);
+      if (ec) {
+        mtime = {};
+      }
     }
   }
 
@@ -522,8 +531,7 @@ public:
     return instance;
   }
 
-  void Enqueue(const std::string& payload) {
-    const size_t limit = ResolveConfig().remote_queue_max;
+  void Enqueue(const std::string& payload, size_t limit) {
     {
       std::lock_guard<std::mutex> lock(mtx_);
       if (queue_.size() >= limit) {
@@ -886,7 +894,8 @@ public:
     };
 
     if (config.remote) {
-      AsyncReportQueue::GetInstance().Enqueue(json_payload());
+      AsyncReportQueue::GetInstance().Enqueue(
+          json_payload(), config.remote_queue_max);
     }
     if (config.jsonl) {
       JsonlSink::GetInstance().Emit(json_payload(), config);

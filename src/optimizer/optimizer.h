@@ -16,6 +16,32 @@ using recstore::EmbeddingTableConfig;
 class Optimizer {
 protected:
   std::unordered_map<std::string, SparseTensor*> tensor_map_;
+  // #400: each tensor tag encodes table_id, so tables only share keys when they
+  // were registered under the same backend table_id. Rejecting that keeps a
+  // misconfiguration from silently merging two tables' optimizer state.
+  std::unordered_map<uint64_t, std::string> table_id_owners_;
+
+  void ValidateAndClaimTableId(uint64_t table_id,
+                               const std::vector<std::string>& table_name,
+                               const char* optimizer_name) {
+    const auto owner = table_id_owners_.find(table_id);
+    const std::string* expected =
+        (owner != table_id_owners_.end()) ? &owner->second : nullptr;
+    for (const auto& name : table_name) {
+      if (expected == nullptr) {
+        expected = &name;
+      } else if (name != *expected) {
+        throw std::runtime_error(
+            std::string(optimizer_name) + " table_id " +
+            std::to_string(table_id) + " is already registered as '" +
+            *expected + "', so '" + name +
+            "' would share its keys (RecStore issue #400)");
+      }
+    }
+    if (expected != nullptr && owner == table_id_owners_.end()) {
+      table_id_owners_.emplace(table_id, *expected);
+    }
+  }
 
 public:
   virtual ~Optimizer() {
@@ -145,10 +171,6 @@ private:
   float beta2_;
   float epsilon_;
   float weight_decay_;
-  // #400: each tensor tag encodes table_id, so tables only share keys when they
-  // were registered under the same backend table_id. Rejecting that keeps a
-  // misconfiguration from silently merging two tables' optimizer state.
-  std::unordered_map<uint64_t, std::string> table_id_owners_;
 
   void UpdateRows(const std::string& table,
                   const uint64_t* keys,
