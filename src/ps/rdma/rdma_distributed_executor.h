@@ -62,8 +62,10 @@ public:
       const std::vector<shard_routing::PendingShardRpc>& shard_rpcs) const;
   void ReleaseShardRpcs(
       std::vector<shard_routing::PendingShardRpc>* shard_rpcs) const;
-  int PutParameter(const std::vector<shard_routing::ShardChunk>& chunks,
-                   const base::RecTensor& values) const;
+  int PutParameter(base::ConstArray<std::uint64_t> keys,
+                   const std::vector<shard_routing::ShardChunk>& chunks,
+                   const base::RecTensor& values,
+                   std::size_t max_in_flight = 1) const;
   int UpdateParameter(const std::string& table_name,
                       const std::vector<shard_routing::ShardChunk>& chunks,
                       const base::RecTensor& grads) const;

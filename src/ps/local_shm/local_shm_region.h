@@ -26,6 +26,7 @@ public:
               uint32_t expected_slot_buffer_bytes = 0,
               uint32_t expected_ready_queue_count = 0);
   void Close();
+  void SetUnlinkOnClose(bool enable) { unlink_on_close_ = enable; }
 
   bool IsOpen() const { return base_ != nullptr; }
   const std::string& region_name() const { return region_name_; }
@@ -67,6 +68,7 @@ private:
   uint32_t slot_count_        = 0;
   uint32_t slot_buffer_bytes_ = 0;
   uint32_t ready_queue_count_ = 0;
+  bool unlink_on_close_       = false;
 };
 
 } // namespace recstore

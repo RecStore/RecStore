@@ -42,6 +42,7 @@ enum class RcOp : std::uint16_t {
   kInitTable            = 4,
   kUpdateFlat           = 5,
   kSparseGradientCommit = 6,
+  kPutFlat              = 7,
 };
 
 enum class RcHashMethod : std::uint8_t {

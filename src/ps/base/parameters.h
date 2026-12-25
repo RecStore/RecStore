@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "base/flatc.h"
@@ -78,6 +79,16 @@ inline void CompressEmbeddingRows(
     size_t n,
     int64_t embedding_dim,
     std::vector<std::string>* blocks = nullptr) {
+  if (n > 0 && embedding_dim >= 0) {
+    const size_t per_item = sizeof(ParameterCompressItem) +
+                            static_cast<size_t>(embedding_dim) * sizeof(float);
+    const size_t est_bytes =
+        n <= static_cast<size_t>(std::numeric_limits<int>::max()) /
+                    std::max<size_t>(per_item, 1)
+            ? n * per_item
+            : static_cast<size_t>(std::numeric_limits<int>::max());
+    compressor->Reserve(static_cast<int>(n), static_cast<int>(est_bytes));
+  }
   for (size_t i = 0; i < n; ++i) {
     ParameterPack pack;
     pack.key      = keys[i];

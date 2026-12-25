@@ -459,33 +459,44 @@ int GRPCParameterClient::GetParameterImpl(
   return 0;
 }
 
+GRPCParameterClient::~GRPCParameterClient() {
+  std::unordered_map<uint64_t, std::shared_ptr<PrefetchBatch>> batches;
+  {
+    std::lock_guard<std::mutex> lk(prefetch_mu_);
+    batches.swap(prefetch_batches_);
+  }
+  for (auto& kv : batches) {
+    if (kv.second) {
+      std::lock_guard<std::mutex> batch_lk(kv.second->mu_);
+      kv.second->ShutdownAndDrain();
+    }
+  }
+}
+
 // return prefetch id
 uint64_t
 GRPCParameterClient::PrefetchParameter(const base::ConstArray<uint64_t>& keys) {
   int request_num =
       (keys.Size() + MAX_PARAMETER_BATCH - 1) / MAX_PARAMETER_BATCH;
 
-  struct PrefetchBatch pb(request_num);
+  auto pb = std::make_shared<PrefetchBatch>(request_num);
 
   for (int start = 0, index = 0; start < keys.Size();
        start += MAX_PARAMETER_BATCH, ++index) {
     int key_size = std::min((int)(keys.Size() - start), MAX_PARAMETER_BATCH);
-    pb.key_sizes_[index] = key_size;
-    auto& status         = pb.status_[index];
-    if (!pb.contexts_[index]) {
-      pb.contexts_[index] = std::make_unique<grpc::ClientContext>();
+    pb->key_sizes_[index] = key_size;
+    auto& status          = pb->status_[index];
+    if (!pb->contexts_[index]) {
+      pb->contexts_[index] = std::make_unique<grpc::ClientContext>();
     }
-    SetRpcDeadline(pb.contexts_[index].get());
-    auto& request  = pb.requests_[index];
-    auto& response = pb.responses_[index];
+    SetRpcDeadline(pb->contexts_[index].get());
+    auto& request  = pb->requests_[index];
+    auto& response = pb->responses_[index];
     request.set_keys(reinterpret_cast<const char*>(&keys[start]),
                      sizeof(uint64_t) * key_size);
-    // rpc
-    // grpc::ClientContext context;
-    pb.response_readers_.emplace_back(stubs_[0]->AsyncGetParameter(
-        pb.contexts_[index].get(), request, pb.cqs_.get()));
-    auto& rpc = pb.response_readers_.back();
-    // GetParameter(&context, request, &response);
+    pb->response_readers_.emplace_back(stubs_[0]->AsyncGetParameter(
+        pb->contexts_[index].get(), request, pb->cqs_.get()));
+    auto& rpc = pb->response_readers_.back();
     rpc->Finish(&response, &status, reinterpret_cast<void*>(index));
   }
   uint64_t prefetch_id = 0;
@@ -499,14 +510,21 @@ GRPCParameterClient::PrefetchParameter(const base::ConstArray<uint64_t>& keys) {
 }
 
 bool GRPCParameterClient::IsPrefetchDone(uint64_t prefetch_id) {
-  std::lock_guard<std::mutex> lk(prefetch_mu_);
-  auto it = prefetch_batches_.find(prefetch_id);
-  if (it == prefetch_batches_.end()) {
-    LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
-    return false;
+  std::shared_ptr<PrefetchBatch> pb;
+  {
+    std::lock_guard<std::mutex> lk(prefetch_mu_);
+    auto it = prefetch_batches_.find(prefetch_id);
+    if (it == prefetch_batches_.end()) {
+      LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
+      return false;
+    }
+    pb = it->second;
   }
-  auto& pb = it->second;
-  if (pb.completed_count_ >= pb.batch_size_) {
+  std::lock_guard<std::mutex> batch_lk(pb->mu_);
+  if (pb->completed_count_ >= pb->batch_size_) {
+    return true;
+  }
+  if (pb->drained_) {
     return true;
   }
 
@@ -514,59 +532,67 @@ bool GRPCParameterClient::IsPrefetchDone(uint64_t prefetch_id) {
     void* got_tag = nullptr;
     bool ok       = false;
     auto deadline = std::chrono::system_clock::now();
-    auto status   = pb.cqs_->AsyncNext(&got_tag, &ok, deadline);
+    auto status   = pb->cqs_->AsyncNext(&got_tag, &ok, deadline);
     if (status == grpc::CompletionQueue::NextStatus::GOT_EVENT) {
-      ConsumePrefetchCompletion(&pb, got_tag, ok);
-      if (pb.completed_count_ >= pb.batch_size_) {
+      ConsumePrefetchCompletion(pb.get(), got_tag, ok);
+      if (pb->completed_count_ >= pb->batch_size_) {
         break;
       }
       continue;
     }
     if (status == grpc::CompletionQueue::NextStatus::SHUTDOWN) {
-      MarkPrefetchFailed(&pb, "completion queue shut down during prefetch");
+      MarkPrefetchFailed(
+          pb.get(), "completion queue shut down during prefetch");
     }
     break;
   }
   // A failed batch is terminal as well. Otherwise callers polling for
   // completion would spin forever on a batch that can never succeed.
-  return pb.failed_ || pb.completed_count_ >= pb.batch_size_;
+  return pb->failed_ || pb->completed_count_ >= pb->batch_size_;
 }
 
 void GRPCParameterClient::WaitForPrefetch(uint64_t prefetch_id) {
-  std::lock_guard<std::mutex> lk(prefetch_mu_);
-  auto it = prefetch_batches_.find(prefetch_id);
-  if (it == prefetch_batches_.end()) {
-    LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
+  std::shared_ptr<PrefetchBatch> pb;
+  {
+    std::lock_guard<std::mutex> lk(prefetch_mu_);
+    auto it = prefetch_batches_.find(prefetch_id);
+    if (it == prefetch_batches_.end()) {
+      LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
+      return;
+    }
+    pb = it->second;
+  }
+  std::lock_guard<std::mutex> batch_lk(pb->mu_);
+  if (pb->drained_) {
     return;
   }
-  auto& pb        = it->second;
   int idle_rounds = 0;
-  while (pb.completed_count_ < pb.batch_size_) {
+  while (pb->completed_count_ < pb->batch_size_) {
     void* got_tag = nullptr;
     bool ok       = false;
     auto deadline = std::chrono::system_clock::now() +
                     std::chrono::milliseconds(kPrefetchPollIntervalMs);
-    auto status = pb.cqs_->AsyncNext(&got_tag, &ok, deadline);
+    auto status = pb->cqs_->AsyncNext(&got_tag, &ok, deadline);
     if (status == grpc::CompletionQueue::NextStatus::GOT_EVENT) {
       idle_rounds = 0;
-      ConsumePrefetchCompletion(&pb, got_tag, ok);
+      ConsumePrefetchCompletion(pb.get(), got_tag, ok);
       continue;
     }
     if (status == grpc::CompletionQueue::NextStatus::TIMEOUT) {
       if (++idle_rounds >= kPrefetchMaxIdleRounds) {
         MarkPrefetchFailed(
-            &pb,
+            pb.get(),
             fmt::format("wait timed out for prefetch_id {} "
                         "({}/{} responses)",
                         prefetch_id,
-                        pb.completed_count_,
-                        pb.batch_size_));
+                        pb->completed_count_,
+                        pb->batch_size_));
         break;
       }
       continue;
     }
     MarkPrefetchFailed(
-        &pb, "completion queue shut down while waiting prefetch");
+        pb.get(), "completion queue shut down while waiting prefetch");
     break;
   }
 }
@@ -578,28 +604,35 @@ bool GRPCParameterClient::GetPrefetchResult(uint64_t prefetch_id,
   // inspecting statuses and payloads.
   WaitForPrefetch(prefetch_id);
 
-  std::lock_guard<std::mutex> lk(prefetch_mu_);
-  auto it = prefetch_batches_.find(prefetch_id);
-  if (it == prefetch_batches_.end()) {
-    LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
-    return false;
+  std::shared_ptr<PrefetchBatch> pb;
+  {
+    std::lock_guard<std::mutex> lk(prefetch_mu_);
+    auto it = prefetch_batches_.find(prefetch_id);
+    if (it == prefetch_batches_.end()) {
+      LOG(ERROR) << "Invalid prefetch_id: " << prefetch_id;
+      return false;
+    }
+    pb = std::move(it->second);
+    prefetch_batches_.erase(it);
   }
-  auto& pb        = it->second;
-  int request_num = pb.batch_size_;
+  std::lock_guard<std::mutex> batch_lk(pb->mu_);
+  int request_num = pb->batch_size_;
 
-  if (pb.failed_) {
+  if (pb->failed_) {
     LOG(ERROR) << "GetPrefetchResult failed for prefetch_id " << prefetch_id
-               << ": " << pb.error_;
+               << ": " << pb->error_;
+    pb->ShutdownAndDrain();
     return false;
   }
 
   int keys_size = 0;
-  for (const auto& size : pb.key_sizes_) {
+  for (const auto& size : pb->key_sizes_) {
     keys_size += size;
   }
   const bool discard = values.data() == nullptr && values.dim() == 0;
   if (!discard && !recstore::EnsureEmbeddingOutput(
                       values, static_cast<int64_t>(keys_size))) {
+    pb->ShutdownAndDrain();
     return false;
   }
   const int64_t D = discard ? 0 : values.shape(1);
@@ -613,12 +646,13 @@ bool GRPCParameterClient::GetPrefetchResult(uint64_t prefetch_id,
   size_t row_offset = 0;
 
   for (int i = 0; i < request_num; ++i) {
-    auto& response             = pb.responses_[i];
-    int key_size               = pb.key_sizes_[i];
+    auto& response             = pb->responses_[i];
+    int key_size               = pb->key_sizes_[i];
     const std::string& payload = response.parameter_value();
     if (payload.empty()) {
       LOG(ERROR) << "Prefetch empty payload for request " << i << " ("
                  << key_size << " keys)";
+      pb->ShutdownAndDrain();
       return false;
     }
     auto parameters =
@@ -626,11 +660,13 @@ bool GRPCParameterClient::GetPrefetchResult(uint64_t prefetch_id,
     if (!parameters->Valid(static_cast<int>(payload.size()))) {
       LOG(ERROR) << "Prefetch invalid payload for request " << i << ": "
                  << payload.size() << " bytes";
+      pb->ShutdownAndDrain();
       return false;
     }
     if (unlikely(parameters->size != key_size)) {
       LOG(ERROR) << "GetParameter error: " << parameters->size << " vs "
                  << key_size;
+      pb->ShutdownAndDrain();
       return false;
     }
 
@@ -640,6 +676,7 @@ bool GRPCParameterClient::GetPrefetchResult(uint64_t prefetch_id,
     }
   }
 
+  pb->ShutdownAndDrain();
   return true;
 }
 
@@ -778,17 +815,19 @@ bool GRPCParameterClient::PutParameter(const std::vector<uint64_t>& keys,
         D,
         &blocks);
     compressor.ToBlock(&blocks);
-    CHECK_EQ(blocks.size(), 1);
-    request.mutable_parameter_value()->swap(blocks[0]);
-    grpc::ClientContext context;
-    SetRpcDeadline(&context);
-    grpc::Status status = stubs_[0]->PutParameter(&context, request, &response);
-    if (status.ok()) {
-      continue;
-    } else {
-      std::cout << status.error_code() << ": " << status.error_message()
-                << std::endl;
-      return false;
+    for (auto& block : blocks) {
+      PutParameterRequest block_request;
+      PutParameterResponse block_response;
+      block_request.mutable_parameter_value()->swap(block);
+      grpc::ClientContext context;
+      SetRpcDeadline(&context);
+      grpc::Status status =
+          stubs_[0]->PutParameter(&context, block_request, &block_response);
+      if (!status.ok()) {
+        std::cout << status.error_code() << ": " << status.error_message()
+                  << std::endl;
+        return false;
+      }
     }
   }
   return true;
@@ -902,6 +941,7 @@ int GRPCParameterClient::InitEmbeddingTable(
   request.set_config_payload(config.Serialize());
 
   grpc::ClientContext context;
+  SetRpcDeadline(&context);
   grpc::Status status =
       stubs_[0]->InitEmbeddingTable(&context, request, &response);
   if (!status.ok()) {

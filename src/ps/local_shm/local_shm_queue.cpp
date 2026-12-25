@@ -9,8 +9,8 @@ void LocalShmQueueInitialize(
     LocalShmQueueHeader* header, LocalShmQueueCell* cells, uint32_t capacity) {
   header->enqueue_pos.store(0, std::memory_order_relaxed);
   header->dequeue_pos.store(0, std::memory_order_relaxed);
-  header->capacity  = capacity;
-  header->reserved0 = 0;
+  header->capacity = capacity;
+  header->waiters.store(0, std::memory_order_relaxed);
   std::memset(header->reserved, 0, sizeof(header->reserved));
   for (uint32_t i = 0; i < capacity; ++i) {
     cells[i].sequence.store(i, std::memory_order_relaxed);
@@ -26,8 +26,7 @@ bool LocalShmQueueEnqueue(
   while (true) {
     LocalShmQueueCell* cell = &cells[pos % capacity];
     const uint32_t seq      = cell->sequence.load(std::memory_order_acquire);
-    const intptr_t dif =
-        static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos);
+    const int32_t dif       = static_cast<int32_t>(seq - pos);
     if (dif == 0) {
       if (header->enqueue_pos.compare_exchange_weak(
               pos, pos + 1, std::memory_order_relaxed)) {
@@ -50,8 +49,7 @@ bool LocalShmQueueDequeue(
   while (true) {
     LocalShmQueueCell* cell = &cells[pos % capacity];
     const uint32_t seq      = cell->sequence.load(std::memory_order_acquire);
-    const intptr_t dif =
-        static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos + 1);
+    const int32_t dif       = static_cast<int32_t>(seq - (pos + 1));
     if (dif == 0) {
       if (header->dequeue_pos.compare_exchange_weak(
               pos, pos + 1, std::memory_order_relaxed)) {

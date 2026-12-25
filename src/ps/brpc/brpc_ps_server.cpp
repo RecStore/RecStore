@@ -123,8 +123,15 @@ bool ExtractPayloadBytes(
     const char** payload_data,
     int* payload_size) {
   if (!cntl->request_attachment().empty()) {
+    const auto& attachment = cntl->request_attachment();
+    if (attachment.backing_block_num() == 1) {
+      const auto block = attachment.backing_block(0);
+      *payload_data    = block.data();
+      *payload_size    = static_cast<int>(block.size());
+      return true;
+    }
     payload_storage->clear();
-    cntl->request_attachment().copy_to(payload_storage);
+    attachment.copy_to(payload_storage);
     *payload_data = payload_storage->data();
     *payload_size = payload_storage->size();
     return true;
@@ -175,35 +182,56 @@ SelectBRPCShardConfigs(const nlohmann::json& cache_ps_config,
 BRPCParameterServiceImpl::BRPCParameterServiceImpl(CachePS* cache_ps,
                                                    int shard_id)
     : cache_ps_(cache_ps), shard_id_(shard_id) {
-  start_time_ = std::chrono::steady_clock::now();
+  start_time_ns_.store(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count(),
+      std::memory_order_relaxed);
 }
 
 void BRPCParameterServiceImpl::ResetMetrics() {
-  total_get_requests_ = 0;
-  total_put_requests_ = 0;
-  total_get_keys_     = 0;
-  total_put_keys_     = 0;
-  total_get_bytes_    = 0;
-  total_put_bytes_    = 0;
-  start_time_         = std::chrono::steady_clock::now();
+  total_get_requests_.store(0, std::memory_order_relaxed);
+  total_put_requests_.store(0, std::memory_order_relaxed);
+  total_get_keys_.store(0, std::memory_order_relaxed);
+  total_put_keys_.store(0, std::memory_order_relaxed);
+  total_get_bytes_.store(0, std::memory_order_relaxed);
+  total_put_bytes_.store(0, std::memory_order_relaxed);
+  start_time_ns_.store(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count(),
+      std::memory_order_relaxed);
+}
+
+PSMetricsSnapshot BRPCParameterServiceImpl::SnapshotMetrics() const {
+  const int64_t now_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  const int64_t start_ns = start_time_ns_.load(std::memory_order_relaxed);
+  PSMetricsSnapshot snap;
+  snap.get_requests = total_get_requests_.load(std::memory_order_relaxed);
+  snap.put_requests = total_put_requests_.load(std::memory_order_relaxed);
+  snap.get_keys     = total_get_keys_.load(std::memory_order_relaxed);
+  snap.put_keys     = total_put_keys_.load(std::memory_order_relaxed);
+  snap.get_bytes    = total_get_bytes_.load(std::memory_order_relaxed);
+  snap.put_bytes    = total_put_bytes_.load(std::memory_order_relaxed);
+  snap.elapsed_s =
+      now_ns > start_ns ? static_cast<double>(now_ns - start_ns) / 1e9 : 0.0;
+  return snap;
 }
 
 void BRPCParameterServiceImpl::PrintMetrics(const std::string& table_name,
                                             const std::string& unique_id) {
-  auto now         = std::chrono::steady_clock::now();
-  double elapsed_s = std::chrono::duration<double>(now - start_time_).count();
-  if (elapsed_s > 0) {
-    double overall_qps =
-        (total_get_requests_ + total_put_requests_) / elapsed_s;
-    double overall_throughput_mbps =
-        ((total_get_bytes_ + total_put_bytes_) / 1024.0 / 1024.0) / elapsed_s;
-
-    // Report QPS and throughput metrics
-    // report(table_name.c_str(), unique_id.c_str(), "overall_qps",
-    // overall_qps); report(table_name.c_str(),
-    //        unique_id.c_str(),
-    //        "overall_throughput_mbps",
-    //        overall_throughput_mbps);
+  const auto snap = SnapshotMetrics();
+  if (snap.elapsed_s > 0.0 && (snap.get_requests + snap.put_requests) > 0) {
+    LOG(INFO) << "component=brpc_ps_server event=metrics table=" << table_name
+              << " id=" << unique_id << " shard=" << shard_id_ << " elapsed_s="
+              << snap.elapsed_s << " get_req=" << snap.get_requests
+              << " put_req=" << snap.put_requests
+              << " get_keys=" << snap.get_keys << " put_keys=" << snap.put_keys
+              << " qps=" << snap.OverallQps()
+              << " throughput_mbps=" << snap.OverallThroughputMbps();
   }
 }
 
@@ -229,6 +257,7 @@ void BRPCParameterServiceImpl::GetParameter(
   keys_array.SetData(keys_data, keys_size);
   if (keys_size % static_cast<int>(sizeof(uint64_t)) != 0) {
     LOG(ERROR) << "GetParameter invalid keys payload size=" << keys_size;
+    cntl->SetFailed(EINVAL, "GetParameter invalid keys payload size");
     return;
   }
   bool isPerf = request->has_perf() && request->perf();
@@ -414,9 +443,10 @@ void BRPCParameterServiceImpl::Command(
     cache_ps_->Clear();
   } else if (request->command() == recstoreps_brpc::PSCommand::RELOAD_PS) {
     LOG(WARNING) << "[PS Command] Reload PS";
-    CHECK_NE(request->arg1().size(), 0);
-    CHECK_NE(request->arg2().size(), 0);
-    CHECK_EQ(request->arg1().size(), 1);
+    if (request->arg1().size() != 1 || request->arg2().size() == 0) {
+      cntl->SetFailed(EINVAL, "RELOAD_PS requires 1 arg1 and non-empty arg2");
+      return;
+    }
     LOG(WARNING) << "model_config_path = " << request->arg1()[0];
     for (int i = 0; i < request->arg2().size(); i++) {
       LOG(WARNING) << fmt::format("emb_file {}: {}", i, request->arg2()[i]);
@@ -519,7 +549,8 @@ void BRPCParameterServiceImpl::Command(
     }
     response->set_reply("ok");
   } else {
-    LOG(FATAL) << "invalid command";
+    LOG(ERROR) << "invalid command: " << static_cast<int>(request->command());
+    cntl->SetFailed(EINVAL, "invalid command");
   }
 }
 
@@ -542,6 +573,7 @@ void BRPCParameterServiceImpl::PutParameter(
           &payload_data,
           &payload_size)) {
     LOG(ERROR) << "PutParameter empty payload";
+    cntl->SetFailed(EINVAL, "PutParameter empty payload");
     return;
   }
 
