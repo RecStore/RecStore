@@ -42,6 +42,11 @@ COMMON=(
 
 Single-node (`$OUT/single`, run-id `single`):
 
+`--ps-type` is honored when explicitly passed; omitting it on a single-node RecStore
+run defaults to `LOCAL_SHM` (unless `--recstore-runtime-dir` is provided, which
+defaults to `BRPC`). The command below explicitly selects BRPC and starts one
+`ps_server` on the configured shard port.
+
 ```bash
 python3 model_zoo/rs_demo/run_mock_stress.py \
   --backend recstore \

@@ -761,6 +761,68 @@ class TestTorchRecConfig(unittest.TestCase):
             self.assertEqual(start_rdma.call_count, 1)
             self.assertEqual(stop_rdma.call_count, 1)
 
+    def test_cli_single_node_explicit_brpc_starts_ps_server(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = Path(tmpdir)
+            config_path = _write_recstore_config(repo_root)
+            runtime_dir = repo_root / "runtime-generated"
+            runtime_dir.mkdir()
+            runtime_config = _write_recstore_config(runtime_dir)
+            captured = {}
+
+            def capture(cfg):
+                captured["ps_type"] = cfg.ps_type
+                captured["server_port0"] = cfg.server_port0
+
+            fake_proc = mock.Mock()
+            fake_proc.poll.return_value = None
+
+            with mock.patch.object(
+                cli, "resolve_recstore_config_path", return_value=config_path
+            ), mock.patch.object(
+                cli, "repo_root_from_this_file", return_value=repo_root
+            ), mock.patch.object(
+                cli, "choose_available_ports", return_value=(23000, 23001)
+            ), mock.patch.object(
+                cli, "make_runtime_dir", return_value=(runtime_dir, runtime_config)
+            ) as make_runtime, mock.patch.object(
+                cli, "start_server", return_value=fake_proc
+            ) as start_server, mock.patch.object(
+                cli, "wait_server_ready", return_value=True
+            ) as wait_ready, mock.patch.object(
+                cli, "stop_server"
+            ) as stop_server, mock.patch.object(
+                cli, "build_runner", return_value=_FakeRecstoreRunner(capture)
+            ), mock.patch.object(
+                cli, "analyze_embupdate", return_value="ok"
+            ), mock.patch.object(
+                cli, "analyze_stage_table", return_value="ok"
+            ):
+                rc = cli.main(
+                    [
+                        "--backend",
+                        "recstore",
+                        "--ps-type",
+                        "BRPC",
+                        "--steps",
+                        "1",
+                        "--output-root",
+                        str(repo_root),
+                        "--run-id",
+                        "recstore-brpc-single",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured["ps_type"], "BRPC")
+            self.assertEqual(captured["server_port0"], 23000)
+            self.assertEqual(make_runtime.call_args.kwargs["ps_type"], "BRPC")
+            self.assertEqual(start_server.call_count, 1)
+            wait_kwargs = wait_ready.call_args.kwargs
+            self.assertEqual(wait_kwargs["port"], 23000)
+            self.assertEqual(wait_kwargs["ps_type"], "BRPC")
+            self.assertEqual(stop_server.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
