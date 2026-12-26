@@ -348,3 +348,11 @@ report, and do not silently hide the issue.
 - The default RecStore main lane uses `--prefetch-depth 0` on the `prefetch`
   path, which is same-batch issue+wait. Treat `--read-mode direct` and
   `--prefetch-depth > 0` as requested ablations, not mandatory comparison lanes.
+- `run_mock_stress.py` defaults `--ps-type` to `LOCAL_SHM` for single-node
+  RecStore runs without `--recstore-runtime-dir`; an explicit
+  `--ps-type BRPC|GRPC|RDMA` is honored and auto-starts the corresponding
+  single-shard server. Server readiness waits only on the configured shard port.
+  Single-node RDMA auto-start builds `rdma_deployment` from
+  `RS_DEMO_RDMA_FABRIC` (or per-role `RS_DEMO_RDMA_FABRIC_SERVER` /
+  `RS_DEMO_RDMA_FABRIC_CLIENT`), so set the local HCA before running without
+  `--recstore-runtime-dir`.

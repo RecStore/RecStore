@@ -234,7 +234,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default="local_shm",
         choices=["local_shm", "hierkv"],
-        help="PS backend when --nnodes=1 (auto). Ignored for multi-node.",
+        help=(
+            "Local PS backend used when --nnodes=1 and --ps-type resolves to "
+            "LOCAL_SHM. Ignored for multi-node or explicit BRPC/GRPC/RDMA."
+        ),
     )
     parser.add_argument(
         "--single-node-owner-policy",
@@ -333,8 +336,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ps-type",
         type=str,
-        default="BRPC",
+        default=None,
         choices=["BRPC", "GRPC", "LOCAL_SHM", "RDMA"],
+        help=(
+            "PS transport. Defaults to LOCAL_SHM for single-node RecStore runs "
+            "without --recstore-runtime-dir, otherwise BRPC."
+        ),
     )
     parser.add_argument(
         "--recstore-index-type",
@@ -720,6 +727,14 @@ def parse_config(argv: list[str] | None = None) -> RunConfig:
 
     if cfg_kwargs["nproc_per_node"] is None:
         cfg_kwargs["nproc_per_node"] = cfg_kwargs.get("nproc", 1)
+    if cfg_kwargs["ps_type"] is None:
+        single_node_local_shm = (
+            cfg_kwargs["backend"] == "recstore"
+            and int(cfg_kwargs["nnodes"]) == 1
+            and cfg_kwargs["single_node_ps_backend"] == "local_shm"
+            and not cfg_kwargs.get("recstore_runtime_dir")
+        )
+        cfg_kwargs["ps_type"] = "LOCAL_SHM" if single_node_local_shm else "BRPC"
     cfg = RunConfig(**cfg_kwargs)
     if disable_recstore_fusion:
         cfg.recstore_enable_fusion = False
