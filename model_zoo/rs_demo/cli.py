@@ -111,12 +111,6 @@ def main(argv: list[str] | None = None) -> int:
         cfg.server_port1 = p1_default
     server_needed = cfg.backend == "recstore" and cfg.start_server
     effective_ps_type = cfg.ps_type
-    if (
-        cfg.backend == "recstore"
-        and cfg.nnodes == 1
-        and cfg.single_node_ps_backend == "local_shm"
-    ):
-        effective_ps_type = "LOCAL_SHM"
     if server_needed:
         if effective_ps_type != "LOCAL_SHM":
             cfg.server_port0, cfg.server_port1 = choose_available_ports(
@@ -146,6 +140,7 @@ def main(argv: list[str] | None = None) -> int:
                     num_embeddings_per_feature
                 ),
                 value_size_bytes=int(cfg.embedding_dim) * 4,
+                num_clients=max(1, int(cfg.nnodes) * int(cfg.nproc_per_node)),
                 index_type=cfg.recstore_index_type,
                 ps_kv_backend=cfg.ps_kv_backend,
                 tiered_dram_capacity_multiplier=cfg.tiered_dram_capacity_multiplier,
@@ -212,8 +207,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not wait_server_ready(
                     proc=proc,
                     host=cfg.server_host,
-                    port0=cfg.server_port0,
-                    port1=cfg.server_port1,
+                    port=cfg.server_port0,
                     timeout_s=cfg.server_wait_seconds,
                     ps_type=effective_ps_type,
                 ):

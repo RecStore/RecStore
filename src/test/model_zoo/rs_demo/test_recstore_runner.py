@@ -682,6 +682,33 @@ class TestRecStoreRunner(unittest.TestCase):
         self.assertEqual(cfg.nnodes, 1)
         self.assertEqual(cfg.single_node_ps_backend, "local_shm")
         self.assertEqual(cfg.single_node_owner_policy, "hash_mod_world_size")
+        self.assertEqual(cfg.ps_type, "LOCAL_SHM")
+
+    def test_parse_config_respects_explicit_ps_type_on_single_node(self) -> None:
+        for ps_type in ("BRPC", "GRPC", "LOCAL_SHM", "RDMA"):
+            with self.subTest(ps_type=ps_type):
+                cfg = config.parse_config(
+                    ["--backend", "recstore", "--ps-type", ps_type]
+                )
+                self.assertEqual(cfg.ps_type, ps_type)
+
+    def test_parse_config_defaults_ps_type_for_external_runtime_and_multi_node(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for args in (
+                ["--backend", "recstore", "--recstore-runtime-dir", tmpdir],
+                [
+                    "--backend",
+                    "recstore",
+                    "--nnodes",
+                    "2",
+                    "--recstore-runtime-dir",
+                    tmpdir,
+                ],
+                ["--backend", "torchrec"],
+            ):
+                with self.subTest(args=args):
+                    cfg = config.parse_config(args)
+                    self.assertEqual(cfg.ps_type, "BRPC")
 
     def test_parse_config_json_drops_removed_enable_single_node_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
