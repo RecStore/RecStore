@@ -27,13 +27,14 @@
 template <typename Key, uint32_t m_seed = 0>
 struct MurmurHash3_32 {
   using argument_type = Key;
-  using result_type = uint32_t;
+  using result_type   = uint32_t;
 
   /*__forceinline__
   __host__ __device__
   MurmurHash3_32() : m_seed( 0 ) {}*/
 
-  __forceinline__ __host__ __device__ static uint32_t rotl32(uint32_t x, int8_t r) {
+  __forceinline__ __host__ __device__ static uint32_t
+  rotl32(uint32_t x, int8_t r) {
     return (x << r) | (x >> (32 - r));
   }
 
@@ -56,10 +57,12 @@ struct MurmurHash3_32 {
    * @Param lhs The first hash value to combine
    * @Param rhs The second hash value to combine
    *
-   * @Returns A hash value that intelligently combines the lhs and rhs hash values
+   * @Returns A hash value that intelligently combines the lhs and rhs hash
+   * values
    */
   /* ----------------------------------------------------------------------------*/
-  __host__ __device__ static result_type hash_combine(result_type lhs, result_type rhs) {
+  __host__ __device__ static result_type
+  hash_combine(result_type lhs, result_type rhs) {
     result_type combined{lhs};
 
     combined ^= rhs + 0x9e3779b9 + (combined << 6) + (combined >> 2);
@@ -68,17 +71,17 @@ struct MurmurHash3_32 {
   }
 
   __forceinline__ __host__ __device__ static result_type hash(const Key& key) {
-    constexpr int len = sizeof(argument_type);
+    constexpr int len         = sizeof(argument_type);
     const uint8_t* const data = (const uint8_t*)&key;
-    constexpr int nblocks = len / 4;
-    uint32_t h1 = m_seed;
-    constexpr uint32_t c1 = 0xcc9e2d51;
-    constexpr uint32_t c2 = 0x1b873593;
+    constexpr int nblocks     = len / 4;
+    uint32_t h1               = m_seed;
+    constexpr uint32_t c1     = 0xcc9e2d51;
+    constexpr uint32_t c2     = 0x1b873593;
     //----------
     // body
     const uint32_t* const blocks = (const uint32_t*)(data + nblocks * 4);
     for (int i = -nblocks; i; i++) {
-      uint32_t k1 = blocks[i];  // getblock32(blocks,i);
+      uint32_t k1 = blocks[i]; // getblock32(blocks,i);
       k1 *= c1;
       k1 = rotl32(k1, 15);
       k1 *= c2;
@@ -89,18 +92,18 @@ struct MurmurHash3_32 {
     //----------
     // tail
     const uint8_t* tail = (const uint8_t*)(data + nblocks * 4);
-    uint32_t k1 = 0;
+    uint32_t k1         = 0;
     switch (len & 3) {
-      case 3:
-        k1 ^= tail[2] << 16;
-      case 2:
-        k1 ^= tail[1] << 8;
-      case 1:
-        k1 ^= tail[0];
-        k1 *= c1;
-        k1 = rotl32(k1, 15);
-        k1 *= c2;
-        h1 ^= k1;
+    case 3:
+      k1 ^= tail[2] << 16;
+    case 2:
+      k1 ^= tail[1] << 8;
+    case 1:
+      k1 ^= tail[0];
+      k1 *= c1;
+      k1 = rotl32(k1, 15);
+      k1 *= c2;
+      h1 ^= k1;
     };
     //----------
     // finalization
@@ -109,7 +112,8 @@ struct MurmurHash3_32 {
     return h1;
   }
 
-  __host__ __device__ __forceinline__ result_type operator()(const Key& key) const {
+  __host__ __device__ __forceinline__ result_type
+  operator()(const Key& key) const {
     return this->hash(key);
   }
 };
@@ -118,12 +122,16 @@ template <typename key_type, typename index_type, index_type result>
 struct Fix_Hash {
   using result_type = index_type;
 
-  __forceinline__ __host__ __device__ static index_type hash(const key_type& key) { return result; }
+  __forceinline__ __host__ __device__ static index_type
+  hash(const key_type& key) {
+    return result;
+  }
 };
 
 template <typename key_type, typename result_type>
 struct Mod_Hash {
-  __forceinline__ __host__ __device__ static result_type hash(const key_type& key) {
+  __forceinline__ __host__ __device__ static result_type
+  hash(const key_type& key) {
     return (result_type)key;
   }
 };

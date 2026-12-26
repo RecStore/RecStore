@@ -20,8 +20,11 @@ __global__ void print_hello_kernel(int times, int interval_sec) {
 
 thread_local int fd = -1;
 
-NV_STATUS NvRmControl(NvHandle hClient, NvHandle hObject, NvU32 cmd,
-                      NvP64 params, NvU32 paramsSize) {
+NV_STATUS NvRmControl(NvHandle hClient,
+                      NvHandle hObject,
+                      NvU32 cmd,
+                      NvP64 params,
+                      NvU32 paramsSize) {
   if (fd < 0) {
     fd = open("/dev/nvidiactl", O_RDWR);
     if (fd < 0) {
@@ -29,18 +32,18 @@ NV_STATUS NvRmControl(NvHandle hClient, NvHandle hObject, NvU32 cmd,
     }
   }
   NVOS54_PARAMETERS controlArgs;
-  controlArgs.hClient = hClient;
-  controlArgs.hObject = hObject;
-  controlArgs.cmd = cmd;
-  controlArgs.params = params;
+  controlArgs.hClient    = hClient;
+  controlArgs.hObject    = hObject;
+  controlArgs.cmd        = cmd;
+  controlArgs.params     = params;
   controlArgs.paramsSize = paramsSize;
-  controlArgs.flags = 0x0;
-  controlArgs.status = 0x0;
+  controlArgs.flags      = 0x0;
+  controlArgs.status     = 0x0;
   ioctl(fd, OP_CONTROL, &controlArgs);
   return controlArgs.status;
 }
 
-NV_STATUS NvRmQuery(NvContext *pContext) {
+NV_STATUS NvRmQuery(NvContext* pContext) {
   if (fd < 0) {
     fd = open("/dev/nvidiactl", O_RDWR);
     if (fd < 0) {
@@ -49,8 +52,8 @@ NV_STATUS NvRmQuery(NvContext *pContext) {
   }
   NVOS54_PARAMETERS queryArgs;
   queryArgs.hClient = pContext->hClient;
-  queryArgs.status = 0x0;
-  queryArgs.params = (NvP64)&pContext->channels;
+  queryArgs.status  = 0x0;
+  queryArgs.params  = (NvP64)&pContext->channels;
   ioctl(fd, OP_QUERY, &queryArgs);
   pContext->hClient = queryArgs.hClient;
   pContext->hObject = queryArgs.hObject;
@@ -59,14 +62,18 @@ NV_STATUS NvRmQuery(NvContext *pContext) {
 
 NV_STATUS NvRmDebug(NvContext ctx) {
   NV83DE_CTRL_CMD_DEBUG_SUSPEND_CONTEXT_PARAMS suspendParams;
-  preemptParams.bWait = NV_FALSE;
+  preemptParams.bWait          = NV_FALSE;
   preemptParams.bManualTimeout = NV_FALSE;
-  return NvRmControl(ctx.hClient, ctx.hObject, NVA06C_CTRL_CMD_PREEMPT,
-                     (NvP64)&suspendParams, sizeof(suspendParams));
+  return NvRmControl(
+      ctx.hClient,
+      ctx.hObject,
+      NVA06C_CTRL_CMD_PREEMPT,
+      (NvP64)&suspendParams,
+      sizeof(suspendParams));
 }
 
 int main() {
-  int times = 100000000;
+  int times        = 100000000;
   int interval_sec = 10;
 
   print_hello_kernel<<<1, 1>>>(times, interval_sec);

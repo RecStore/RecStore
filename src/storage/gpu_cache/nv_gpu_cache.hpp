@@ -23,8 +23,8 @@
 
 #include "gpu_cache_api.hpp"
 #ifdef LIBCUDACXX_VERSION
-#include <cuda/std/atomic>
-#include <cuda/std/semaphore>
+#  include <cuda/std/atomic>
+#  include <cuda/std/semaphore>
 #endif
 
 #define SET_ASSOCIATIVITY 2
@@ -48,11 +48,15 @@ struct slab_set {
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
 // GPU Cache
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher = MurmurHash3_32<key_type>,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher  = MurmurHash3_32<key_type>,
           typename slab_hasher = Mod_Hash<key_type, size_t>>
 class gpu_cache : public gpu_cache_api<key_type> {
- public:
+public:
   // Ctor
   gpu_cache(const size_t capacity_in_set, const size_t embedding_vec_size);
 
@@ -61,66 +65,108 @@ class gpu_cache : public gpu_cache_api<key_type> {
 
   // Query API, i.e. A single read from the cache. Input keys must not equal
   // empty_key or empty_key - 1, which are reserved cache sentinel values.
-  void Query(const key_type* d_keys, const size_t len, float* d_values, uint64_t* d_missing_index,
-             key_type* d_missing_keys, size_t* d_missing_len, cudaStream_t stream,
-             const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
+  void
+  Query(const key_type* d_keys,
+        const size_t len,
+        float* d_values,
+        uint64_t* d_missing_index,
+        key_type* d_missing_keys,
+        size_t* d_missing_len,
+        cudaStream_t stream,
+        const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
 
   // Read-only hit-only API. d_miss[key index] is set for keys that are not
   // resident (optional, pass nullptr to ignore). No lock or LRU touch.
-  void GetAssumingHits(const key_type* d_keys, const size_t len, float* d_values, bool* d_miss,
-                       cudaStream_t stream,
-                       const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
+  void GetAssumingHits(
+      const key_type* d_keys,
+      const size_t len,
+      float* d_values,
+      bool* d_miss,
+      cudaStream_t stream,
+      const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
 
   // Read-only membership API. d_success[key index] is true iff the key is
   // resident. Like GetAssumingHits, this does not lock or copy values.
-  void Contains(const key_type* d_keys, const size_t len, bool* d_success,
-                cudaStream_t stream,
-                const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
+  void
+  Contains(const key_type* d_keys,
+           const size_t len,
+           bool* d_success,
+           cudaStream_t stream,
+           const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
 
-  // Replace API, i.e. Follow the Query API to update the content of the cache to Most Recent.
-  // Input keys must not equal the reserved cache sentinel values described above.
-  void Replace(const key_type* d_keys, const size_t len, const float* d_values, cudaStream_t stream,
-               const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
+  // Replace API, i.e. Follow the Query API to update the content of the cache
+  // to Most Recent. Input keys must not equal the reserved cache sentinel
+  // values described above.
+  void
+  Replace(const key_type* d_keys,
+          const size_t len,
+          const float* d_values,
+          cudaStream_t stream,
+          const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
 
   // Insert only into empty/tombstone slots. Existing entries are kept. The
   // caller owns eviction and must not use Replace on the same cache.
-  void TryInsertNoEvict(const key_type* d_keys, const size_t len,
-                        const float* d_values, bool* d_success, cudaStream_t stream,
-                        const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
+  void TryInsertNoEvict(
+      const key_type* d_keys,
+      const size_t len,
+      const float* d_values,
+      bool* d_success,
+      cudaStream_t stream,
+      const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
 
   // Update API, i.e. update the embeddings which exist in the cache.
-  // Input keys must not equal the reserved cache sentinel values described above.
-  void Update(const key_type* d_keys, const size_t len, const float* d_values, cudaStream_t stream,
-              const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
+  // Input keys must not equal the reserved cache sentinel values described
+  // above.
+  void
+  Update(const key_type* d_keys,
+         const size_t len,
+         const float* d_values,
+         cudaStream_t stream,
+         const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
 
   // ApplySgd API: in-place SGD step (value -= lr * grad) on the embeddings
   // which exist in the cache.  Missing keys are silently skipped.
-  void ApplySgd(const key_type* d_keys, const size_t len, const float* d_grads, const float lr,
-                cudaStream_t stream,
-                const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
+  void
+  ApplySgd(const key_type* d_keys,
+           const size_t len,
+           const float* d_grads,
+           const float lr,
+           cudaStream_t stream,
+           const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
 
   // Remove API, i.e. invalidate existing embeddings from the cache.
-  // Input keys must not equal the reserved cache sentinel values described above.
-  void Remove(const key_type* d_keys, const size_t len, cudaStream_t stream,
-              const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
+  // Input keys must not equal the reserved cache sentinel values described
+  // above.
+  void
+  Remove(const key_type* d_keys,
+         const size_t len,
+         cudaStream_t stream,
+         const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
 
   // Remove API with an authoritative per-key success mask.
-  void RemoveWithMask(const key_type* d_keys, const size_t len,
-                      bool* d_success, cudaStream_t stream,
-                      const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
+  void RemoveWithMask(
+      const key_type* d_keys,
+      const size_t len,
+      bool* d_success,
+      cudaStream_t stream,
+      const size_t task_per_warp_tile = TASK_PER_WARP_TILE_MACRO) override;
 
   // Dump API, i.e. dump some slabsets' keys from the cache
-  void Dump(key_type* d_keys, size_t* d_dump_counter, const size_t start_set_index,
-            const size_t end_set_index, cudaStream_t stream) override;
+  void Dump(key_type* d_keys,
+            size_t* d_dump_counter,
+            const size_t start_set_index,
+            const size_t end_set_index,
+            cudaStream_t stream) override;
 
- public:
+public:
   using slabset = slab_set<set_associativity, key_type, warp_size>;
 #ifdef LIBCUDACXX_VERSION
-  using atomic_ref_counter_type = cuda::atomic<ref_counter_type, cuda::thread_scope_device>;
+  using atomic_ref_counter_type =
+      cuda::atomic<ref_counter_type, cuda::thread_scope_device>;
   using mutex = cuda::binary_semaphore<cuda::thread_scope_device>;
 #endif
 
- private:
+private:
   static const size_t BLOCK_SIZE_ = 64;
 
   // Cache data
@@ -145,13 +191,14 @@ class gpu_cache : public gpu_cache_api<key_type> {
   size_t embedding_vec_size_;
 
 #ifdef LIBCUDACXX_VERSION
-  // Array of mutex to protect (sub-)warp-level data structure, each mutex protect 1 slab set
+  // Array of mutex to protect (sub-)warp-level data structure, each mutex
+  // protect 1 slab set
   mutex* set_mutex_;
 #else
-  // Array of flag to protect (sub-)warp-level data structure, each flag act as a mutex and protect
-  // 1 slab set 1 for unlock, 0 for lock
+  // Array of flag to protect (sub-)warp-level data structure, each flag act as
+  // a mutex and protect 1 slab set 1 for unlock, 0 for lock
   int* set_mutex_;
 #endif
 };
 
-}  // namespace gpu_cache
+} // namespace gpu_cache

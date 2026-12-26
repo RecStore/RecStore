@@ -24,27 +24,41 @@
 namespace gpu_cache {
 
 template <typename T>
-__device__ __forceinline__ T atomicCASHelper(T *address, T compare, T val) {
+__device__ __forceinline__ T atomicCASHelper(T* address, T compare, T val) {
   return atomicCAS(address, compare, val);
 }
 
 template <>
-__device__ __forceinline__ long long atomicCASHelper(long long *address, long long compare,
-                                                     long long val) {
-  return (long long)atomicCAS((unsigned long long *)address, (unsigned long long)compare,
-                              (unsigned long long)val);
+__device__ __forceinline__ long long
+atomicCASHelper(long long* address, long long compare, long long val) {
+  return (long long)atomicCAS(
+      (unsigned long long*)address,
+      (unsigned long long)compare,
+      (unsigned long long)val);
 }
 
 template <>
-__device__ __forceinline__ int64_t atomicCASHelper(int64_t *address, int64_t compare, int64_t val) {
-  return (int64_t)atomicCAS((unsigned long long *)address, (unsigned long long)compare,
-                            (unsigned long long)val);
+__device__ __forceinline__ int64_t
+atomicCASHelper(int64_t* address, int64_t compare, int64_t val) {
+  return (int64_t)atomicCAS(
+      (unsigned long long*)address,
+      (unsigned long long)compare,
+      (unsigned long long)val);
 }
 
-template <unsigned int group_size, typename key_type, typename size_type, typename hasher,
+template <unsigned int group_size,
+          typename key_type,
+          typename size_type,
+          typename hasher,
           typename CG>
-__device__ size_type insert(key_type *table, size_type capacity, key_type key, const hasher &hash,
-                            const CG &cg, const key_type empty_key, const size_type invalid_slot) {
+__device__ size_type insert(
+    key_type* table,
+    size_type capacity,
+    key_type key,
+    const hasher& hash,
+    const CG& cg,
+    const key_type empty_key,
+    const size_type invalid_slot) {
   // If insert successfully, return its position in the table,
   // otherwise return invalid_slot.
 
@@ -89,7 +103,7 @@ __device__ size_type insert(key_type *table, size_type capacity, key_type key, c
           } else if (old == key) {
             // The target key was inserted by another thread
             succeed = true;
-            slot = invalid_slot;
+            slot    = invalid_slot;
           } else {
             // The empty slot was occupied by another key,
             // update the existed_key for next loop.
@@ -112,41 +126,61 @@ __device__ size_type insert(key_type *table, size_type capacity, key_type key, c
   return invalid_slot;
 }
 
-template <unsigned int tile_size, unsigned int group_size, typename key_type, typename size_type,
+template <unsigned int tile_size,
+          unsigned int group_size,
+          typename key_type,
+          typename size_type,
           typename hasher>
-__global__ void InsertKeyKernel(key_type *table_keys, size_type *table_indices, size_type capacity,
-                                const key_type *keys, size_type num_keys, size_type offset,
-                                hasher hash, const key_type empty_key,
-                                const size_type invalid_slot) {
-  static_assert(tile_size <= group_size, "tile_size cannot be larger than group_size");
+__global__ void InsertKeyKernel(
+    key_type* table_keys,
+    size_type* table_indices,
+    size_type capacity,
+    const key_type* keys,
+    size_type num_keys,
+    size_type offset,
+    hasher hash,
+    const key_type empty_key,
+    const size_type invalid_slot) {
+  static_assert(
+      tile_size <= group_size, "tile_size cannot be larger than group_size");
 
   auto block = cooperative_groups::this_thread_block();
-  auto tile = cooperative_groups::tiled_partition<tile_size>(block);
+  auto tile  = cooperative_groups::tiled_partition<tile_size>(block);
 
-  int tile_idx = tile.meta_group_size() * block.group_index().x + tile.meta_group_rank();
+  int tile_idx =
+      tile.meta_group_size() * block.group_index().x + tile.meta_group_rank();
   int tile_cnt = tile.meta_group_size() * gridDim.x;
 
   for (size_type i = tile_idx; i < num_keys; i += tile_cnt) {
     key_type key = keys[i];
     if (key == empty_key) {
       if (tile.thread_rank() == 0 && table_keys[capacity] != empty_key) {
-        table_keys[capacity] = empty_key;
+        table_keys[capacity]    = empty_key;
         table_indices[capacity] = i + offset;
       }
       continue;
     }
-    size_type slot =
-        insert<group_size>(table_keys, capacity, key, hash, tile, empty_key, invalid_slot);
+    size_type slot = insert<group_size>(
+        table_keys, capacity, key, hash, tile, empty_key, invalid_slot);
     if (tile.thread_rank() == 0 && slot != invalid_slot) {
       table_indices[slot] = i + offset;
     }
   }
 }
 
-template <unsigned int group_size, typename key_type, typename size_type, typename hasher,
+template <unsigned int group_size,
+          typename key_type,
+          typename size_type,
+          typename hasher,
           typename CG>
-__device__ size_type lookup(key_type *table, size_type capacity, key_type key, const hasher &hash,
-                            const CG &cg, const key_type empty_key, const size_type invalid_slot) {
+__device__ size_type lookup(
+    key_type* table,
+    size_type capacity,
+    key_type key,
+    const hasher& hash,
+    const CG& cg,
+    const key_type empty_key,
+    const size_type invalid_slot) {
   // If lookup successfully, return the target key's position in the table,
   // otherwise return invalid_slot.
 
@@ -172,7 +206,7 @@ __device__ size_type lookup(key_type *table, size_type capacity, key_type key, c
       int existed = cg.ballot(existed_key == key);
       if (existed) {
         int src_lane = __ffs(existed) - 1;
-        slot = cg.shfl(slot, src_lane);
+        slot         = cg.shfl(slot, src_lane);
         return slot;
       }
 
@@ -191,11 +225,14 @@ __device__ size_type lookup(key_type *table, size_type capacity, key_type key, c
 }
 
 template <int warp_size>
-__forceinline__ __device__ void warp_tile_copy(const size_t lane_idx,
-                                               const size_t emb_vec_size_in_float,
-                                               volatile float *d_dst, const float *d_src) {
+__forceinline__ __device__ void
+warp_tile_copy(const size_t lane_idx,
+               const size_t emb_vec_size_in_float,
+               volatile float* d_dst,
+               const float* d_src) {
   // 16 bytes align
-  if (emb_vec_size_in_float % 4 != 0 || (size_t)d_dst % 16 != 0 || (size_t)d_src % 16 != 0) {
+  if (emb_vec_size_in_float % 4 != 0 || (size_t)d_dst % 16 != 0 ||
+      (size_t)d_src % 16 != 0) {
 #pragma unroll
     for (size_t i = lane_idx; i < emb_vec_size_in_float; i += warp_size) {
       d_dst[i] = d_src[i];
@@ -203,43 +240,60 @@ __forceinline__ __device__ void warp_tile_copy(const size_t lane_idx,
   } else {
 #pragma unroll
     for (size_t i = lane_idx; i < emb_vec_size_in_float / 4; i += warp_size) {
-      *(float4 *)(d_dst + i * 4) = __ldg((const float4 *)(d_src + i * 4));
+      *(float4*)(d_dst + i * 4) = __ldg((const float4*)(d_src + i * 4));
     }
   }
 }
 
 template <int warp_size>
-__forceinline__ __device__ void warp_tile_copy(const size_t lane_idx,
-                                               const size_t emb_vec_size_in_float,
-                                               volatile float *d_dst, const float default_value) {
+__forceinline__ __device__ void
+warp_tile_copy(const size_t lane_idx,
+               const size_t emb_vec_size_in_float,
+               volatile float* d_dst,
+               const float default_value) {
 #pragma unroll
   for (size_t i = lane_idx; i < emb_vec_size_in_float; i += warp_size) {
     d_dst[i] = default_value;
   }
 }
 
-template <unsigned int tile_size, unsigned int group_size, typename key_type, typename value_type,
-          typename size_type, typename hasher>
-__global__ void LookupKernel(key_type *table_keys, size_type *table_indices, size_type capacity,
-                             const key_type *keys, int num_keys, const value_type *values,
-                             int value_dim, value_type *output, hasher hash,
-                             const key_type empty_key, const value_type default_value,
-                             const size_type invalid_slot) {
-  static_assert(tile_size <= group_size, "tile_size cannot be larger than group_size");
+template <unsigned int tile_size,
+          unsigned int group_size,
+          typename key_type,
+          typename value_type,
+          typename size_type,
+          typename hasher>
+__global__ void LookupKernel(
+    key_type* table_keys,
+    size_type* table_indices,
+    size_type capacity,
+    const key_type* keys,
+    int num_keys,
+    const value_type* values,
+    int value_dim,
+    value_type* output,
+    hasher hash,
+    const key_type empty_key,
+    const value_type default_value,
+    const size_type invalid_slot) {
+  static_assert(
+      tile_size <= group_size, "tile_size cannot be larger than group_size");
   constexpr int WARP_SIZE = 32;
-  static_assert(WARP_SIZE % tile_size == 0, "tile_size must be divisible by warp_size");
+  static_assert(
+      WARP_SIZE % tile_size == 0, "tile_size must be divisible by warp_size");
 
-  auto grid = cooperative_groups::this_grid();
-  auto block = cooperative_groups::this_thread_block();
-  auto tile = cooperative_groups::tiled_partition<tile_size>(block);
+  auto grid      = cooperative_groups::this_grid();
+  auto block     = cooperative_groups::this_thread_block();
+  auto tile      = cooperative_groups::tiled_partition<tile_size>(block);
   auto warp_tile = cooperative_groups::tiled_partition<WARP_SIZE>(block);
 
-  int tile_idx = tile.meta_group_size() * block.group_index().x + tile.meta_group_rank();
+  int tile_idx =
+      tile.meta_group_size() * block.group_index().x + tile.meta_group_rank();
   int tile_cnt = tile.meta_group_size() * gridDim.x;
 
   for (int it = 0; it < (num_keys - 1) / tile_cnt + 1; it++) {
     size_type slot = invalid_slot;
-    int key_num = it * tile_cnt + tile_idx;
+    int key_num    = it * tile_cnt + tile_idx;
     if (key_num < num_keys) {
       key_type key = keys[key_num];
       if (key == empty_key) {
@@ -247,30 +301,40 @@ __global__ void LookupKernel(key_type *table_keys, size_type *table_indices, siz
           slot = capacity;
         }
       } else {
-        slot = lookup<group_size>(table_keys, capacity, key, hash, tile, empty_key, invalid_slot);
+        slot = lookup<group_size>(
+            table_keys, capacity, key, hash, tile, empty_key, invalid_slot);
       }
     }
     for (int i = 0; i < WARP_SIZE / tile_size; i++) {
       auto slot_to_read = warp_tile.shfl(slot, i * tile_size);
-      int idx_to_write = warp_tile.shfl(key_num, 0) + i;
-      if (idx_to_write >= num_keys) break;
+      int idx_to_write  = warp_tile.shfl(key_num, 0) + i;
+      if (idx_to_write >= num_keys)
+        break;
       if (slot_to_read == invalid_slot) {
-        warp_tile_copy<WARP_SIZE>(warp_tile.thread_rank(), value_dim,
-                                  output + (size_t)value_dim * idx_to_write, default_value);
+        warp_tile_copy<WARP_SIZE>(
+            warp_tile.thread_rank(),
+            value_dim,
+            output + (size_t)value_dim * idx_to_write,
+            default_value);
         continue;
       }
       auto index = table_indices[slot_to_read];
-      warp_tile_copy<WARP_SIZE>(warp_tile.thread_rank(), value_dim,
-                                output + (size_t)value_dim * idx_to_write,
-                                values + (size_t)value_dim * index);
+      warp_tile_copy<WARP_SIZE>(
+          warp_tile.thread_rank(),
+          value_dim,
+          output + (size_t)value_dim * idx_to_write,
+          values + (size_t)value_dim * index);
     }
   }
 }
 
-template <typename key_type, typename value_type, unsigned int tile_size, unsigned int group_size,
+template <typename key_type,
+          typename value_type,
+          unsigned int tile_size,
+          unsigned int group_size,
           typename hasher>
-StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::StaticHashTable(
-    size_type capacity, int value_dim, hasher hash)
+StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::
+    StaticHashTable(size_type capacity, int value_dim, hasher hash)
     : table_keys_(nullptr),
       table_indices_(nullptr),
       key_capacity_(capacity * 2),
@@ -297,9 +361,10 @@ StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::StaticHash
   key_capacity_ = new_capacity;
 
   // Allocate device memory
-  size_t align_m = 16;
+  size_t align_m  = 16;
   size_t num_keys = key_capacity_ + 1;
-  size_t num_values = (value_capacity_ * value_dim_ + align_m - 1) / align_m * align_m;
+  size_t num_values =
+      (value_capacity_ * value_dim_ + align_m - 1) / align_m * align_m;
   CUDA_CHECK(cudaMalloc(&table_keys_, sizeof(key_type) * num_keys));
   CUDA_CHECK(cudaMalloc(&table_indices_, sizeof(size_type) * num_keys));
   CUDA_CHECK(cudaMalloc(&table_values_, sizeof(value_type) * num_values));
@@ -309,10 +374,16 @@ StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::StaticHash
   CUDA_CHECK(cudaMemset(table_keys_ + key_capacity_, 0, sizeof(key_type)));
 }
 
-template <typename key_type, typename value_type, unsigned int tile_size, unsigned int group_size,
+template <typename key_type,
+          typename value_type,
+          unsigned int tile_size,
+          unsigned int group_size,
           typename hasher>
-void StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::insert(
-    const key_type *keys, const value_type *values, size_type num_keys, cudaStream_t stream) {
+void StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::
+    insert(const key_type* keys,
+           const value_type* values,
+           size_type num_keys,
+           cudaStream_t stream) {
   if (num_keys == 0) {
     return;
   }
@@ -323,51 +394,89 @@ void StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::inser
 
   // Insert keys
   constexpr int block = 256;
-  int grid = (num_keys - 1) / block + 1;
-  InsertKeyKernel<tile_size, group_size>
-      <<<grid, block, 0, stream>>>(table_keys_, table_indices_, key_capacity_, keys, num_keys,
-                                   size_, hash_, empty_key, invalid_slot);
+  int grid            = (num_keys - 1) / block + 1;
+  InsertKeyKernel<tile_size, group_size><<<grid, block, 0, stream>>>(
+      table_keys_,
+      table_indices_,
+      key_capacity_,
+      keys,
+      num_keys,
+      size_,
+      hash_,
+      empty_key,
+      invalid_slot);
   // Copy values
-  CUDA_CHECK(cudaMemcpyAsync(table_values_ + size_ * value_dim_, values,
-                             sizeof(value_type) * num_keys * value_dim_, cudaMemcpyDeviceToDevice,
-                             stream));
+  CUDA_CHECK(cudaMemcpyAsync(
+      table_values_ + size_ * value_dim_,
+      values,
+      sizeof(value_type) * num_keys * value_dim_,
+      cudaMemcpyDeviceToDevice,
+      stream));
   size_ += num_keys;
 }
 
-template <typename key_type, typename value_type, unsigned int tile_size, unsigned int group_size,
+template <typename key_type,
+          typename value_type,
+          unsigned int tile_size,
+          unsigned int group_size,
           typename hasher>
-void StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::clear(
-    cudaStream_t stream) {
-  CUDA_CHECK(cudaMemsetAsync(table_keys_, 0xff, sizeof(key_type) * key_capacity_, stream));
-  CUDA_CHECK(cudaMemsetAsync(table_keys_ + key_capacity_, 0, sizeof(key_type), stream));
+void StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::
+    clear(cudaStream_t stream) {
+  CUDA_CHECK(cudaMemsetAsync(
+      table_keys_, 0xff, sizeof(key_type) * key_capacity_, stream));
+  CUDA_CHECK(cudaMemsetAsync(
+      table_keys_ + key_capacity_, 0, sizeof(key_type), stream));
   size_ = 0;
 }
 
-template <typename key_type, typename value_type, unsigned int tile_size, unsigned int group_size,
+template <typename key_type,
+          typename value_type,
+          unsigned int tile_size,
+          unsigned int group_size,
           typename hasher>
-StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::~StaticHashTable() {
-  nv::check_teardown(cudaFree(table_keys_), "cudaFree(StaticHashTable::table_keys_)");
-  nv::check_teardown(cudaFree(table_indices_), "cudaFree(StaticHashTable::table_indices_)");
-  nv::check_teardown(cudaFree(table_values_), "cudaFree(StaticHashTable::table_values_)");
+StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::
+    ~StaticHashTable() {
+  nv::check_teardown(
+      cudaFree(table_keys_), "cudaFree(StaticHashTable::table_keys_)");
+  nv::check_teardown(
+      cudaFree(table_indices_), "cudaFree(StaticHashTable::table_indices_)");
+  nv::check_teardown(
+      cudaFree(table_values_), "cudaFree(StaticHashTable::table_values_)");
 }
 
-template <typename key_type, typename value_type, unsigned int tile_size, unsigned int group_size,
+template <typename key_type,
+          typename value_type,
+          unsigned int tile_size,
+          unsigned int group_size,
           typename hasher>
-void StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::lookup(
-    const key_type *keys, value_type *values, int num_keys, value_type default_value,
-    cudaStream_t stream) {
+void StaticHashTable<key_type, value_type, tile_size, group_size, hasher>::
+    lookup(const key_type* keys,
+           value_type* values,
+           int num_keys,
+           value_type default_value,
+           cudaStream_t stream) {
   if (num_keys == 0) {
     return;
   }
 
   constexpr int block = 256;
-  const int grid = (num_keys - 1) / block + 1;
+  const int grid      = (num_keys - 1) / block + 1;
   // Lookup keys
   LookupKernel<tile_size, group_size><<<grid, block, 0, stream>>>(
-      table_keys_, table_indices_, key_capacity_, keys, num_keys, table_values_, value_dim_, values,
-      hash_, empty_key, default_value, invalid_slot);
+      table_keys_,
+      table_indices_,
+      key_capacity_,
+      keys,
+      num_keys,
+      table_values_,
+      value_dim_,
+      values,
+      hash_,
+      empty_key,
+      default_value,
+      invalid_slot);
 }
 
 template class StaticHashTable<long long, float>;
 template class StaticHashTable<uint32_t, float>;
-}  // namespace gpu_cache
+} // namespace gpu_cache
