@@ -81,23 +81,21 @@ public:
     if (data == nullptr) {
       return kValueHandleNone;
     }
-    // Bulk insertion allocates rows from several OpenMP workers. The state is
-    // monotonic: the first successful size initializes the baseline, and any
-    // later mismatch permanently disables the uniform-capacity fast path.
-    size_t expected = 0;
-    if (uniform_row_bytes_.load(std::memory_order_relaxed) == 0) {
-      if (!uniform_row_bytes_.compare_exchange_strong(
-              expected,
-              size,
-              std::memory_order_release,
-              std::memory_order_relaxed) &&
-          expected != size) {
-        uniform_row_size_.store(false, std::memory_order_release);
-      }
-    } else if (uniform_row_bytes_.load(std::memory_order_acquire) != size) {
-      uniform_row_size_.store(false, std::memory_order_release);
-    }
+    ObserveRowSize(size);
     return EncodeOffset(allocator_->GetMallocOffset(data));
+  }
+
+  bool AllocBatch(
+      size_t bytes, size_t count, uint64_t* handles, char** rows) override {
+    if (bytes > static_cast<size_t>(std::numeric_limits<int>::max()))
+      return false;
+    const size_t allocated =
+        allocator_->NewBatch(static_cast<int>(bytes), count, rows);
+    if (allocated)
+      ObserveRowSize(bytes);
+    for (size_t i = 0; i < allocated; ++i)
+      handles[i] = EncodeOffset(allocator_->GetMallocOffset(rows[i]));
+    return allocated == count;
   }
 
   void Write(uint64_t handle, const void* data, size_t size) override {
@@ -302,6 +300,25 @@ public:
   uint64_t TotalAllocCount() const { return allocator_->total_malloc(); }
 
 private:
+  void ObserveRowSize(size_t size) {
+    // Bulk insertion allocates rows from several OpenMP workers. The state is
+    // monotonic: the first successful size initializes the baseline, and any
+    // later mismatch permanently disables the uniform-capacity fast path.
+    size_t expected = 0;
+    if (uniform_row_bytes_.load(std::memory_order_relaxed) == 0) {
+      if (!uniform_row_bytes_.compare_exchange_strong(
+              expected,
+              size,
+              std::memory_order_release,
+              std::memory_order_relaxed) &&
+          expected != size) {
+        uniform_row_size_.store(false, std::memory_order_release);
+      }
+    } else if (uniform_row_bytes_.load(std::memory_order_acquire) != size) {
+      uniform_row_size_.store(false, std::memory_order_release);
+    }
+  }
+
   [[gnu::noinline]] bool ReadFlatFixedRowsGeneric(
       const uint64_t* handles,
       size_t num_rows,
