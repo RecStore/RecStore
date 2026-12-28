@@ -2447,15 +2447,18 @@ TEST_F(StaticLayoutValueTest, ClockDirectBulkFallbackReleasesUnpublishedRows) {
   std::vector<char> rows(2 * (sizeof(int64_t) + sizeof(float)));
   std::memcpy(rows.data(), &indices[0], sizeof(int64_t));
   std::memcpy(rows.data() + sizeof(int64_t), &values[0], sizeof(float));
-  std::memcpy(rows.data() + sizeof(int64_t) + sizeof(float), &indices[1],
+  std::memcpy(rows.data() + sizeof(int64_t) + sizeof(float),
+              &indices[1],
               sizeof(int64_t));
-  std::memcpy(rows.data() + 2 * sizeof(int64_t) + sizeof(float), &values[1],
+  std::memcpy(rows.data() + 2 * sizeof(int64_t) + sizeof(float),
+              &values[1],
               sizeof(float));
-  EXPECT_FALSE(engine.BulkLoadFixedRows(base::ConstArray<uint64_t>(keys),
-                                        rows.data(),
-                                        sizeof(int64_t) + sizeof(float),
-                                        2,
-                                        0));
+  EXPECT_FALSE(engine.BulkLoadFixedRows(
+      base::ConstArray<uint64_t>(keys),
+      rows.data(),
+      sizeof(int64_t) + sizeof(float),
+      2,
+      0));
   EXPECT_EQ(TieredField(engine.ExtraResultFields(), "tiered_live_allocs"), 0);
   EXPECT_EQ(TieredField(engine.ExtraResultFields(), "tiered_dram_bytes"), 0);
 }

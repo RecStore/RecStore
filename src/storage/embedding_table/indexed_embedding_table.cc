@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 #include <unordered_set>
@@ -313,8 +314,8 @@ std::vector<int64_t> IndexedEmbeddingTable::NormalizedFreeRows() {
   return normalized;
 }
 
-std::vector<int64_t> IndexedEmbeddingTable::ExistingRows(
-    base::ConstArray<uint64_t> keys) {
+std::vector<int64_t>
+IndexedEmbeddingTable::ExistingRows(base::ConstArray<uint64_t> keys) {
   if (kv->ActiveKeyCount() == 0)
     return {};
   std::vector<BaseKV::DirectFixedRow> old_rows;
@@ -337,12 +338,15 @@ std::vector<int64_t> IndexedEmbeddingTable::ExistingRows(
 }
 
 void IndexedEmbeddingTable::ReconcileRows(
-    base::ConstArray<uint64_t> keys, const std::vector<int64_t>& old_indices,
+    base::ConstArray<uint64_t> keys,
+    const std::vector<int64_t>& old_indices,
     const int64_t* indices) {
-  // New mappings are already live. A row reassigned within this batch stays live.
+  // New mappings are already live. A row reassigned within this batch stays
+  // live.
   for (size_t i = 0; i < old_indices.size(); ++i) {
     const int64_t old = old_indices[i];
-    if (old < 0 || old == indices[i] || static_cast<size_t>(old) >= direct_rows.size())
+    if (old < 0 || old == indices[i] ||
+        static_cast<size_t>(old) >= direct_rows.size())
       continue;
     auto& ref = direct_rows[old];
     if (ref.row && ref.key == keys[static_cast<int>(i)]) {
@@ -353,9 +357,11 @@ void IndexedEmbeddingTable::ReconcileRows(
   }
   // Explicit indices can claim a free row without calling AllocateRowIndex.
   free_row_indices.erase(
-      std::remove_if(free_row_indices.begin(), free_row_indices.end(),
+      std::remove_if(free_row_indices.begin(),
+                     free_row_indices.end(),
                      [&](int64_t row) {
-                       return static_cast<size_t>(row) < direct_rows.size() && direct_rows[row].row;
+                       return static_cast<size_t>(row) < direct_rows.size() &&
+                              direct_rows[row].row;
                      }),
       free_row_indices.end());
 }
@@ -454,6 +460,7 @@ IndexedEmbeddingTable::BulkInsertStats IndexedEmbeddingTable::BulkInsertLocked(
   uint64_t slot_prepare_ns = 0;
   std::vector<BaseKV::BulkLoadStats> worker_stats(static_cast<size_t>(workers));
   std::vector<uint8_t> worker_ok(static_cast<size_t>(workers), 1);
+  std::vector<std::exception_ptr> errors(workers);
   EnsureDirectRows(max_row_index + 1);
   inserted_rows_scratch.resize(static_cast<size_t>(keys.Size()));
   if (eager_adam_slots) {
@@ -484,18 +491,26 @@ IndexedEmbeddingTable::BulkInsertStats IndexedEmbeddingTable::BulkInsertLocked(
                   values + i * static_cast<size_t>(dim),
                   static_cast<size_t>(dim) * sizeof(float));
     }
-    worker_ok[static_cast<size_t>(worker)] =
-        kv->BulkLoadFixedRows(
-            base::ConstArray<uint64_t>(
-                keys.Data() + begin, static_cast<int>(end - begin)),
-            packed_rows.data() + begin * static_cast<size_t>(storage_dim),
-            row_bytes,
-            static_cast<int64_t>(end - begin),
-            static_cast<unsigned>(worker),
-            &worker_stats[static_cast<size_t>(worker)],
-            inserted_rows_scratch.data() + begin)
-            ? 1
-            : 0;
+    try {
+      worker_ok[static_cast<size_t>(worker)] =
+          kv->BulkLoadFixedRows(
+              base::ConstArray<uint64_t>(
+                  keys.Data() + begin, static_cast<int>(end - begin)),
+              packed_rows.data() + begin * static_cast<size_t>(storage_dim),
+              row_bytes,
+              static_cast<int64_t>(end - begin),
+              static_cast<unsigned>(worker),
+              &worker_stats[static_cast<size_t>(worker)],
+              inserted_rows_scratch.data() + begin)
+              ? 1
+              : 0;
+    } catch (...) {
+      errors[worker] = std::current_exception();
+    }
+  }
+  for (const auto& error : errors) {
+    if (error)
+      std::rethrow_exception(error);
   }
   if (!std::all_of(worker_ok.begin(), worker_ok.end(), [](uint8_t ok) {
         return ok != 0;
@@ -564,7 +579,7 @@ IndexedEmbeddingTable::BulkInsertStats IndexedEmbeddingTable::BulkInsert(
     const float* values) {
   std::lock_guard<std::mutex> lock(mu);
   const auto old_indices = ExistingRows(keys);
-  auto stats = BulkInsertLocked(keys, indices, values);
+  auto stats             = BulkInsertLocked(keys, indices, values);
   ReconcileRows(keys, old_indices, indices);
   return stats;
 }

@@ -838,16 +838,8 @@ public:
       int64_t value_offset,
       int64_t value_dim,
       unsigned tid,
-      BatchGetFlatStats* stats   = nullptr,
-      bool collect_profile       = true,
-      int64_t* missing_positions = nullptr) override {
-    MissingPositionsOutput missing;
-    MissingPositionsOutput* missing_output = nullptr;
-    if (missing_positions != nullptr) {
-      missing.positions = reinterpret_cast<uint64_t*>(missing_positions);
-      missing.capacity  = static_cast<size_t>(num_rows);
-      missing_output    = &missing;
-    }
+      BatchGetFlatStats* stats = nullptr,
+      bool collect_profile     = true) override {
     return BatchGetFlatRangeImpl(
         keys,
         values,
@@ -856,7 +848,7 @@ public:
         value_offset,
         value_dim,
         tid,
-        missing_output,
+        nullptr,
         stats,
         collect_profile);
   }

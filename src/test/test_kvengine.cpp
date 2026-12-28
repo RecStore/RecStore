@@ -1964,7 +1964,11 @@ TEST_P(KVEngineCartesianTest, IndexedBulkLoadSerializesWithMissInsert) {
         std::this_thread::yield();
       }
       if (!kv_engine_->BulkLoadFixedRows(
-              base::ConstArray<uint64_t>(keys), rows.data(), row_bytes, kKeys, 0)) {
+              base::ConstArray<uint64_t>(keys),
+              rows.data(),
+              row_bytes,
+              kKeys,
+              0)) {
         ++failures;
       }
     });

@@ -584,7 +584,7 @@ public:
 
   void BatchSet(base::ConstArray<KeyT> keys,
                 const ValueT* values,
-                ValueT* old_values = nullptr,
+                ValueT* old_values    = nullptr,
                 int prefetch_distance = kPrefetchDistance) {
     const int distance = std::max(0, prefetch_distance);
     for (int i = 0; i < keys.Size() && i < distance; ++i) {

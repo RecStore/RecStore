@@ -206,10 +206,7 @@ public:
       int64_t value_dim,
       unsigned tid,
       BatchGetFlatStats* stats = nullptr,
-      bool collect_profile     = true,
-      // When non-null, the first stats->missing_rows entries contain compact,
-      // ascending positions of missing keys. Remaining entries are unspecified.
-      int64_t* missing_positions = nullptr) {
+      bool collect_profile     = true) {
     return false;
   }
 
@@ -394,7 +391,7 @@ public:
       size_t row_bytes,
       int64_t num_rows,
       unsigned tid,
-      BulkLoadStats* stats = nullptr,
+      BulkLoadStats* stats          = nullptr,
       DirectFixedRow* inserted_rows = nullptr) {
     (void)keys;
     (void)rows;

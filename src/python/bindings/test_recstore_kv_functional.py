@@ -22,6 +22,13 @@ with tempfile.TemporaryDirectory(prefix="recstore_kv_binding_") as root:
         [np.arange(16, dtype=np.float32), np.arange(16, dtype=np.float32) + 100]
     )
     engine.bulk_insert_indexed(seed_ids, seed_indices, seed_values)
+    indices, _, found = engine.lookup_indexed(seed_ids, False)
+    snapshot_ids, snapshot_indices, _ = engine.snapshot_indexed()
+    for output in (indices, found, snapshot_ids, snapshot_indices):
+        assert output.strides == (output.itemsize,)
+    np.testing.assert_array_equal(indices, seed_indices)
+    np.testing.assert_array_equal(found, [True, True])
+    assert sorted(zip(snapshot_ids, snapshot_indices)) == [(17, 3), (91, 7)]
     assert engine.row_bytes() == (16 + 2) * 4
     assert engine.row_bytes() == _recstore_kv.indexed_row_bytes(16)
 
