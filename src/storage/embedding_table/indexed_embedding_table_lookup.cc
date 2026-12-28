@@ -72,8 +72,9 @@ MissingAllocationProof AllocateMissingRowIndices(
       continue;
     auto it = new_indices.find(keys[i]);
     if (it == new_indices.end()) {
+      it = new_indices.emplace(keys[i], -1).first;
       const int64_t row = store.AllocateRowIndex();
-      it                = new_indices.emplace(keys[i], row).first;
+      it->second = row;
       if (allocated_rows != nullptr)
         allocated_rows->push_back(row);
     }
@@ -459,11 +460,17 @@ Profile IndexedEmbeddingTable::LookupValuesInitMissing(
     throw std::runtime_error(
         "lookup_values_rows_init_missing_into_raw: missing count exceeds rows");
   }
+  std::unordered_set<uint64_t> unique_missing;
+  unique_missing.reserve(missing_count);
   for (uint64_t i = 0; i < missing_count; ++i) {
     const int64_t position = missing_positions[i];
     if (position < 0 || position >= keys.Size()) {
       throw std::runtime_error(
           "lookup_values_rows_init_missing_into_raw: invalid missing position");
+    }
+    if (!unique_missing.insert(key_span[position]).second) {
+      throw std::invalid_argument(
+          "lookup_values_rows_init_missing_into_raw: duplicate missing key");
     }
   }
 
@@ -478,8 +485,16 @@ Profile IndexedEmbeddingTable::LookupValuesInitMissing(
   std::vector<int64_t> missing_rows(static_cast<size_t>(missing_count));
   std::vector<int64_t> allocated_rows;
   allocated_rows.reserve(static_cast<size_t>(missing_count));
+  std::vector<float> initialized(
+      static_cast<size_t>(missing_count) * static_cast<size_t>(dim));
+  std::vector<int64_t> missing_ids(static_cast<size_t>(missing_count));
+  auto rollback_reservation = [&]() {
+    std::lock_guard<std::mutex> lock(mu);
+    free_row_indices.insert(
+        free_row_indices.end(), allocated_rows.begin(), allocated_rows.end());
+  };
   const auto allocate_start = clock::now();
-  {
+  try {
     std::lock_guard<std::mutex> lock(mu);
     allocation_proof = AllocateMissingRowIndices(
         *this,
@@ -493,24 +508,16 @@ Profile IndexedEmbeddingTable::LookupValuesInitMissing(
       missing_keys[static_cast<size_t>(i)] = key_span[position];
       missing_rows[static_cast<size_t>(i)] = row_indices[position];
     }
+  } catch (...) {
+    rollback_reservation();
+    throw;
   }
   const auto allocate_end = clock::now();
 
-  std::vector<float> initialized(
-      static_cast<size_t>(missing_count) * static_cast<size_t>(dim));
-  std::vector<int64_t> missing_ids(static_cast<size_t>(missing_count));
   for (uint64_t i = 0; i < missing_count; ++i) {
     missing_ids[static_cast<size_t>(i)] =
         static_cast<int64_t>(missing_keys[static_cast<size_t>(i)]);
   }
-  auto rollback_reservation = [&]() {
-    std::lock_guard<std::mutex> lock(mu);
-    if (!missing_keys.empty()) {
-      kv->BatchDelete(base::ConstArray<uint64_t>(missing_keys), 0);
-    }
-    free_row_indices.insert(
-        free_row_indices.end(), allocated_rows.begin(), allocated_rows.end());
-  };
   try {
     initializer(missing_ids.data(),
                 initialized.data(),

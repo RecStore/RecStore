@@ -106,3 +106,23 @@ def test_all_miss_uses_one_initializer_call(tmp_path):
     np.testing.assert_array_equal(missing, np.arange(query.size, dtype=np.int64))
     assert profile["missing_rows"] == query.size
     assert engine.size() == query.size
+
+
+def test_duplicate_missing_ids_are_rejected(tmp_path):
+    engine = _engine(tmp_path / "engine")
+    query = np.array([42, 42], dtype=np.int64)
+    rows = np.full(query.size, -1, dtype=np.int64)
+    values = np.zeros((query.size, DIM), dtype=np.float32)
+    missing = np.full(query.size, -9, dtype=np.int64)
+    with pytest.raises(ValueError, match="duplicate missing key"):
+        engine.lookup_values_rows_init_missing_into_raw(
+            query.ctypes.data,
+            query.size,
+            rows.ctypes.data,
+            values.ctypes.data,
+            missing.ctypes.data,
+            lambda count: np.zeros((count, DIM), dtype=np.float32),
+            True,
+        )
+    assert engine.size() == 0
+    assert engine.storage_stats()["stable_rows"] == 0

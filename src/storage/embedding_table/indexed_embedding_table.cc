@@ -313,6 +313,53 @@ std::vector<int64_t> IndexedEmbeddingTable::NormalizedFreeRows() {
   return normalized;
 }
 
+std::vector<int64_t> IndexedEmbeddingTable::ExistingRows(
+    base::ConstArray<uint64_t> keys) {
+  if (kv->ActiveKeyCount() == 0)
+    return {};
+  std::vector<BaseKV::DirectFixedRow> old_rows;
+  std::vector<int64_t> old_indices(keys.Size(), -1);
+  if (keys.Size() != 0 &&
+      !kv->BatchGetDirectFixedRows(
+          keys, static_cast<int64_t>(keys.Size()), storage_dim, 0, &old_rows)) {
+    throw std::runtime_error("existing-row lookup failed");
+  }
+  const size_t row_bytes = static_cast<size_t>(storage_dim) * sizeof(float);
+  for (size_t i = 0; i < old_rows.size(); ++i) {
+    if (old_rows[i].missing)
+      continue;
+    if (old_rows[i].data == nullptr || old_rows[i].size != row_bytes) {
+      throw std::runtime_error("existing row is invalid");
+    }
+    std::memcpy(&old_indices[i], old_rows[i].data, sizeof(int64_t));
+  }
+  return old_indices;
+}
+
+void IndexedEmbeddingTable::ReconcileRows(
+    base::ConstArray<uint64_t> keys, const std::vector<int64_t>& old_indices,
+    const int64_t* indices) {
+  // New mappings are already live. A row reassigned within this batch stays live.
+  for (size_t i = 0; i < old_indices.size(); ++i) {
+    const int64_t old = old_indices[i];
+    if (old < 0 || old == indices[i] || static_cast<size_t>(old) >= direct_rows.size())
+      continue;
+    auto& ref = direct_rows[old];
+    if (ref.row && ref.key == keys[static_cast<int>(i)]) {
+      ref = {};
+      ClearAdamSlotRow(old);
+      free_row_indices.push_back(old);
+    }
+  }
+  // Explicit indices can claim a free row without calling AllocateRowIndex.
+  free_row_indices.erase(
+      std::remove_if(free_row_indices.begin(), free_row_indices.end(),
+                     [&](int64_t row) {
+                       return static_cast<size_t>(row) < direct_rows.size() && direct_rows[row].row;
+                     }),
+      free_row_indices.end());
+}
+
 void IndexedEmbeddingTable::Put(base::ConstArray<uint64_t> keys,
                                 const int64_t* indices,
                                 const float* values) {
@@ -322,22 +369,8 @@ void IndexedEmbeddingTable::Put(base::ConstArray<uint64_t> keys,
   }
 
   std::lock_guard<std::mutex> lock(mu);
-  std::vector<BaseKV::DirectFixedRow> old_rows;
-  std::vector<int64_t> old_indices(keys.Size(), -1);
-  if (keys.Size() != 0 &&
-      !kv->BatchGetDirectFixedRows(
-          keys, static_cast<int64_t>(keys.Size()), storage_dim, 0, &old_rows)) {
-    throw std::runtime_error("put_indexed: existing-row lookup failed");
-  }
+  const auto old_indices = ExistingRows(keys);
   const size_t row_bytes = static_cast<size_t>(storage_dim) * sizeof(float);
-  for (size_t i = 0; i < old_rows.size(); ++i) {
-    if (old_rows[i].missing)
-      continue;
-    if (old_rows[i].data == nullptr || old_rows[i].size != row_bytes) {
-      throw std::runtime_error("put_indexed: existing row is invalid");
-    }
-    std::memcpy(&old_indices[i], old_rows[i].data, sizeof(int64_t));
-  }
   std::vector<float> packed(
       static_cast<size_t>(keys.Size()) * static_cast<size_t>(storage_dim));
   std::vector<base::ConstArray<float>> arrays(static_cast<size_t>(keys.Size()));
@@ -369,12 +402,6 @@ void IndexedEmbeddingTable::Put(base::ConstArray<uint64_t> keys,
     }
     EnsureDirectRows(next_row_index);
     for (int i = 0; i < keys.Size(); ++i) {
-      const int64_t old_index = old_indices[static_cast<size_t>(i)];
-      if (old_index >= 0 &&
-          static_cast<size_t>(old_index) < direct_rows.size() &&
-          direct_rows[static_cast<size_t>(old_index)].key == keys[i]) {
-        direct_rows[static_cast<size_t>(old_index)] = {};
-      }
       const auto& row = new_rows[static_cast<size_t>(i)];
       if (row.missing || row.data == nullptr || row.size != row_bytes) {
         throw std::runtime_error("put_indexed: inserted row is invalid");
@@ -388,6 +415,7 @@ void IndexedEmbeddingTable::Put(base::ConstArray<uint64_t> keys,
       direct_rows[static_cast<size_t>(row_index)] =
           DirectRowRef{keys[i], row.data};
     }
+    ReconcileRows(keys, old_indices, indices);
   }
 }
 
@@ -535,7 +563,10 @@ IndexedEmbeddingTable::BulkInsertStats IndexedEmbeddingTable::BulkInsert(
     const int64_t* indices,
     const float* values) {
   std::lock_guard<std::mutex> lock(mu);
-  return BulkInsertLocked(keys, indices, values);
+  const auto old_indices = ExistingRows(keys);
+  auto stats = BulkInsertLocked(keys, indices, values);
+  ReconcileRows(keys, old_indices, indices);
+  return stats;
 }
 
 Profile IndexedEmbeddingTable::StorageStats() {

@@ -391,6 +391,7 @@ public:
     auto* values    = reinterpret_cast<float*>(values_address);
     auto* missing   = reinterpret_cast<int64_t*>(missing_positions_address);
     auto init       = [&](const int64_t* ids, float* out, size_t count) {
+      py::gil_scoped_acquire gil;
       (void)ids;
       py::array_t<float, py::array::c_style | py::array::forcecast> result =
           initializer(static_cast<py::ssize_t>(count));
@@ -408,10 +409,16 @@ public:
           static_cast<size_t>(count) *
               static_cast<size_t>(table_->embedding_dim()) * sizeof(float));
     };
-    // ponytail: the initializer runs inside the table call, so this path keeps
-    // the GIL. Split lookup/insert from initialization if it becomes hot.
-    auto profile =
-        table_->LookupValuesInitMissing(keys, values, rows, missing, init);
+    auto execute = [&] {
+      return table_->LookupValuesInitMissing(keys, values, rows, missing, init);
+    };
+    Profile profile;
+    if (release_gil) {
+      py::gil_scoped_release nogil;
+      profile = execute();
+    } else {
+      profile = execute();
+    }
     profile["total_ns"] = Ns(clock::now() - total_start);
     return ToDict(profile);
   }
@@ -428,8 +435,8 @@ public:
     std::vector<float> values;
     table_->Snapshot(&ids, &indices, &values);
     const auto rows = static_cast<py::ssize_t>(ids.size());
-    py::array_t<int64_t> id_array(rows);
-    py::array_t<int64_t> index_array(rows);
+    py::array_t<int64_t> id_array(OneDimShape(rows));
+    py::array_t<int64_t> index_array(OneDimShape(rows));
     py::array_t<float> value_array(
         {rows, static_cast<py::ssize_t>(table_->embedding_dim())});
     if (rows != 0) {
@@ -879,10 +886,10 @@ private:
       bool collect_profile) {
     const auto keys = CheckIdsView(ids);
     const auto rows = static_cast<py::ssize_t>(keys.size());
-    py::array_t<int64_t> indices(rows);
+    py::array_t<int64_t> indices(OneDimShape(rows));
     py::array_t<float> values(
         {rows, static_cast<py::ssize_t>(table_->embedding_dim())});
-    py::array_t<bool> found(rows);
+    py::array_t<bool> found(OneDimShape(rows));
     auto profile = table_->LookupIndexed(
         keys.AsConstArray(),
         indices.mutable_data(),

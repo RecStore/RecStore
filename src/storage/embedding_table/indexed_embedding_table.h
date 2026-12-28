@@ -218,6 +218,10 @@ public:
   int64_t DeleteKeys(const std::vector<uint64_t>& requested_keys,
                      bool reset_allocator);
   int64_t Clear();
+  std::vector<int64_t> ExistingRows(base::ConstArray<uint64_t> keys);
+  void ReconcileRows(base::ConstArray<uint64_t> keys,
+                     const std::vector<int64_t>& old_indices,
+                     const int64_t* indices);
   void Put(base::ConstArray<uint64_t> keys,
            const int64_t* indices,
            const float* values);
