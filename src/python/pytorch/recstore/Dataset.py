@@ -9,12 +9,14 @@ class RecStoreDataset:
         dataloader,
         client,
         key_extractor: Callable[[Any], Dict[str, torch.Tensor]],
-        prefetch_count: int = 2
+        prefetch_count: int = 2,
+        enable_prefetch: bool = False,
     ):
         self._dataloader = dataloader
         self._client = client
         self._key_extractor = key_extractor
         self._prefetch_count = prefetch_count
+        self._enable_prefetch = bool(enable_prefetch)
         self._thread: Optional[threading.Thread] = None
         self._queue = queue.Queue(maxsize=self._prefetch_count)
         self._stop = False
@@ -24,11 +26,22 @@ class RecStoreDataset:
         self._start_thread()
 
     def _producer(self):
+        prefetch_fn = (
+            getattr(self._client, "prefetch", None)
+            if self._enable_prefetch and self._client is not None
+            else None
+        )
         try:
             while not self._stop:
                 batch = next(self._iter)
-                self._key_extractor(batch)
-                self._queue.put((batch, {}))
+                extracted = self._key_extractor(batch) or {}
+                handles: Dict[str, Any] = {}
+                if callable(prefetch_fn):
+                    for key, ids in extracted.items():
+                        if ids is None or ids.numel() == 0:
+                            continue
+                        handles[key] = prefetch_fn(ids)
+                self._queue.put((batch, handles))
         except StopIteration:
             self._exhausted = True
             self._queue.put(None)

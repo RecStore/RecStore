@@ -52,6 +52,9 @@ public:
   void BatchGet(const std::vector<uint64_t>& keys,
                 std::vector<base::ConstArray<float>>* values,
                 unsigned tid);
+  void BatchPut(const std::vector<uint64_t>& keys,
+                std::vector<base::ConstArray<float>>* values,
+                unsigned tid);
   int64_t EmbeddingDim() const;
   TAG_TYPE Tag() const { return tag; }
   bool ApplySgdUpdateFlat(
@@ -62,4 +65,25 @@ public:
       float learning_rate,
       unsigned tid,
       BaseKV::UpdateFlatStats* stats = nullptr);
+  bool ApplyAdamWUpdateFlat(
+      const base::ConstArray<uint64_t>& keys,
+      const float* grads,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const BaseKV::AdamWUpdateParams& params,
+      unsigned tid);
+  bool ApplyAdaGradUpdateFlat(
+      const base::ConstArray<uint64_t>& keys,
+      const float* const* grad_rows,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const BaseKV::AdaGradUpdateParams& params,
+      unsigned tid);
+  bool ApplyRowWiseAdaGradUpdateFlat(
+      const base::ConstArray<uint64_t>& keys,
+      const float* const* grad_rows,
+      int64_t num_rows,
+      int64_t embedding_dim,
+      const BaseKV::AdaGradUpdateParams& params,
+      unsigned tid);
 };

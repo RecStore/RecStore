@@ -107,13 +107,11 @@ target_link_libraries(test_ssd_layout PUBLIC
 )
 add_test(NAME test_ssd_layout COMMAND test_ssd_layout)
 
-# CCEH has no build target of its own; compile it into this test so the
-# index implementation is exercised without changing the production build.
 add_executable(test_cceh
     test_cceh.cpp
-    ${PROJECT_SOURCE_DIR}/src/storage/index/ssd/CCEH.cpp
 )
 target_link_libraries(test_cceh PUBLIC
+    cceh
     base
     io_backend
     boost_context
@@ -220,6 +218,22 @@ target_link_libraries(test_optimizer PUBLIC
 )
 add_test(NAME test_optimizer COMMAND test_optimizer)
 
+# AdamW/AdaGrad persistence against the real composite engine.
+add_executable(test_optimizer_kv test_optimizer_kv.cpp)
+target_link_libraries(test_optimizer_kv PUBLIC
+    extendible_hash
+    base
+    base_memory
+    ps_common
+    kv_engine
+    sparse_tensor
+    gtest
+    gtest_main
+    pthread
+    TBB::tbb
+)
+add_test(NAME test_optimizer_kv COMMAND test_optimizer_kv)
+
 add_executable(test_shm_file test_shm_file.cpp)
 target_link_libraries(test_shm_file PUBLIC
     base
@@ -250,6 +264,16 @@ target_link_libraries(test_persist_loop_slab_allocator PUBLIC
 )
 add_test(NAME test_persist_loop_slab_allocator COMMAND test_persist_loop_slab_allocator)
 
+add_executable(test_memory_tls_lifecycle test_memory_tls_lifecycle.cpp)
+target_link_libraries(test_memory_tls_lifecycle PUBLIC
+    base
+    base_memory
+    gtest
+    gtest_main
+    pthread
+)
+add_test(NAME test_memory_tls_lifecycle COMMAND test_memory_tls_lifecycle)
+
 set(RECSTORE_KVENGINE_TEST_DEFS)
 if(TARGET fasterkv_backend)
     list(APPEND RECSTORE_KVENGINE_TEST_DEFS RECSTORE_TEST_ENABLE_FASTERKV_ENGINE)
@@ -258,14 +282,18 @@ if(TARGET hps_backend_support)
     list(APPEND RECSTORE_KVENGINE_TEST_DEFS RECSTORE_TEST_ENABLE_HPS_ENGINE)
 endif()
 
-add_executable(test_kvengine test_kvengine.cpp)
+add_executable(test_kvengine
+    test_kvengine.cpp
+)
 target_compile_definitions(test_kvengine PRIVATE ${RECSTORE_KVENGINE_TEST_DEFS})
 target_link_libraries(test_kvengine PUBLIC
     extendible_hash
     base
     base_memory
     ps_common
+    ps_base
     kv_engine
+    sparse_tensor
     gtest
     gtest_main
     pthread
@@ -1090,6 +1118,39 @@ target_link_libraries(brpc_ps_server_unit_test PUBLIC
 )
 add_test(NAME brpc_ps_server_unit_test COMMAND brpc_ps_server_unit_test)
 set_tests_properties(brpc_ps_server_unit_test PROPERTIES LABELS "ps_unit")
+
+add_executable(test_ps_batch_put
+    test_ps_batch_put.cpp
+    ${PROJECT_SOURCE_DIR}/src/ps/brpc/brpc_ps_server.cpp
+)
+target_include_directories(test_ps_batch_put PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/src/ps/brpc
+    ${BRPC_INCLUDE_PATH}
+)
+target_compile_definitions(test_ps_batch_put PRIVATE RECSTORE_NO_SERVER_MAIN)
+target_link_libraries(test_ps_batch_put PUBLIC
+    base
+    ps_base
+    ps_proto
+    ${BRPC_LIB}
+    ${CUSTOM_PROTOBUF_LIB}
+    ${SYSTEM_OPENSSL_SSL_LIB}
+    ${SYSTEM_OPENSSL_CRYPTO_LIB}
+    ZLIB::ZLIB
+    Threads::Threads
+    dl
+    stdc++fs
+    kv_engine
+    sparse_tensor
+    gflags
+    leveldb
+    TBB::tbb
+    gtest
+    gtest_main
+)
+add_test(NAME test_ps_batch_put COMMAND test_ps_batch_put)
+set_tests_properties(test_ps_batch_put PROPERTIES LABELS "ps_unit")
 
 add_executable(test_rdma_rc_protocol test_rdma_rc_protocol.cpp)
 target_sources(test_rdma_rc_protocol PRIVATE

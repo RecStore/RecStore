@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -86,6 +87,7 @@ protected:
   }
 
   void ReadPageSync(PageID_t page_id, char* buffer) override {
+    read_page_calls.fetch_add(1, std::memory_order_relaxed);
     if (read_delay.count() > 0) {
       std::this_thread::sleep_for(read_delay);
     }
@@ -113,6 +115,15 @@ protected:
     }
     std::memcpy(page.data(), buffer, PAGE_SIZE);
   }
+
+  void BatchReadPages(const std::vector<IOEntry>& entries) override {
+    batch_read_calls.fetch_add(1, std::memory_order_relaxed);
+    IOBackend::BatchReadPages(entries);
+  }
+
+public:
+  std::atomic<uint64_t> read_page_calls{0};
+  std::atomic<uint64_t> batch_read_calls{0};
 
 private:
   static BaseKVConfig MakeConfig() {
@@ -394,6 +405,83 @@ TEST(SsdBuddyAllocatorTest, AllocatableCapacityMatchesExpected) {
     ++actual;
   }
   EXPECT_EQ(actual, expected);
+}
+
+TEST(SsdBuddyAllocatorTest, RandomAllocFreeNeverOverlapsAndRecoversCapacity) {
+  constexpr int kMinBlockSize       = 64;
+  constexpr int kNumLevels          = 4;
+  constexpr uint64_t kCapacityBytes = kMinBlockSize * 64;
+  constexpr uint64_t kTotalUnits    = kCapacityBytes / kMinBlockSize;
+  InMemoryIOBackend backend;
+  SsdBuddyAllocator alloc(
+      &backend, kMinBlockSize, kNumLevels, kCapacityBytes, 0);
+  std::mt19937 rng(1234567);
+  const std::array<size_t, 6> sizes = {1, 40, 64, 120, 200, 500};
+  std::unordered_map<uint64_t, uint64_t> live;
+  std::vector<uint64_t> order;
+
+  auto check_no_overlap = [&] {
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    ranges.reserve(live.size());
+    for (const auto& entry : live) {
+      ranges.emplace_back(entry.first, entry.first + entry.second);
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i) {
+      ASSERT_LE(ranges[i - 1].second, ranges[i].first)
+          << "overlap between [" << ranges[i - 1].first << ","
+          << ranges[i - 1].second << ") and [" << ranges[i].first << ","
+          << ranges[i].second << ")";
+    }
+  };
+
+  for (int round = 0; round < 10000; ++round) {
+    const bool do_alloc = order.empty() || (rng() % 100 < 60);
+    if (do_alloc) {
+      const size_t size     = sizes[rng() % sizes.size()];
+      const uint64_t handle = alloc.Alloc(size);
+      if (handle == SsdBlockAllocator::kInvalidHandle)
+        continue;
+      const uint64_t units =
+          uint64_t{1} << BuddyLevelForRequest(size, kMinBlockSize, kNumLevels);
+      ASSERT_GE(handle, 1u);
+      ASSERT_LE(handle + units, kTotalUnits);
+      live.emplace(handle, units);
+      order.push_back(handle);
+    } else {
+      const size_t index    = rng() % order.size();
+      const uint64_t handle = order[index];
+      order[index]          = order.back();
+      order.pop_back();
+      live.erase(handle);
+      alloc.Free(handle);
+    }
+    if (round % 100 == 0)
+      check_no_overlap();
+  }
+
+  for (uint64_t handle : order) {
+    live.erase(handle);
+    alloc.Free(handle);
+  }
+  const size_t expected =
+      ExpectedBuddyAllocCount(1, kMinBlockSize, kNumLevels, kCapacityBytes);
+  ASSERT_EQ(expected, 56u);
+
+  for (int pass = 0; pass < 2; ++pass) {
+    size_t actual = 0;
+    std::vector<uint64_t> handles;
+    while (true) {
+      const uint64_t handle = alloc.Alloc(1);
+      if (handle == SsdBlockAllocator::kInvalidHandle)
+        break;
+      handles.push_back(handle);
+      ++actual;
+    }
+    EXPECT_EQ(actual, expected) << "pass=" << pass;
+    for (uint64_t handle : handles)
+      alloc.Free(handle);
+  }
 }
 
 TEST(SsdBuddyAllocatorTest, OneGiBWith128BAllocHasExpectedUsableCapacity) {
@@ -875,4 +963,48 @@ TEST(SsdSlabAllocatorTest, CorruptLengthCannotReadTheNextSlot) {
   EXPECT_EQ(output[payload.size()], 'x');
   EXPECT_EQ(alloc.Read(handle, nullptr, output.size()), 0U);
   alloc.Free(handle);
+}
+
+TEST(SsdSlabAllocatorTest, InvalidBlockHandleThrowsInsteadOfWritingPageZero) {
+  InMemoryIOBackend backend;
+  SsdSlabAllocator alloc(&backend, {128}, 64ULL << 20, 0);
+  const uint64_t bogus_local_slot = (uint64_t{1} << 30);
+  const uint64_t bogus_handle     = bogus_local_slot + 1;
+  std::array<char, 128> payload{};
+  payload.fill('z');
+  EXPECT_THROW(alloc.Write(bogus_handle, payload.data(), payload.size()),
+               std::out_of_range);
+  EXPECT_THROW(alloc.Read(bogus_handle, payload.data(), payload.size()),
+               std::out_of_range);
+}
+
+TEST(SsdBuddyAllocatorTest, ReadAvoidsExtraHeaderReadAndBatchReadWorks) {
+  InMemoryIOBackend backend;
+  SsdBuddyAllocator alloc(&backend, 256, 4, 16 * 4096, 0);
+  std::array<char, 120> payload_a;
+  std::array<char, 120> payload_b;
+  payload_a.fill('a');
+  payload_b.fill('b');
+  const uint64_t h1 = alloc.AllocAndWrite(payload_a.data(), payload_a.size());
+  const uint64_t h2 = alloc.AllocAndWrite(payload_b.data(), payload_b.size());
+  ASSERT_NE(h1, SsdBlockAllocator::kInvalidHandle);
+  ASSERT_NE(h2, SsdBlockAllocator::kInvalidHandle);
+
+  const uint64_t single_reads_before = backend.read_page_calls.load();
+  const uint64_t batch_reads_before  = backend.batch_read_calls.load();
+  std::array<char, 120> out_a{};
+  EXPECT_EQ(alloc.Read(h1, out_a.data(), out_a.size()), payload_a.size());
+  EXPECT_EQ(out_a, payload_a);
+  EXPECT_EQ(backend.read_page_calls.load(), single_reads_before + 1);
+  EXPECT_EQ(backend.batch_read_calls.load(), batch_reads_before + 1);
+
+  std::array<char, 120> out_b{};
+  std::vector<size_t> out_sizes;
+  alloc.BatchRead({{h1, out_a.data()}, {h2, out_b.data()}}, out_sizes);
+  ASSERT_EQ(out_sizes.size(), 2u);
+  EXPECT_EQ(out_sizes[0], payload_a.size());
+  EXPECT_EQ(out_sizes[1], payload_b.size());
+  EXPECT_EQ(out_a, payload_a);
+  EXPECT_EQ(out_b, payload_b);
+  EXPECT_EQ(backend.batch_read_calls.load(), batch_reads_before + 2);
 }

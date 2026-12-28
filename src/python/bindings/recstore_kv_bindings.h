@@ -49,7 +49,7 @@ std::unique_ptr<BaseKV> MakeLocalKV(
     const std::string& allocator,
     int64_t allocator_capacity,
     int num_threads,
-    int index_prefetch = 1);
+    int index_prefetch = 16);
 
 void BindLocalKV(py::module_& module);
 void BindLocalIndexedKV(py::module_& module);

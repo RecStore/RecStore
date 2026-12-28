@@ -285,7 +285,7 @@ public:
   }
 
   double p(int quant = 99) {
-    assert(quant <= 100 && quant >= 0), "0 <= quant <= 100";
+    assert(quant <= 100 && quant >= 0 && "0 <= quant <= 100");
     std::vector<double> all_durations;
     for (int tid = 0; tid < kShards; tid++) {
       bool isOverflow = perThreadCounter_[tid].isOverflow_;
@@ -295,7 +295,12 @@ public:
       for (int i = 0; i < last; i++)
         all_durations.push_back(durations[i]);
     }
-    auto it = (all_durations.size() * quant + 50) / 100 - 1;
+    if (all_durations.empty()) {
+      return 0.0;
+    }
+    const size_t raw =
+        (all_durations.size() * static_cast<size_t>(quant) + 50) / 100;
+    const size_t it = raw == 0 ? 0 : raw - 1;
     std::nth_element(
         all_durations.begin(), all_durations.begin() + it, all_durations.end());
     return all_durations[it];
@@ -478,10 +483,10 @@ public:
   }
 
   virtual void end() {
-    if (cum_sampling_times_ % sampling_times_ != 0) {
+    const int64_t sample = cum_sampling_times_++;
+    if (sampling_times_ <= 0 || sample % sampling_times_ != 0) {
       return;
     }
-    cum_sampling_times_++;
 
     assert(!isEnd_);
     isEnd_               = true;
@@ -519,7 +524,8 @@ public:
     auto& spin_lock = staticSpinLock();
     auto& map       = staticMap();
     spin_lock.Lock();
-    double ret = map[key]->mean();
+    auto it    = map.find(key);
+    double ret = it == map.end() ? 0.0 : it->second->mean();
     spin_lock.Unlock();
     return ret;
   }

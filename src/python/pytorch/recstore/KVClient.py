@@ -22,12 +22,19 @@ def report_metric(table: str, uid: str, metric: str, value: float) -> bool:
 
 class RecStoreClient:
     _instance = None
+    _instances: Dict[str, "RecStoreClient"] = {}
 
-    def __new__(cls, *args, **kwargs):
+    def __new__(cls, role: str = "default", *args, **kwargs):
+        # Preserve backwards compatibility with tests that reset _instance = None.
         if cls._instance is None:
-            cls._instance = super(RecStoreClient, cls).__new__(cls)
-            cls._instance._initialized = False
-        return cls._instance
+            cls._instances.clear()
+        inst = cls._instances.get(role)
+        if inst is None:
+            inst = super(RecStoreClient, cls).__new__(cls)
+            inst._initialized = False
+            cls._instances[role] = inst
+            cls._instance = inst
+        return inst
 
     def __init__(self, role: str = "default"):
         if self._initialized:
@@ -1050,6 +1057,11 @@ class RecStoreClient:
 
         values has shape [num_keys, embedding_dim] with zeros for misses.
         missing_keys is a CPU int64 tensor of keys not found in cache."""
+        keys = self._normalize_ids(
+            keys, preserve_device=True, name=self._gpu_cache_table_name
+        )
+        if not keys.is_contiguous():
+            keys = keys.contiguous()
         result = self.ops.query_gpu_cache(keys, int(embedding_dim))
         return result[0], result[1]
 
@@ -1256,7 +1268,7 @@ class RecStoreClient:
             and self.ops.current_ps_backend() == "rdma"
             and callable(submit)
         ):
-            backend_handle = int(submit(name, ids, grads, float(learning_rate)))
+            backend_handle = int(submit(name, ids.clone(), grads, float(learning_rate)))
             self._pending_async_ops[handle] = ("rdma", backend_handle)
         else:
             self._pending_async_ops[handle] = (
@@ -1347,8 +1359,8 @@ class RecStoreClient:
         self._checkpoint_loaded = True
         self._clear_gpu_cache_if_available()
 
-    def get_data_meta(self, name: str) -> Tuple[torch.dtype, Tuple[int, ...], None]:
-        """Get meta data (data_type, data_shape, partition_policy)"""
+    def get_data_meta(self, name: str) -> Tuple[torch.dtype, Tuple[int, ...]]:
+        """Get meta data (data_type, data_shape)"""
         if name not in self._tensor_meta:
             raise RuntimeError(f"Tensor '{name}' does not exist.")
         meta = self._tensor_meta[name]

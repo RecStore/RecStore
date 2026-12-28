@@ -103,6 +103,11 @@ def main():
         type=int,
         help="RC write QPs per client per shard (default: binary default)",
     )
+    parser.add_argument(
+        "--rdma-rc-slots-per-qp",
+        type=int,
+        help="logical RC request/response slots per QP (default: binary default)",
+    )
     parser.add_argument("--client-timeout", type=int, default=15)
     parser.add_argument("--cluster-timeout", type=int, default=15)
     parser.add_argument("--status-refresh-interval", type=float, default=2.0)
@@ -252,6 +257,7 @@ def main():
             timeout=cluster_timeout,
             logical_clients_per_process=args.logical_clients_per_process or 1,
             rdma_qps_per_client_per_shard=args.rdma_qps_per_client_per_shard,
+            rdma_rc_slots_per_qp=args.rdma_rc_slots_per_qp,
             verbose=args.show_runner_logs,
             status_refresh_interval=args.status_refresh_interval,
             show_status_logs=args.show_runner_logs,

@@ -88,18 +88,24 @@ def _add_sparse_id_stats(
 
     ``precomputed`` supplies (unique_count, raw_count) when the caller already
     computed them (same-step fused async path), avoiding a second unique() pass.
+    Set ``RECSTORE_LOG_SPARSE_ID_STATS=1`` to force per-step unique() D2H sync
+    when ``precomputed`` is unavailable.
     """
     if precomputed is not None:
         unique_count, raw_count = int(precomputed[0]), int(precomputed[1])
     elif not hasattr(sparse_features, "keys"):
         raw_count = unique_count = 0
-    else:
+    elif os.environ.get("RECSTORE_LOG_SPARSE_ID_STATS", "0") == "1":
         fused_ids = convert_kjt_ids_to_fused_ids(sparse_features, table_offsets)
         raw_count = int(fused_ids.numel())
         unique_count = int(torch.unique(fused_ids).numel()) if raw_count > 0 else 0
+    else:
+        values = getattr(sparse_features, "values", None)
+        raw_count = int(values().numel()) if callable(values) else 0
+        unique_count = 0
     row["batch_raw_ids"] = raw_count
     row["batch_unique_ids"] = unique_count
-    row["batch_dedup_ratio"] = _safe_ratio(raw_count - unique_count, raw_count)
+    row["batch_dedup_ratio"] = _safe_ratio(raw_count - unique_count, raw_count) if unique_count > 0 else 0.0
 
 
 def _finalize_step_timing(row: dict[str, Any], *, wall_start: float) -> None:

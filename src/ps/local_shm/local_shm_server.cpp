@@ -4,6 +4,7 @@
 #include "ps/local_shm/local_shm_stage_report.h"
 
 #include <cstring>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -52,7 +53,8 @@ void FinishWithStatus(
           : static_cast<uint32_t>(LocalSlotState::kError),
       std::memory_order_release);
   header->completion_doorbell.fetch_add(1, std::memory_order_release);
-  FutexWakeOne(&header->completion_doorbell);
+  FutexWakeIfWaiters(
+      &header->completion_doorbell, &header->completion_waiters, 1);
 }
 
 } // namespace
@@ -73,18 +75,36 @@ LocalShmStoreRuntime::LocalShmStoreRuntime(
 void LocalShmStoreRuntime::Run() {
   auto* ready_header = region_->ready_queue_header(ready_queue_id_);
   while (!stop_.load()) {
-    const uint32_t observed_before_wait =
-        ready_header->enqueue_pos.load(std::memory_order_acquire);
     uint32_t processed = 0;
     DrainReadyQueue(ready_queue_id_, &processed);
-    if (processed == 0) {
-      if (!stop_.load(std::memory_order_acquire)) {
-        FutexWaitUntilValueChange(
-            &ready_header->enqueue_pos,
-            observed_before_wait,
-            std::chrono::milliseconds(100));
-      }
+    if (processed != 0) {
+      continue;
     }
+    bool found_work = false;
+    for (int spin = 0; spin < kLocalShmSpinIterations; ++spin) {
+      if (stop_.load(std::memory_order_acquire)) {
+        return;
+      }
+      if (DrainReadyQueue(ready_queue_id_, &processed) && processed != 0) {
+        found_work = true;
+        break;
+      }
+      CpuPause();
+    }
+    if (found_work || stop_.load(std::memory_order_acquire)) {
+      continue;
+    }
+    ready_header->waiters.fetch_add(1, std::memory_order_seq_cst);
+    const uint32_t observed_before_wait =
+        ready_header->enqueue_pos.load(std::memory_order_acquire);
+    DrainReadyQueue(ready_queue_id_, &processed);
+    if (processed == 0 && !stop_.load(std::memory_order_acquire)) {
+      FutexWaitUntilValueChange(
+          &ready_header->enqueue_pos,
+          observed_before_wait,
+          std::chrono::milliseconds(100));
+    }
+    ready_header->waiters.fetch_sub(1, std::memory_order_relaxed);
   }
 }
 
@@ -151,6 +171,12 @@ void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
       return;
     }
     case LocalOpcode::kInitTable: {
+      if (header->input_bytes > region_->slot_buffer_bytes() ||
+          header->table_name_len > header->input_bytes ||
+          header->input_bytes - header->table_name_len < sizeof(uint64_t) * 2) {
+        FinishWithStatus(header, LocalStatusCode::kInvalidRequest, request_id);
+        return;
+      }
       const std::string table_name(
           reinterpret_cast<const char*>(payload), header->table_name_len);
       const uint8_t* cursor   = payload + header->table_name_len;
@@ -323,6 +349,21 @@ void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
       return;
     }
     case LocalOpcode::kPut: {
+      if (header->input_bytes > region_->slot_buffer_bytes() ||
+          header->embedding_dim == 0 ||
+          static_cast<uint64_t>(header->key_count) >
+              std::numeric_limits<uint64_t>::max() /
+                  (sizeof(uint64_t) +
+                   static_cast<uint64_t>(header->embedding_dim) *
+                       sizeof(float)) ||
+          static_cast<uint64_t>(header->key_count) *
+                  (sizeof(uint64_t) +
+                   static_cast<uint64_t>(header->embedding_dim) *
+                       sizeof(float)) >
+              header->input_bytes) {
+        FinishWithStatus(header, LocalStatusCode::kInvalidRequest, request_id);
+        return;
+      }
       const auto* keys   = reinterpret_cast<const uint64_t*>(payload);
       const auto* values = reinterpret_cast<const float*>(
           payload + sizeof(uint64_t) * header->key_count);
@@ -343,6 +384,22 @@ void LocalShmStoreRuntime::ProcessSlot(uint32_t slot_id) {
       return;
     }
     case LocalOpcode::kUpdateFlat: {
+      if (header->input_bytes > region_->slot_buffer_bytes() ||
+          header->table_name_len > header->input_bytes ||
+          header->embedding_dim == 0 ||
+          static_cast<uint64_t>(header->key_count) >
+              std::numeric_limits<uint64_t>::max() /
+                  (sizeof(uint64_t) +
+                   static_cast<uint64_t>(header->embedding_dim) *
+                       sizeof(float)) ||
+          static_cast<uint64_t>(header->key_count) *
+                  (sizeof(uint64_t) +
+                   static_cast<uint64_t>(header->embedding_dim) *
+                       sizeof(float)) >
+              header->input_bytes - header->table_name_len) {
+        FinishWithStatus(header, LocalStatusCode::kInvalidRequest, request_id);
+        return;
+      }
       const std::string table_name(
           reinterpret_cast<const char*>(payload), header->table_name_len);
       const uint8_t* cursor = payload + header->table_name_len;
@@ -429,9 +486,15 @@ void LocalShmParameterServer::Init(const json& config) {
   if (!slot_count_configured) {
     // Keep every free queue populated when the default queue count grows, but
     // do not let a huge ready_queue_count allocate multi-GiB /dev/shm: slots
-    // are slot_buffer_bytes each.
-    slot_count = std::min<uint32_t>(
+    // are slot_buffer_bytes each. LocalShmRegion requires a power-of-two slot
+    // count.
+    const uint32_t target_slots = std::min<uint32_t>(
         128U, std::max<uint32_t>(slot_count, ready_queue_count * 4));
+    uint32_t pow2_slots = 1U;
+    while (pow2_slots < target_slots && pow2_slots < 128U) {
+      pow2_slots <<= 1U;
+    }
+    slot_count = pow2_slots;
   }
   if (ready_queue_count > slot_count) {
     // Explicit geometry is kept as-is; the client never waits on a free queue
@@ -464,6 +527,7 @@ void LocalShmParameterServer::Init(const json& config) {
   region_               = std::make_unique<LocalShmRegion>();
   CHECK(region_->Create(
       region_name, slot_count, slot_buffer_bytes, ready_queue_count));
+  region_->SetUnlinkOnClose(local_config_.value("unlink_on_close", true));
   cache_ps_ = std::make_shared<CachePS>(cache_ps_config);
   runtimes_.clear();
   runtimes_.reserve(ready_queue_count);

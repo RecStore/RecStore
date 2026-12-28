@@ -34,7 +34,7 @@ class BagPipePrefetchMixin:
     ``_next_enqueue_batch``, ``_current_batch``, ``_prefetch_handles``,
     ``_shared_ids``, ``cache_capacity``, ``_stats``, ``_id_extractor``,
     ``_latest_dev``, ``_ttl_dev``, ``_cached_dev``, ``_to_compact()``,
-    ``_to_fused()``, ``_compact_in_range()``,
+    ``_to_fused()``, ``_compact_in_range()``, ``_host_scalars()``,
     ``_ttl_margin``, ``_max_inflight_prefetch``,
     ``_prescan_batch_ids``, ``_prescan_batch_numels``.
     """
@@ -394,16 +394,17 @@ class BagPipePrefetchMixin:
         newly_resident = resident & ~was_cached
         self._ttl_dev[compact[newly_resident]] = slot.ttl
         self._cached_dev[compact[resident]] = True
-        resident_count = int(resident.sum().item())
-        failed_count = int(resident.numel()) - resident_count
+        resident_count, refresh_count = self._host_scalars(
+            resident.sum(), (resident & was_cached).sum()
+        )
+        failed_count = int(resident.numel()) - int(resident_count)
         if failed_count:
             self._insert_failures += failed_count
             self._stats["bagpipe_insert_failures"] = float(
                 self._insert_failures
             )
-        refresh_pending = bool((resident & was_cached).any().item())
         return (
-            not refresh_pending
+            refresh_count == 0
             and resident_count == int(resident.numel())
             and int(resident.numel()) == int(slot.num_ids)
         )

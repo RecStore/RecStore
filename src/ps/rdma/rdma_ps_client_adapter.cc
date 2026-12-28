@@ -611,7 +611,7 @@ int RDMAPSClientAdapter::PutParameter(const base::ConstArray<uint64_t>& keys,
   }
   EnsureThreadInitialized();
   const std::vector<ShardChunk> chunks =
-      BuildChunks(keys, MaxPutKeysPerRpc(values.shape(1)));
+      BuildChunks(keys, MaxPutKeysPerRpc(values.shape(1)), /*interleave=*/true);
   // PUT overwrites whole rows with the same payload, so replay converges. The
   // executor is called again from scratch on retry; no UPDATE path takes this
   // branch because its gradients are not idempotent.
@@ -619,7 +619,8 @@ int RDMAPSClientAdapter::PutParameter(const base::ConstArray<uint64_t>& keys,
     try {
       std::lock_guard<std::mutex> io_guard(io_mu_);
       executor_->DrainBatchSlots();
-      return executor_->PutParameter(chunks, values);
+      return executor_->PutParameter(
+          keys, chunks, values, MaxInFlightGetRpcs());
     } catch (const std::exception& error) {
       if (!IsRetryableTransportError(error) ||
           retry >= FLAGS_rdma_op_retry_max_attempts) {
@@ -787,7 +788,9 @@ uint64_t RDMAPSClientAdapter::SubmitUpdateParameterAsync(
       keys,
       grads.data_as<float>(),
       static_cast<std::size_t>(embedding_dim),
-      BuildChunks(keys, MaxPutKeysPerRpc(embedding_dim)),
+      BuildChunks(keys,
+                  MaxPutKeysPerRpc(embedding_dim),
+                  /*interleave=*/true),
       MaxInFlightGetRpcs(),
       learning_rate);
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <c10/cuda/CUDAGuard.h>
+#include <cstdio>
 #include <mutex>
 
 #include "storage/gpu_cache/nv_gpu_cache.hpp"
@@ -50,13 +51,13 @@ public:
     std::lock_guard<std::mutex> lock(mu_);
     // std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> Query(
     // torch::Tensor keys) {
-    const cudaStream_t stream = at::cuda::getDefaultCUDAStream();
 
     torch::Device device = keys.device();
     TORCH_CHECK(device.is_cuda(),
                 "The tensor of requested indices must be on GPU.");
     c10::cuda::CUDAGuard device_guard(device);
     SetDeviceLocked(device);
+    const cudaStream_t stream = at::cuda::getDefaultCUDAStream(device.index());
 
     TORCH_CHECK(keys.scalar_type() == torch::kLong,
                 "The tensor of requested indices must be of type int64.");
@@ -99,7 +100,6 @@ public:
 
   void Replace(torch::Tensor keys, torch::Tensor values) {
     std::lock_guard<std::mutex> lock(mu_);
-    const cudaStream_t stream = at::cuda::getDefaultCUDAStream();
     TORCH_CHECK(keys.scalar_type() == torch::kLong,
                 "The tensor of requested indices must be of type int64.");
     TORCH_CHECK(keys.sizes()[0] == values.sizes()[0],
@@ -112,6 +112,7 @@ public:
                 "The tensor of requested indices must be on GPU.");
     c10::cuda::CUDAGuard device_guard(device);
     SetDeviceLocked(device);
+    const cudaStream_t stream = at::cuda::getDefaultCUDAStream(device.index());
 
     WaitForPreviousLocked(stream);
     cache.Replace(keys.data_ptr<key_t>(),
@@ -122,10 +123,29 @@ public:
   }
 
   virtual ~GpuCache() {
-    if (last_event_ != nullptr) {
-      c10::cuda::CUDAGuard device_guard(device_);
-      cudaEventDestroy(last_event_);
-      last_event_ = nullptr;
+    if (last_event_ == nullptr) {
+      return;
+    }
+    // Synchronize before member `cache` frees GPU memory (Replace is async),
+    // and avoid throwing CUDAGuard inside a noexcept destructor during
+    // teardown.
+    int prev_device       = -1;
+    const bool got_device = cudaGetDevice(&prev_device) == cudaSuccess;
+    const bool switched =
+        got_device && device_ >= 0 && prev_device != device_ &&
+        cudaSetDevice(device_) == cudaSuccess;
+    // Tear the event down even when the device switch failed; skipping it
+    // would leak the handle and leave a pending Replace undrained.
+    (void)cudaEventSynchronize(last_event_);
+    if (cudaError_t sync_error = cudaGetLastError()) {
+      std::fprintf(stderr,
+                   "GpuCache teardown lost a pending operation: %s\n",
+                   cudaGetErrorString(sync_error));
+    }
+    (void)cudaEventDestroy(last_event_);
+    last_event_ = nullptr;
+    if (switched) {
+      (void)cudaSetDevice(prev_device);
     }
   }
 
@@ -138,6 +158,12 @@ private:
   void SetDeviceLocked(const torch::Device& device) {
     if (device_ < 0) {
       device_ = device.index();
+    } else {
+      TORCH_CHECK(device_ == device.index(),
+                  "GpuCache device mismatch: expected ",
+                  device_,
+                  ", got ",
+                  device.index());
     }
   }
 

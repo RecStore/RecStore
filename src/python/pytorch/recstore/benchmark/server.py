@@ -13,6 +13,44 @@ _LOCAL_SHM_READY_DELAY_S = 0.5
 _MIN_SSD_CAPACITY_BYTES = 256 * 1024 * 1024
 
 
+def _rdma_fabric_spec(role: str) -> str:
+    role_key = f"RS_DEMO_RDMA_FABRIC_{role.upper()}"
+    return os.environ.get(role_key) or os.environ.get(
+        "RS_DEMO_RDMA_FABRIC", "mlx5_3:1:7:rocev2"
+    )
+
+
+def _rdma_fabric_node(node_id: int, role: str) -> dict:
+    parts = _rdma_fabric_spec(role).split(":")
+    if len(parts) not in (4, 7):
+        raise ValueError(
+            "RS_DEMO_RDMA_FABRIC[_SERVER|_CLIENT] must be "
+            "device:port:gid_index:mode"
+            "[:hop_limit:traffic_class:flow_label]"
+        )
+    device, port, gid_index, mode = parts[:4]
+    node = {
+        "node_id": node_id,
+        "role": role,
+        "device": device,
+        "port": int(port),
+        "gid_index": int(gid_index),
+        "mode": mode,
+    }
+    if mode == "rocev2":
+        hop_limit, traffic_class, flow_label = (
+            parts[4:] if len(parts) == 7 else ("64", "0", "0")
+        )
+        node.update(
+            {
+                "hop_limit": int(hop_limit),
+                "traffic_class": int(traffic_class),
+                "flow_label": int(flow_label),
+            }
+        )
+    return node
+
+
 def _resolve_tiered_ssd_path(output_root: str, run_id: str, path_suffix: str) -> str:
     del output_root
     return str(
@@ -290,8 +328,7 @@ def build_base_kv_config_for_backend(
 def wait_server_ready(
     proc: subprocess.Popen,
     host: str,
-    port0: int,
-    port1: int,
+    port: int,
     timeout_s: float,
     ps_type: str = "BRPC",
 ) -> bool:
@@ -307,9 +344,9 @@ def wait_server_ready(
     while time.time() < deadline:
         if proc.poll() is not None:
             return False
-        ok0 = wait_port(host, port0, timeout_s=0.5)
-        ok1 = wait_port(host, port1, timeout_s=0.5)
-        if ok0 and ok1:
+        # run_mock_stress writes a single-shard runtime config, so the
+        # started ps_server listens only on the configured port.
+        if wait_port(host, port, timeout_s=0.5):
             return True
     return False
 
@@ -326,6 +363,7 @@ def build_runtime_config(
     run_id: str,
     kv_capacity: int | None = None,
     value_size_bytes: int | None = None,
+    num_clients: int = 1,
     index_type: str = "DRAM_EXTENDIBLE_HASH",
     ps_kv_backend: str = "recstore_dram",
     tiered_dram_capacity_multiplier: float = 2.0,
@@ -349,6 +387,23 @@ def build_runtime_config(
 
     cfg["cache_ps"]["num_shards"] = len(servers)
     cfg["cache_ps"]["servers"] = list(servers)
+    if cfg["cache_ps"]["ps_type"] == "RDMA":
+        client_process_count = max(1, int(num_clients))
+        nodes = [
+            _rdma_fabric_node(index, "server")
+            for index in range(len(servers))
+        ]
+        nodes.extend(
+            _rdma_fabric_node(len(servers) + index, "client")
+            for index in range(client_process_count)
+        )
+        cfg["rdma_deployment"] = {
+            "deployment_id": f"rs-demo-{run_id}-{path_suffix}",
+            "epoch": 1,
+            "protocol_version": 1,
+            "num_clients": client_process_count,
+            "nodes": nodes,
+        }
     if cfg["cache_ps"]["ps_type"] == "LOCAL_SHM":
         cfg["local_shm"] = {
             "region_name": f"recstore_rs_demo_{run_id}_{path_suffix}",
@@ -547,6 +602,7 @@ def make_runtime_dir(
     ps_type: str = "BRPC",
     kv_capacity: int | None = None,
     value_size_bytes: int | None = None,
+    num_clients: int = 1,
     index_type: str = "DRAM_EXTENDIBLE_HASH",
     ps_kv_backend: str = "recstore_dram",
     tiered_dram_capacity_multiplier: float = 2.0,
@@ -568,6 +624,7 @@ def make_runtime_dir(
         run_id=run_id,
         kv_capacity=kv_capacity,
         value_size_bytes=value_size_bytes,
+        num_clients=num_clients,
         index_type=index_type,
         ps_kv_backend=ps_kv_backend,
         tiered_dram_capacity_multiplier=tiered_dram_capacity_multiplier,

@@ -17,12 +17,23 @@
 
 #include <cuda_runtime_api.h>
 
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
 #include "base/cu_utils.cuh"
 
 namespace nv {
+
+inline void check_teardown(cudaError_t status, const char* what) noexcept {
+  if (status != cudaSuccess) {
+    fprintf(stderr,
+            "gpu_cache teardown: %s failed: %s\n",
+            what,
+            cudaGetErrorString(status));
+    (void)cudaGetLastError();
+  }
+}
 
 inline int get_dev(const void* ptr) {
   cudaPointerAttributes attr;

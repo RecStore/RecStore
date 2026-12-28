@@ -17,6 +17,12 @@ void SparseTensor::init(std::string& name,
   this->tag   = tag;
   this->shape = shape;
   this->kv    = kv;
+  if (kv != nullptr && shape.size() >= 2 && shape[1] > 0) {
+    // Values under this tensor tag are fixed-width rows; tell the engine so a
+    // rounded slot capacity is not mistaken for the stored length (#449).
+    kv->RegisterTableValueSize(
+        tag, static_cast<size_t>(shape[1]) * sizeof(float));
+  }
 }
 
 void SparseTensor::Get(const uint64_t key, std::string& value, unsigned tid) {
@@ -39,6 +45,17 @@ void SparseTensor::BatchGet(const std::vector<uint64_t>& keys,
     hashed_keys.push_back(concatKeyAndTag(k, tag));
   }
   kv->BatchGet(base::ConstArray<uint64_t>(hashed_keys), values, tid);
+}
+
+void SparseTensor::BatchPut(const std::vector<uint64_t>& keys,
+                            std::vector<base::ConstArray<float>>* values,
+                            unsigned tid) {
+  std::vector<uint64_t> hashed_keys;
+  hashed_keys.reserve(keys.size());
+  for (auto k : keys) {
+    hashed_keys.push_back(concatKeyAndTag(k, tag));
+  }
+  kv->BatchPut(base::ConstArray<uint64_t>(hashed_keys), values, tid);
 }
 
 int64_t SparseTensor::EmbeddingDim() const {
@@ -66,4 +83,40 @@ bool SparseTensor::ApplySgdUpdateFlat(
              tag,
              tid,
              stats);
+}
+
+bool SparseTensor::ApplyAdamWUpdateFlat(
+    const base::ConstArray<uint64_t>& keys,
+    const float* grads,
+    int64_t num_rows,
+    int64_t embedding_dim,
+    const BaseKV::AdamWUpdateParams& params,
+    unsigned tid) {
+  return kv != nullptr &&
+         kv->ApplyAdamWUpdateFlat(
+             keys, grads, num_rows, embedding_dim, params, tid);
+}
+
+bool SparseTensor::ApplyAdaGradUpdateFlat(
+    const base::ConstArray<uint64_t>& keys,
+    const float* const* grad_rows,
+    int64_t num_rows,
+    int64_t embedding_dim,
+    const BaseKV::AdaGradUpdateParams& params,
+    unsigned tid) {
+  return kv != nullptr &&
+         kv->ApplyAdaGradUpdateFlat(
+             keys, grad_rows, num_rows, embedding_dim, params, tid);
+}
+
+bool SparseTensor::ApplyRowWiseAdaGradUpdateFlat(
+    const base::ConstArray<uint64_t>& keys,
+    const float* const* grad_rows,
+    int64_t num_rows,
+    int64_t embedding_dim,
+    const BaseKV::AdaGradUpdateParams& params,
+    unsigned tid) {
+  return kv != nullptr &&
+         kv->ApplyRowWiseAdaGradUpdateFlat(
+             keys, grad_rows, num_rows, embedding_dim, params, tid);
 }

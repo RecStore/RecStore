@@ -24,7 +24,8 @@
 namespace gpu_cache {
 
 template <typename key_type>
-static_table<key_type>::static_table(const size_t table_size, const size_t embedding_vec_size,
+static_table<key_type>::static_table(const size_t table_size,
+                                     const size_t embedding_vec_size,
                                      const float default_value)
     : table_size_(table_size),
       embedding_vec_size_(embedding_vec_size),
@@ -37,14 +38,20 @@ static_table<key_type>::static_table(const size_t table_size, const size_t embed
 }
 
 template <typename key_type>
-void static_table<key_type>::Query(const key_type* d_keys, const size_t len, float* d_values,
-                                   cudaStream_t stream) {
+void static_table<key_type>::Query(
+    const key_type* d_keys,
+    const size_t len,
+    float* d_values,
+    cudaStream_t stream) {
   static_hash_table_.lookup(d_keys, d_values, len, default_value_, stream);
 }
 
 template <typename key_type>
-void static_table<key_type>::Init(const key_type* d_keys, const size_t len, const float* d_values,
-                                  cudaStream_t stream) {
+void static_table<key_type>::Init(
+    const key_type* d_keys,
+    const size_t len,
+    const float* d_values,
+    cudaStream_t stream) {
   static_hash_table_.insert(d_keys, d_values, len, stream);
 }
 
@@ -56,4 +63,4 @@ void static_table<key_type>::Clear(cudaStream_t stream) {
 template class static_table<unsigned int>;
 template class static_table<long long>;
 
-}  // namespace gpu_cache
+} // namespace gpu_cache

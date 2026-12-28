@@ -328,6 +328,48 @@ class TestChooseAvailablePorts(unittest.TestCase):
                     self.assertEqual(runtime_cfg["cache_ps"]["servers"], [{"host": "127.0.0.1", "port": 15123, "shard": 0}])
                     self.assertEqual(runtime_cfg["distributed_client"]["servers"], [{"host": "127.0.0.1", "port": 15123, "shard": 0}])
 
+    def test_make_runtime_dir_writes_rdma_deployment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(
+            os.environ, {"RS_DEMO_RDMA_FABRIC": "mlx5_0:1:0:ib"}
+        ):
+            _runtime_dir, runtime_cfg_path = self._make_runtime_dir(
+                tmpdir,
+                run_id="case-rdma-deployment",
+                ps_type="RDMA",
+                value_size_bytes=256,
+                num_clients=2,
+            )
+            runtime_cfg = json.loads(runtime_cfg_path.read_text(encoding="utf-8"))
+
+            deployment = runtime_cfg["rdma_deployment"]
+            self.assertEqual(deployment["num_clients"], 2)
+            self.assertEqual(
+                [node["node_id"] for node in deployment["nodes"]], [0, 1, 2]
+            )
+            self.assertEqual(
+                [node["role"] for node in deployment["nodes"]],
+                ["server", "client", "client"],
+            )
+            self.assertEqual(
+                [
+                    (node["device"], node["port"], node["gid_index"], node["mode"])
+                    for node in deployment["nodes"]
+                ],
+                [("mlx5_0", 1, 0, "ib")] * 3,
+            )
+
+    def test_make_runtime_dir_omits_rdma_deployment_for_non_rdma(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _runtime_dir, runtime_cfg_path = self._make_runtime_dir(
+                tmpdir,
+                run_id="case-brpc-no-deployment",
+                ps_type="BRPC",
+                value_size_bytes=256,
+            )
+            runtime_cfg = json.loads(runtime_cfg_path.read_text(encoding="utf-8"))
+
+            self.assertNotIn("rdma_deployment", runtime_cfg)
+
     def test_wait_server_ready_local_shm_only_requires_live_process(self) -> None:
         proc = mock.Mock()
         proc.poll.return_value = None
@@ -335,10 +377,39 @@ class TestChooseAvailablePorts(unittest.TestCase):
             wait_server_ready(
                 proc=proc,
                 host="127.0.0.1",
-                port0=15123,
-                port1=15124,
+                port=15123,
                 timeout_s=0.1,
                 ps_type="LOCAL_SHM",
+            )
+        )
+
+    def test_wait_server_ready_checks_only_single_server_port(self) -> None:
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            port = server.getsockname()[1]
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            self.assertTrue(
+                wait_server_ready(
+                    proc=proc,
+                    host="127.0.0.1",
+                    port=port,
+                    timeout_s=2.0,
+                    ps_type="BRPC",
+                )
+            )
+
+    def test_wait_server_ready_returns_false_when_process_exits(self) -> None:
+        proc = mock.Mock()
+        proc.poll.return_value = 1
+        self.assertFalse(
+            wait_server_ready(
+                proc=proc,
+                host="127.0.0.1",
+                port=15123,
+                timeout_s=0.1,
+                ps_type="BRPC",
             )
         )
 

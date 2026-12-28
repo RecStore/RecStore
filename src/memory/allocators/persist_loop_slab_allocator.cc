@@ -177,7 +177,6 @@ char* PersistLoopShmMalloc::New(int memory_size) {
         total_used_ += memory_block_num + 1;
         total_malloc_++;
         total_fast_malloc_.Inc(1);
-        clflushopt_range(&Block()[malloc_block], sizeof(uint64));
         return data_ + sizeof(uint64) * (malloc_block + 1);
       }
     }
@@ -197,10 +196,6 @@ char* PersistLoopShmMalloc::New(int memory_size) {
         total_used_ += memory_block_num + 1;
         total_malloc_++;
         total_loop_malloc_.Inc(1);
-        // persist the value first
-        // clflushopt_range(sync_data - sizeof(uint64), size + sizeof(uint64));
-        // warning(xieminhui) Now we only clflush the !!!!!value_len!!!!!
-        clflushopt_range(&Block()[malloc_block], sizeof(uint64));
         return data_ + sizeof(uint64) * (malloc_block + 1);
       }
       const int64 advance = occupied - malloc_block + 1;

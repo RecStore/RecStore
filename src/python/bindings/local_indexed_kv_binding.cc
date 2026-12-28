@@ -187,7 +187,7 @@ public:
         config.json_config_.contains("index") &&
                 config.json_config_["index"].contains("prefetch_distance")
             ? config.json_config_["index"]["prefetch_distance"].get<int>()
-            : 1;
+            : 16;
     Initialize(capacity,
                embedding_dim,
                num_threads,
@@ -1015,7 +1015,7 @@ void BindLocalIndexedKV(py::module_& m) {
            py::arg("allocator")          = "CONCURRENT_SLAB_MEMORY_POOL",
            py::arg("allocator_capacity") = 0,
            py::arg("num_threads")        = 1,
-           py::arg("index_prefetch")     = 1)
+           py::arg("index_prefetch")     = 16)
       .def(py::init<const std::string&, int64_t, int64_t, int>(),
            py::arg("config_json"),
            py::arg("capacity"),

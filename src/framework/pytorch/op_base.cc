@@ -88,9 +88,32 @@ int64_t emb_update_async_torch(const std::string& table_name,
   TORCH_CHECK(learning_rate >= 0.0, "learning_rate must be non-negative");
   CheckRows(keys, grads);
 
-  torch::Tensor cpu_keys  = StageCpuTransportTensor(keys);
-  torch::Tensor cpu_grads = StageCpuTransportTensor(grads);
-  auto kv_op              = GetConcreteKVClientOp();
+  torch::Tensor cpu_keys;
+  torch::Tensor cpu_grads;
+  if (keys.is_cuda() || grads.is_cuda()) {
+    // Launch both pinned D2H copies asynchronously on the caller's stream so
+    // they overlap, then wait once on completion before the PS transport reads
+    // them (SubmitUpdateParameterAsync consumes raw host pointers without
+    // taking a completion callback).
+    cpu_keys =
+        keys.is_cuda() ? StageCudaTensorToPinnedCpuAsyncNoCast(keys) : keys;
+    cpu_grads =
+        grads.is_cuda() ? StageCudaTensorToPinnedCpuAsyncNoCast(grads) : grads;
+    auto keys_ready = keys.is_cuda() ? RecordCudaCompletionForTensor(keys)
+                                     : std::function<void()>();
+    auto grads_ready =
+        grads.is_cuda() && (!keys.is_cuda() || grads.device() != keys.device())
+            ? RecordCudaCompletionForTensor(grads)
+            : std::function<void()>();
+    if (keys_ready)
+      keys_ready();
+    if (grads_ready)
+      grads_ready();
+  } else {
+    cpu_keys  = keys;
+    cpu_grads = grads;
+  }
+  auto kv_op = GetConcreteKVClientOp();
   // CacheActions keeps a shallow torch::Tensor copy of `keys`, which the
   // async update may read after this call returns. Callers of update_async
   // must not mutate `keys` in place before the matching wait_update.

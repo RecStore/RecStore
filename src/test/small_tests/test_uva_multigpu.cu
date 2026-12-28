@@ -1,23 +1,23 @@
 #include <iostream>
 
-#define CUDA_CHECK(val) \
+#define CUDA_CHECK(val)                                                        \
   { nv::cuda_check_((val), __FILE__, __LINE__); }
 
 namespace nv {
 
 class CudaException : public std::runtime_error {
- public:
+public:
   CudaException(const std::string& what) : runtime_error(what) {}
 };
 
 inline void cuda_check_(cudaError_t val, const char* file, int line) {
   if (val != cudaSuccess) {
-    throw CudaException(std::string(file) + ":" + std::to_string(line) +
-                        ": CUDA error " + std::to_string(val) + ": " +
-                        cudaGetErrorString(val));
+    throw CudaException(
+        std::string(file) + ":" + std::to_string(line) + ": CUDA error " +
+        std::to_string(val) + ": " + cudaGetErrorString(val));
   }
 }
-}  // namespace nv
+} // namespace nv
 
 __global__ void get_and_set_kernel(int* d_a) {
   printf("In card 1: d_a = %d\n", *d_a);
@@ -27,7 +27,7 @@ __global__ void get_and_set_kernel(int* d_a) {
 int main() {
   int* dev_a;
   int host_a = 1234;
-  int size = 4;
+  int size   = 4;
 
   int can_access_peer_0_1 = true;
   cudaDeviceCanAccessPeer(&can_access_peer_0_1, 0, 1);

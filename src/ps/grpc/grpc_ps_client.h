@@ -35,36 +35,42 @@ using json = nlohmann::json;
 static const int MAX_PARAMETER_BATCH = 2000;
 
 struct PrefetchBatch {
-  PrefetchBatch(int request_num) {
+  explicit PrefetchBatch(int request_num) {
     batch_size_ = request_num;
     key_sizes_.resize(request_num);
     status_.resize(request_num);
     contexts_.resize(request_num);
     requests_.resize(request_num);
     responses_.resize(request_num);
-    response_readers_.resize(request_num);
+    response_readers_.reserve(request_num);
     cqs_             = std::make_unique<grpc::CompletionQueue>();
     completed_count_ = 0;
     failed_          = false;
   }
 
-  PrefetchBatch(PrefetchBatch&& other) noexcept
-      : key_sizes_(std::move(other.key_sizes_)),
-        status_(std::move(other.status_)),
-        contexts_(std::move(other.contexts_)),
-        requests_(std::move(other.requests_)),
-        responses_(std::move(other.responses_)),
-        response_readers_(std::move(other.response_readers_)),
-        batch_size_(other.batch_size_),
-        completed_count_(other.completed_count_),
-        failed_(other.failed_),
-        error_(std::move(other.error_)),
-        cqs_(std::move(other.cqs_)) {
-    other.batch_size_ = 0;
+  ~PrefetchBatch() { ShutdownAndDrain(); }
+
+  void ShutdownAndDrain() {
+    if (!cqs_ || drained_) {
+      return;
+    }
+    for (auto& ctx : contexts_) {
+      if (ctx) {
+        ctx->TryCancel();
+      }
+    }
+    cqs_->Shutdown();
+    void* got_tag = nullptr;
+    bool ok       = false;
+    while (cqs_->Next(&got_tag, &ok)) {
+    }
+    drained_ = true;
   }
+
   PrefetchBatch(const PrefetchBatch&)            = delete;
   PrefetchBatch& operator=(const PrefetchBatch&) = delete;
 
+  std::mutex mu_;
   std::vector<int> key_sizes_;
   std::vector<Status> status_;
   std::vector<std::unique_ptr<ClientContext>> contexts_;
@@ -80,6 +86,7 @@ struct PrefetchBatch {
   // response payload cannot be trusted afterwards; GetPrefetchResult reports
   // the recorded error instead of returning partially zeroed rows.
   bool failed_;
+  bool drained_ = false;
   std::string error_;
   std::unique_ptr<grpc::CompletionQueue> cqs_;
 };
@@ -92,10 +99,18 @@ public:
   // Legacy constructor for backward compatibility
   explicit GRPCParameterClient(const std::string& host, int port, int shard);
 
-  ~GRPCParameterClient() {}
+  ~GRPCParameterClient();
 
   int64_t ExchangeSparseGradientCommit(const std::string& table,
                                        const std::string& payload) override;
+
+  // The gRPC channel and server both disable the message size limit; 16 MiB is
+  // the accepted slot and the chunker targets 1 MiB bodies by default.
+  size_t SparseGradientCommitPayloadLimit() const override;
+
+  size_t SparseGradientCommitChunkBytes() const override {
+    return recstore::kSparseGradientCommitChunkBytes;
+  }
 
   int GetParameter(const base::ConstArray<uint64_t>& keys,
                    base::RecTensor& values) override;
@@ -160,18 +175,9 @@ protected:
   int nr_clients_;
   std::vector<float> cache_;
   std::vector<int32_t> offset_;
-  std::vector<int> get_param_key_sizes_;
-  std::vector<Status> get_param_status_;
-  std::vector<GetParameterRequest> get_param_requests_;
-  std::vector<GetParameterResponse> get_param_responses_;
-  std::vector<std::unique_ptr<grpc::ClientContext>> get_param_contexts_;
   std::atomic<int64_t> get_param_retries_{0};
-  std::vector<
-      std::unique_ptr<grpc::ClientAsyncResponseReader<GetParameterResponse>>>
-      get_param_resonse_readers_;
   std::shared_ptr<Channel> channel_;
   std::vector<std::unique_ptr<recstoreps::ParameterService::Stub>> stubs_;
-  std::unique_ptr<grpc::CompletionQueue> cq_;
 
 private:
   // Shared request/response loop for GetParameter and
@@ -183,7 +189,8 @@ private:
                        uint8_t* found);
 
   std::mutex prefetch_mu_;
-  std::unordered_map<uint64_t, struct PrefetchBatch> prefetch_batches_;
+  std::unordered_map<uint64_t, std::shared_ptr<PrefetchBatch>>
+      prefetch_batches_;
   // start from 1
   uint64_t next_prefetch_id_ = 1;
 };

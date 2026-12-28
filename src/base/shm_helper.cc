@@ -29,12 +29,19 @@ int sharedMemoryCreate(const char* name, size_t sz, sharedMemoryInfo* info) {
 
   status = ftruncate(info->shmFd, sz);
   if (status != 0) {
-    return status;
+    const int err = errno;
+    close(info->shmFd);
+    info->shmFd = -1;
+    return err;
   }
 
   info->addr = mmap(0, sz, PROT_READ | PROT_WRITE, MAP_SHARED, info->shmFd, 0);
-  if (info->addr == NULL) {
-    return errno;
+  if (info->addr == MAP_FAILED) {
+    const int err = errno;
+    info->addr    = nullptr;
+    close(info->shmFd);
+    info->shmFd = -1;
+    return err;
   }
 
   return 0;
@@ -65,8 +72,12 @@ int sharedMemoryOpen(const char* name, size_t sz, sharedMemoryInfo* info) {
   }
 
   info->addr = mmap(0, sz, PROT_READ | PROT_WRITE, MAP_SHARED, info->shmFd, 0);
-  if (info->addr == NULL) {
-    return errno;
+  if (info->addr == MAP_FAILED) {
+    const int err = errno;
+    info->addr    = nullptr;
+    close(info->shmFd);
+    info->shmFd = -1;
+    return err;
   }
 
   return 0;
@@ -82,11 +93,13 @@ void sharedMemoryClose(sharedMemoryInfo* info) {
     CloseHandle(info->shmHandle);
   }
 #else
-  if (info->addr) {
+  if (info->addr != nullptr && info->addr != MAP_FAILED) {
     munmap(info->addr, info->size);
+    info->addr = nullptr;
   }
-  if (info->shmFd) {
+  if (info->shmFd >= 0) {
     close(info->shmFd);
+    info->shmFd = -1;
   }
 #endif
 }

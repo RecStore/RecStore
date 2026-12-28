@@ -4,9 +4,12 @@
 
 thread_local int pending = 0;
 thread_local std::vector<std::unique_ptr<coroutine<void>::pull_type>> coros;
+#include <algorithm>
 #include <cstdlib>
+#include <deque>
 #include <fcntl.h>
 #include <liburing.h>
+#include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "base/factory.h"
@@ -25,13 +28,17 @@ private:
       throw std::runtime_error(
           "Failed to allocate aligned buffer, rc=" + std::to_string(rc));
     }
+    // AllocateBuffer's contract is a zero-filled buffer; callers rely on
+    // untouched page tails being zero.
+    std::memset(ptr, 0, bytes);
     return reinterpret_cast<char*>(ptr);
   }
 
   struct ThreadQpair {
     struct io_uring qpair;
-    bool initialized = false;
-    ThreadQpair()    = default;
+    bool initialized      = false;
+    unsigned ring_entries = 0;
+    ThreadQpair()         = default;
     ~ThreadQpair() { release(); }
 
     static ThreadQpair& instance() {
@@ -39,14 +46,18 @@ private:
       return thread_qpair;
     }
 
-    struct io_uring* get(int queue_size) {
+    struct io_uring* get(int queue_size, unsigned* capacity = nullptr) {
       if (!initialized) {
         int ret = io_uring_queue_init(queue_size, &qpair, 0);
         if (ret < 0)
           throw std::runtime_error(
               "Failed to initialize thread-local io_uring: " +
               std::string(strerror(-ret)));
-        initialized = true;
+        ring_entries = qpair.sq.ring_entries;
+        initialized  = true;
+      }
+      if (capacity != nullptr) {
+        *capacity = ring_entries;
       }
       return &qpair;
     }
@@ -54,13 +65,14 @@ private:
     void release() {
       if (initialized) {
         io_uring_queue_exit(&qpair);
-        initialized = false;
+        initialized  = false;
+        ring_entries = 0;
       }
     }
   };
-  struct io_uring* get_thread_ring() {
+  struct io_uring* get_thread_ring(unsigned* capacity = nullptr) {
     ThreadQpair& thread_qpair = ThreadQpair::instance();
-    return thread_qpair.get(queue_cnt);
+    return thread_qpair.get(queue_cnt, capacity);
   }
 
   void ReadPageAsync(coroutine<void>::push_type& sink,
@@ -77,21 +89,33 @@ private:
     sink();
   }
   void ReadPageSync(PageID_t page_id, char* buffer) override {
-    struct io_uring* ring    = get_thread_ring();
-    struct io_uring_sqe* sqe = io_uring_get_sqe(ring);
-    CHECK_NE(sqe, nullptr) << "Failed to get SQE for sync read operation";
-    io_uring_prep_read(sqe, fd, buffer, PAGE_SIZE, page_id * PAGE_SIZE);
-    int ret = io_uring_submit_and_wait(ring, 1);
-    CHECK_GE(ret, 0) << "Failed to submit sync read operation: " +
-                            std::string(strerror(-ret));
-    struct io_uring_cqe* cqe = nullptr;
-    ret                      = io_uring_wait_cqe(ring, &cqe);
-    CHECK_GE(ret, 0) << "Failed to wait CQE for sync read: " +
-                            std::string(strerror(-ret));
-    CHECK_NE(cqe, nullptr);
-    CHECK_GE(cqe->res, 0) << "Sync read failed: " +
-                                 std::string(strerror(-cqe->res));
-    io_uring_cqe_seen(ring, cqe);
+    struct io_uring* ring = get_thread_ring();
+    size_t offset         = 0;
+    while (offset < PAGE_SIZE) {
+      struct io_uring_sqe* sqe = io_uring_get_sqe(ring);
+      CHECK_NE(sqe, nullptr) << "Failed to get SQE for sync read operation";
+      const unsigned len = static_cast<unsigned>(PAGE_SIZE - offset);
+      io_uring_prep_read(
+          sqe, fd, buffer + offset, len, page_id * PAGE_SIZE + offset);
+      int ret = io_uring_submit_and_wait(ring, 1);
+      CHECK_GE(ret, 0) << "Failed to submit sync read operation: " +
+                              std::string(strerror(-ret));
+      struct io_uring_cqe* cqe = nullptr;
+      ret                      = io_uring_wait_cqe(ring, &cqe);
+      CHECK_GE(ret, 0) << "Failed to wait CQE for sync read: " +
+                              std::string(strerror(-ret));
+      CHECK_NE(cqe, nullptr);
+      CHECK_GE(cqe->res, 0)
+          << "Sync read failed: " + std::string(strerror(-cqe->res));
+      const size_t got = std::min<size_t>(static_cast<size_t>(cqe->res), len);
+      io_uring_cqe_seen(ring, cqe);
+      if (got == 0) {
+        // Reading past EOF yields zeros, matching a zero-initialized file.
+        std::memset(buffer + offset, 0, len);
+        break;
+      }
+      offset += got;
+    }
   }
 
   void WritePageAsync(coroutine<void>::push_type& sink,
@@ -109,22 +133,30 @@ private:
     sink();
   }
   void WritePageSync(PageID_t page_id, char* buffer) override {
-    struct io_uring* ring    = get_thread_ring();
-    struct io_uring_sqe* sqe = io_uring_get_sqe(ring);
-    CHECK_NE(sqe, nullptr) << "Failed to get SQE for sync write operation";
+    struct io_uring* ring = get_thread_ring();
     RecordWritePages(1);
-    io_uring_prep_write(sqe, fd, buffer, PAGE_SIZE, page_id * PAGE_SIZE);
-    int ret = io_uring_submit_and_wait(ring, 1);
-    CHECK_GE(ret, 0) << "Failed to submit sync write operation: " +
-                            std::string(strerror(-ret));
-    struct io_uring_cqe* cqe = nullptr;
-    ret                      = io_uring_wait_cqe(ring, &cqe);
-    CHECK_GE(ret, 0) << "Failed to wait CQE for sync write: " +
-                            std::string(strerror(-ret));
-    CHECK_NE(cqe, nullptr);
-    CHECK_GE(cqe->res, 0) << "Sync write failed: " +
-                                 std::string(strerror(-cqe->res));
-    io_uring_cqe_seen(ring, cqe);
+    size_t offset = 0;
+    while (offset < PAGE_SIZE) {
+      struct io_uring_sqe* sqe = io_uring_get_sqe(ring);
+      CHECK_NE(sqe, nullptr) << "Failed to get SQE for sync write operation";
+      const unsigned len = static_cast<unsigned>(PAGE_SIZE - offset);
+      io_uring_prep_write(
+          sqe, fd, buffer + offset, len, page_id * PAGE_SIZE + offset);
+      int ret = io_uring_submit_and_wait(ring, 1);
+      CHECK_GE(ret, 0) << "Failed to submit sync write operation: " +
+                              std::string(strerror(-ret));
+      struct io_uring_cqe* cqe = nullptr;
+      ret                      = io_uring_wait_cqe(ring, &cqe);
+      CHECK_GE(ret, 0) << "Failed to wait CQE for sync write: " +
+                              std::string(strerror(-ret));
+      CHECK_NE(cqe, nullptr);
+      CHECK_GE(cqe->res, 0)
+          << "Sync write failed: " + std::string(strerror(-cqe->res));
+      CHECK_GT(cqe->res, 0) << "Sync write made no progress";
+      const size_t wrote = std::min<size_t>(static_cast<size_t>(cqe->res), len);
+      io_uring_cqe_seen(ring, cqe);
+      offset += wrote;
+    }
   }
 
 public:
@@ -253,35 +285,50 @@ private:
         work();
       return;
     }
-    struct io_uring* ring  = get_thread_ring();
-    const int max_inflight = std::max(queue_cnt / 2, 1);
-    bool work_pending      = static_cast<bool>(work);
+    unsigned ring_entries = 0;
+    struct io_uring* ring = get_thread_ring(&ring_entries);
+    const int ring_window =
+        ring_entries > 0
+            ? static_cast<int>(std::max<unsigned>(ring_entries / 2, 1))
+            : std::max(queue_cnt / 2, 1);
+    // A thread may reuse a ring initialized by a smaller queue_cnt; never ask
+    // for more SQEs than the live ring can hold.
+    const int max_inflight =
+        std::max(1, std::min(std::max(queue_cnt / 2, 1), ring_window));
+    bool work_pending = static_cast<bool>(work);
     std::exception_ptr work_error;
-    size_t submitted = 0;
-    int inflight     = 0;
-    while (submitted < entries.size() || inflight > 0) {
-      while (!work_error && submitted < entries.size() &&
-             inflight < max_inflight) {
-        const auto& e            = entries[submitted];
+    std::vector<size_t> offset(entries.size(), 0);
+    std::vector<size_t> remaining(entries.size(), 0);
+    std::deque<size_t> ready;
+    size_t completed = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+      remaining[i] = entries[i].page_count * PAGE_SIZE;
+      if (remaining[i] == 0) {
+        ++completed;
+      } else {
+        ready.push_back(i);
+      }
+    }
+    int inflight = 0;
+
+    auto submit_ready = [&]() {
+      while (!work_error && !ready.empty() && inflight < max_inflight) {
+        const size_t index = ready.front();
+        ready.pop_front();
+        const auto& e            = entries[index];
         struct io_uring_sqe* sqe = io_uring_get_sqe(ring);
         CHECK_NE(sqe, nullptr) << "Failed to get SQE for batch I/O";
+        const unsigned len = static_cast<unsigned>(std::min<size_t>(
+            remaining[index],
+            static_cast<size_t>(std::numeric_limits<unsigned>::max())));
+        const uint64_t pos = e.page_id * PAGE_SIZE + offset[index];
+        char* const data   = e.buffer + offset[index];
         if (write) {
-          io_uring_prep_write(
-              sqe,
-              fd,
-              e.buffer,
-              e.page_count * PAGE_SIZE,
-              e.page_id * PAGE_SIZE);
+          io_uring_prep_write(sqe, fd, data, len, pos);
         } else {
-          io_uring_prep_read(
-              sqe,
-              fd,
-              e.buffer,
-              e.page_count * PAGE_SIZE,
-              e.page_id * PAGE_SIZE);
+          io_uring_prep_read(sqe, fd, data, len, pos);
         }
-        sqe->user_data = 0;
-        ++submitted;
+        sqe->user_data = index;
         ++inflight;
       }
       // A partial submission leaves SQ entries pending. Never submit an empty
@@ -289,6 +336,10 @@ private:
       while (io_uring_sq_ready(ring) > 0) {
         submit();
       }
+    };
+
+    while (completed < entries.size()) {
+      submit_ready();
       if (work_pending) {
         work_pending = false;
         try {
@@ -297,6 +348,8 @@ private:
           work_error = std::current_exception();
         }
       }
+      if (work_error && inflight == 0)
+        std::rethrow_exception(work_error);
       struct io_uring_cqe* cqe = nullptr;
       int ret                  = -EAGAIN;
       for (int spin = 0; spin < completion_poll_spins_ && ret == -EAGAIN;
@@ -304,6 +357,9 @@ private:
         ret = io_uring_peek_cqe(ring, &cqe);
       }
       if (ret == -EAGAIN) {
+        CHECK_GT(inflight, 0)
+            << "Failed to wait for batch I/O without "
+               "submitted requests";
         do {
           // Zero spins keeps the non-polling bounded-window path. Preserve
           // upstream's partial-submission handling and configurable polling.
@@ -314,8 +370,26 @@ private:
       CHECK_GE(ret, 0) << "Failed to wait for batch I/O: " << strerror(-ret);
       do {
         CHECK_GE(cqe->res, 0) << "Batch I/O failed: " << strerror(-cqe->res);
+        const size_t index    = static_cast<size_t>(cqe->user_data);
+        const size_t expected = remaining[index];
+        if (cqe->res == 0) {
+          CHECK(!write) << "Batch write made no progress";
+          // Reading past EOF yields zeros for the unread tail.
+          std::memset(entries[index].buffer + offset[index], 0, expected);
+          remaining[index] = 0;
+        } else {
+          const size_t progressed =
+              std::min<size_t>(static_cast<size_t>(cqe->res), expected);
+          offset[index] += progressed;
+          remaining[index] -= progressed;
+        }
         io_uring_cqe_seen(ring, cqe);
         --inflight;
+        if (remaining[index] == 0) {
+          ++completed;
+        } else {
+          ready.push_back(index);
+        }
       } while (inflight > 0 && io_uring_peek_cqe(ring, &cqe) == 0);
       if (work_error && inflight == 0)
         std::rethrow_exception(work_error);

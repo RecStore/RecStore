@@ -48,7 +48,7 @@ struct IndexedTableConfig {
   int64_t capacity      = 0;
   int64_t embedding_dim = 0;
   int num_threads       = 1;
-  int index_prefetch    = 1;
+  int index_prefetch    = 16;
 };
 
 // In-process embedding table on top of BaseKV.
@@ -310,7 +310,7 @@ private:
   int64_t storage_dim;
   int num_threads;
   std::atomic<int> min_rows_per_worker{256};
-  int index_prefetch     = 1;
+  int index_prefetch     = 16;
   int64_t next_row_index = 0;
   std::vector<int64_t> free_row_indices;
   uint64_t adam_step         = 0;

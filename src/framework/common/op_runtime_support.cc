@@ -58,6 +58,9 @@ std::unique_ptr<BasePSClient> create_ps_client_from_config(const json& config) {
 }
 
 json GetGlobalConfig() {
+  const char* env_config = std::getenv("RECSTORE_CONFIG");
+  const bool explicit_env_config =
+      (env_config != nullptr && env_config[0] != '\0');
   try {
     auto current_path = std::filesystem::current_path();
     std::cerr << "[Config] Current working directory: " << current_path.string()
@@ -65,8 +68,7 @@ json GetGlobalConfig() {
 
     std::filesystem::path config_path;
 
-    if (const char* env_config = std::getenv("RECSTORE_CONFIG");
-        env_config != nullptr && env_config[0] != '\0') {
+    if (explicit_env_config) {
       config_path = env_config;
       if (std::filesystem::exists(config_path)) {
         std::cerr << "[Config] Using config file from RECSTORE_CONFIG: "
@@ -93,6 +95,9 @@ json GetGlobalConfig() {
     return load_config_from_file(config_path);
   } catch (const std::exception& e) {
     std::cerr << "Failed to load config: " << e.what() << std::endl;
+    if (explicit_env_config) {
+      throw;
+    }
     return json::object();
   }
 }

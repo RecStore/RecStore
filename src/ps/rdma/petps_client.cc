@@ -320,7 +320,8 @@ bool PetPSClient::HasAvailableSlots(std::size_t required) const {
   for (const auto& qp : qps_) {
     // Drain old GETs before an acquire can rebuild a lane and invalidate them.
     if (qp.dead.load(std::memory_order_relaxed) ||
-        qp.dirty.load(std::memory_order_relaxed)) {
+        qp.dirty.load(std::memory_order_acquire) ||
+        qp.rebuilding.load(std::memory_order_acquire)) {
       return false;
     }
     for (const auto& slot : qp.slots) {
@@ -345,13 +346,15 @@ PetPSClient::SlotHandle PetPSClient::AcquireIdleSlot() {
       ++dead_lanes;
       continue;
     }
-    if (qp.dirty.load(std::memory_order_relaxed)) {
+    const bool qp_dirty = qp.dirty.load(std::memory_order_acquire);
+    if (qp_dirty || qp.rebuilding.load(std::memory_order_acquire)) {
       // A degraded lane is rebuilt lazily, but the rebuild itself runs on the
       // worker thread so this acquire never holds mu_ across the bilateral
       // handshake. The cooldown keeps a sustained outage from burning the
-      // budget on every acquire; a non-rebuildable lane stays retired.
+      // budget on every acquire; a non-rebuildable lane stays retired. A lane
+      // whose rebuild is in flight is skipped until the worker finishes.
       const auto now = std::chrono::steady_clock::now();
-      if (FLAGS_rdma_lane_rebuild_enabled &&
+      if (qp_dirty && FLAGS_rdma_lane_rebuild_enabled &&
           qp.rebuildable.load(std::memory_order_relaxed) &&
           now >= qp.next_rebuild_at) {
         BeginLaneRebuildLocked(static_cast<int>(qp_index),
@@ -645,14 +648,16 @@ std::int32_t PetPSClient::WaitForStatusWord(
   std::int64_t next_harvest_ms = FLAGS_rdma_cq_harvest_interval_ms;
   while (!StatusWordDone(*status, seq)) {
     const auto& lane = qps_[static_cast<std::size_t>(qp_index)];
-    if (lane.dirty.load(std::memory_order_relaxed)) {
+    if (lane.rebuilding.load(std::memory_order_acquire) ||
+        lane.dirty.load(std::memory_order_acquire)) {
       // A sibling request already retired this lane (health verdict or lost
-      // completion): fail fast instead of waiting for the full wait budget.
+      // completion) or the background worker owns its QP: fail fast instead
+      // of waiting for the full wait budget.
       throw ShardUnreachableError(
           "shard " + std::to_string(shard_) + " unreachable: lane " +
           std::to_string(qp_index) + " retired");
     }
-    if (lane.epoch.load(std::memory_order_relaxed) != lane_epoch) {
+    if (lane.epoch.load(std::memory_order_acquire) != lane_epoch) {
       // The lane was rebuilt while this RPC was in flight: its slot was freed
       // and may already belong to another request, so this response will never
       // arrive. Fail fast instead of blocking on the reused slot.
@@ -686,7 +691,22 @@ std::int32_t PetPSClient::WaitForStatusWord(
       bool lane_failed = false;
       {
         // Harvest under the client mutex so it serializes with submit drains.
+        // The lane state was checked outside mu_: recheck it here so a rebuild
+        // that started (or finished) while this waiter spun is never harvested
+        // concurrently with RebuildLane owning the lane memory without mu_.
         std::lock_guard<std::mutex> guard(mu_);
+        const auto& locked_lane = qps_[static_cast<std::size_t>(qp_index)];
+        if (locked_lane.rebuilding.load(std::memory_order_acquire) ||
+            locked_lane.dirty.load(std::memory_order_acquire)) {
+          throw ShardUnreachableError(
+              "shard " + std::to_string(shard_) + " unreachable: lane " +
+              std::to_string(qp_index) + " retired");
+        }
+        if (locked_lane.epoch.load(std::memory_order_acquire) != lane_epoch) {
+          throw ShardUnreachableError(
+              "shard " + std::to_string(shard_) + " unreachable: lane " +
+              std::to_string(qp_index) + " rebuilt during wait");
+        }
         try {
           lane_failed =
               transport_->HarvestLaneCompletion(qp_index, &completion_error);
@@ -890,6 +910,18 @@ void PetPSClient::FillUpdateDescriptor(
   if (!CopyTableName(table_name, &descriptor->table_name)) {
     throw std::runtime_error("UPDATE table name too long");
   }
+}
+
+void PetPSClient::FillPutFlatDescriptor(
+    RequestDescriptor* descriptor,
+    std::uint64_t seq,
+    std::size_t key_count,
+    std::size_t payload_bytes,
+    std::size_t embedding_dim,
+    const RcClientQpView& view) const {
+  FillPutDescriptor(descriptor, seq, key_count, payload_bytes, view);
+  descriptor->op            = static_cast<std::uint16_t>(RcOp::kPutFlat);
+  descriptor->embedding_dim = static_cast<std::uint32_t>(embedding_dim);
 }
 
 void PetPSClient::FillUpdateFlatDescriptor(
@@ -1334,9 +1366,10 @@ void PetPSClient::RevokeRPCResource(int rpc_id) {
     VLOG(1) << "component=rdma_rc_client event=revoke_skipped_failed_rpc"
             << " shard=" << shard_ << " lane=" << it->second.qp_index
             << " slot=" << it->second.slot_in_qp;
-  } else if (qp.dirty.load(std::memory_order_relaxed)) {
-    // A retired lane never hands its slots back: the server may still read the
-    // request payload, or the completion may still arrive later.
+  } else if (qp.dirty.load(std::memory_order_acquire) ||
+             qp.rebuilding.load(std::memory_order_acquire)) {
+    // A retired or rebuilding lane never hands its slots back: the server may
+    // still read the request payload, or the completion may still arrive later.
     VLOG(1) << "component=rdma_rc_client event=revoke_skipped_dirty_lane"
             << " shard=" << shard_ << " lane=" << it->second.qp_index
             << " slot=" << it->second.slot_in_qp;
@@ -1553,6 +1586,108 @@ int PetPSClient::UpdateParameter(
   }
 
   return 0;
+}
+
+int PetPSClient::SubmitPutParameterFlat(base::ConstArray<uint64_t> keys,
+                                        const float* values,
+                                        std::size_t embedding_dim) {
+  if (keys.Size() == 0) {
+    return 0;
+  }
+  if (values == nullptr || embedding_dim == 0 ||
+      keys.Size() > static_cast<std::size_t>(FLAGS_max_kv_num_per_request)) {
+    return -1;
+  }
+
+  const std::size_t payload_bytes =
+      FlatUpdatePayloadBytes(keys.Size(), embedding_dim);
+  if (payload_bytes == 0) {
+    throw std::runtime_error("RC PUT flat payload has invalid shape");
+  }
+
+  std::lock_guard<std::mutex> guard(mu_);
+  EnsureThreadInitializedLocked();
+  const SlotHandle slot_handle = AcquireIdleSlot();
+  auto& slot = SlotAt(slot_handle.qp_index, slot_handle.slot_in_qp);
+  if (!RequestPayloadFitsSlot(payload_bytes)) {
+    slot.busy = false;
+    throw std::runtime_error("PUT flat request exceeds RC request slot");
+  }
+  const std::size_t key_bytes = keys.Size() * sizeof(std::uint64_t);
+  auto* payload               = static_cast<char*>(slot.view.payload);
+  std::memcpy(payload, keys.Data(), key_bytes);
+  std::memcpy(
+      payload + key_bytes, values, keys.Size() * embedding_dim * sizeof(float));
+
+  RequestDescriptor descriptor;
+  FillPutFlatDescriptor(
+      &descriptor,
+      slot.next_seq++,
+      keys.Size(),
+      payload_bytes,
+      embedding_dim,
+      slot.view);
+  float* recv = AllocateStatusReceiveBufferLocked(&slot);
+  return SubmitRpcLocked(&slot, descriptor, payload, payload_bytes, recv, 0, 0);
+}
+
+int PetPSClient::SubmitPutParameterFlatGather(
+    const std::uint64_t* keys,
+    const float* values,
+    std::size_t num_rows,
+    std::size_t embedding_dim,
+    const std::size_t* row_indices,
+    std::size_t row_count) {
+  if (row_count == 0) {
+    return 0;
+  }
+  if (keys == nullptr || values == nullptr || row_indices == nullptr ||
+      embedding_dim == 0 ||
+      row_count > static_cast<std::size_t>(FLAGS_max_kv_num_per_request)) {
+    return -1;
+  }
+
+  const std::size_t payload_bytes =
+      FlatUpdatePayloadBytes(row_count, embedding_dim);
+  if (payload_bytes == 0) {
+    throw std::runtime_error("RC PUT flat gather payload has invalid shape");
+  }
+
+  std::lock_guard<std::mutex> guard(mu_);
+  EnsureThreadInitializedLocked();
+  const SlotHandle slot_handle = AcquireIdleSlot();
+  auto& slot = SlotAt(slot_handle.qp_index, slot_handle.slot_in_qp);
+  if (!RequestPayloadFitsSlot(payload_bytes)) {
+    slot.busy = false;
+    throw std::runtime_error("PUT flat gather request exceeds RC request slot");
+  }
+  std::string error;
+  if (PackFlatUpdatePayloadGather(
+          keys,
+          values,
+          num_rows,
+          embedding_dim,
+          row_indices,
+          row_count,
+          slot.view.payload,
+          payload_bytes,
+          &error) == 0) {
+    slot.busy = false;
+    throw std::runtime_error(
+        "RC PUT flat gather payload build failed: " + error);
+  }
+
+  RequestDescriptor descriptor;
+  FillPutFlatDescriptor(
+      &descriptor,
+      slot.next_seq++,
+      row_count,
+      payload_bytes,
+      embedding_dim,
+      slot.view);
+  float* recv = AllocateStatusReceiveBufferLocked(&slot);
+  return SubmitRpcLocked(
+      &slot, descriptor, slot.view.payload, payload_bytes, recv, 0, 0);
 }
 
 int PetPSClient::SubmitUpdateParameterFlat(

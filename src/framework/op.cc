@@ -173,6 +173,7 @@ std::shared_ptr<CommonOp> GetKVClientOp() {
 namespace recstore {
 
 KVClientOp::KVClientOp() {
+  std::lock_guard<std::mutex> lock(ps_client_mutex_);
   if (!ps_client_) {
     try {
       json config      = GetGlobalConfig();
@@ -195,8 +196,9 @@ KVClientOp::KVClientOp() {
       } else {
         ConfigureLogging();
       }
-      ps_client_holder_ = create_ps_client_from_config(config);
-      ps_client_        = ps_client_holder_.get();
+      ps_client_holder_ =
+          std::shared_ptr<BasePSClient>(create_ps_client_from_config(config));
+      ps_client_ = ps_client_holder_.get();
 
       LOG(INFO) << "PS client initialized successfully.";
     } catch (const std::exception& e) {
@@ -206,10 +208,17 @@ KVClientOp::KVClientOp() {
   }
 }
 
+std::mutex KVClientOp::ps_client_mutex_;
 BasePSClient* KVClientOp::ps_client_ = nullptr;
-std::unique_ptr<BasePSClient> KVClientOp::ps_client_holder_;
+std::shared_ptr<BasePSClient> KVClientOp::ps_client_holder_;
+
+std::shared_ptr<BasePSClient> KVClientOp::SnapshotPSClient() {
+  std::lock_guard<std::mutex> lock(ps_client_mutex_);
+  return ps_client_holder_;
+}
 
 void KVClientOp::SetPSConfig(const std::string& host, int port) {
+  std::lock_guard<std::mutex> lock(ps_client_mutex_);
   if (IsHierKVBackendName(ps_backend_name_)) {
     LOG(INFO) << "HierKV backend ignores set_ps_config host=" << host
               << " port=" << port;
@@ -248,9 +257,10 @@ void KVClientOp::SetPSConfig(const std::string& host, int port) {
   config["client"]["port"]  = final_port;
   config["client"]["shard"] = 0;
 
-  ps_client_holder_ = create_ps_client_from_config(config);
-  ps_client_        = ps_client_holder_.get();
-  ps_backend_name_  = ResolveBackendNameWithHierKV(config);
+  ps_client_holder_ =
+      std::shared_ptr<BasePSClient>(create_ps_client_from_config(config));
+  ps_client_       = ps_client_holder_.get();
+  ps_backend_name_ = ResolveBackendNameWithHierKV(config);
   LOG(INFO) << "Re-initialized PS client with host=" << final_host
             << " port=" << final_port;
 }
@@ -261,6 +271,7 @@ void KVClientOp::SetPSBackend(const std::string& backend) {
   }
 
   const std::string normalized_backend = NormalizeBackendName(backend);
+  std::lock_guard<std::mutex> lock(ps_client_mutex_);
   if (IsHierKVBackendName(normalized_backend)) {
     ps_client_holder_.reset();
     ps_client_       = nullptr;
@@ -276,10 +287,11 @@ void KVClientOp::SetPSBackend(const std::string& backend) {
   config["cache_ps"]["ps_type"] = NormalizePSType(backend);
 
   ps_client_holder_.reset();
-  ps_client_        = nullptr;
-  ps_client_holder_ = create_ps_client_from_config(config);
-  ps_client_        = ps_client_holder_.get();
-  ps_backend_name_  = ResolveBackendNameWithHierKV(config);
+  ps_client_ = nullptr;
+  ps_client_holder_ =
+      std::shared_ptr<BasePSClient>(create_ps_client_from_config(config));
+  ps_client_       = ps_client_holder_.get();
+  ps_backend_name_ = ResolveBackendNameWithHierKV(config);
   LOG(INFO) << "Re-initialized PS client with backend=" << ps_backend_name_;
 }
 
@@ -307,29 +319,6 @@ void KVClientOp::EmbRead(const RecTensor& keys, RecTensor& values) {
       "embread_debug|" + std::to_string(static_cast<uint64_t>(start_us));
 #  endif
 
-  LOG(INFO) << "EmbRead: keys.shape=" << keys.shape(0) << ", values.shape=["
-            << values.shape(0) << ", " << values.shape(1) << "]";
-  LOG(INFO) << "EmbRead: keys.data=" << keys.data_as<uint64_t>()
-            << ", values.data=" << values.data_as<float>();
-  if (keys.shape(0) > 0) {
-    std::ostringstream oss;
-    oss << "EmbRead: keys start with: ";
-    for (int i = 0; i < std::min((int64_t)10, keys.shape(0)); ++i)
-      oss << keys.data_as<uint64_t>()[i] << ", ";
-    LOG(INFO) << oss.str();
-  }
-  if (values.shape(0) > 0) {
-    std::ostringstream oss;
-    oss << "EmbRead: values start with: ";
-    for (int i = 0; i < std::min((int64_t)10, values.shape(0)); ++i) {
-      oss << "[";
-      for (int j = 0; j < std::min((int64_t)10, values.shape(1)); ++j) {
-        oss << values.data_as<float>()[i * values.shape(1) + j] << ", ";
-      }
-      oss << "] ";
-    }
-    LOG(INFO) << oss.str();
-  }
   validate_keys(keys);
   validate_embeddings(values, "Values");
 
@@ -341,12 +330,9 @@ void KVClientOp::EmbRead(const RecTensor& keys, RecTensor& values) {
   }
   const uint64_t* keys_data = keys.data_as<uint64_t>();
   base::ConstArray<uint64_t> keys_array(keys_data, L);
-  float* values_data = values.data_as<float>();
 
-  const int64_t D    = values.shape(1);
-  const size_t total = static_cast<size_t>(L) * static_cast<size_t>(D);
-  std::fill_n(values_data, total, 0.0f);
-
+  // GetParameter owns the whole output buffer: it writes every requested row
+  // and zeroes missing rows for all client implementations.
   int ret = ps_client_->GetParameter(keys_array, values);
   if (!IsReadWriteSuccess(ps_client_, ret)) {
     throw std::runtime_error("Failed to read embeddings from PS client.");

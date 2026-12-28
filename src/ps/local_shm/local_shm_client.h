@@ -3,9 +3,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <future>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -215,9 +216,23 @@ private:
   // clients (including other ranks) onto each other's queues.
   mutable std::atomic<uint32_t> next_thread_queue_{1};
   uint32_t timeout_ms_ = 30000;
+  mutable std::shared_mutex table_dims_mu_;
   std::unordered_map<std::string, int64_t> table_embedding_dims_;
+  struct ShmPrefetchState {
+    std::vector<uint64_t> keys;
+    int64_t embedding_dim = 0;
+    uint32_t base_queue   = 0;
+    size_t submitted_rows = 0;
+    struct SubmittedChunk {
+      LocalShmFlatGetHandle handle;
+      size_t row_offset = 0;
+      int64_t num_rows  = 0;
+    };
+    std::mutex mu;
+    std::vector<SubmittedChunk> chunks;
+  };
   std::mutex prefetch_mu_;
-  std::unordered_map<uint64_t, std::future<base::RecTensor>> prefetch_map_;
+  std::unordered_map<uint64_t, std::shared_ptr<ShmPrefetchState>> prefetch_map_;
   std::mutex quarantine_mu_;
   std::vector<QuarantinedSlot> quarantined_list_;
   std::atomic<uint64_t> quarantined_slots_{0};

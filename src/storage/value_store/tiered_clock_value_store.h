@@ -666,8 +666,24 @@ public:
     Counters stats;
     const uint64_t count = std::min<uint64_t>(next_slot_.load(), UINT32_MAX);
     {
-      std::lock_guard<std::mutex> lock(readers_mutex_);
-      for (const auto& reader : readers_) {
+      std::lock_guard<std::mutex> lock(registry_->mutex);
+      stats.hits +=
+          registry_->exited_stats.hits.load(std::memory_order_relaxed);
+      stats.misses +=
+          registry_->exited_stats.misses.load(std::memory_order_relaxed);
+      stats.promotions +=
+          registry_->exited_stats.promotions.load(std::memory_order_relaxed);
+      stats.demotions +=
+          registry_->exited_stats.demotions.load(std::memory_order_relaxed);
+      stats.failures +=
+          registry_->exited_stats.failures.load(std::memory_order_relaxed);
+      stats.rejects +=
+          registry_->exited_stats.rejects.load(std::memory_order_relaxed);
+      stats.clean_evictions += registry_->exited_stats.clean_evictions.load(
+          std::memory_order_relaxed);
+      stats.writebacks +=
+          registry_->exited_stats.writebacks.load(std::memory_order_relaxed);
+      for (const auto& reader : registry_->readers) {
         const auto& counters = reader->stats;
         stats.hits += counters.hits.load(std::memory_order_relaxed);
         stats.misses += counters.misses.load(std::memory_order_relaxed);
@@ -813,24 +829,69 @@ private:
       reader.batch_epoch.store(end_epoch, std::memory_order_release);
     }
   };
-  Reader& GetReader() const {
-    struct Local {
-      uint64_t owner = 0;
-      Reader* reader = nullptr;
-    };
-    static thread_local Local local;
-    if (local.owner != instance_) {
-      std::lock_guard<std::mutex> lock(readers_mutex_);
-      for (const auto& reader : readers_) {
-        if (reader->owner == std::this_thread::get_id()) {
-          local = {instance_, reader.get()};
-          return *local.reader;
+  struct ReaderRegistry {
+    mutable std::mutex mutex;
+    std::vector<std::shared_ptr<Reader>> readers;
+    Counters exited_stats;
+  };
+  static void AccumulateCounters(Counters& dst, const Counters& src) {
+    dst.hits.fetch_add(
+        src.hits.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    dst.misses.fetch_add(
+        src.misses.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    dst.promotions.fetch_add(src.promotions.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+    dst.demotions.fetch_add(src.demotions.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+    dst.failures.fetch_add(src.failures.load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+    dst.rejects.fetch_add(
+        src.rejects.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    dst.clean_evictions.fetch_add(
+        src.clean_evictions.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    dst.writebacks.fetch_add(src.writebacks.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+  }
+  struct ReaderRegistration {
+    std::weak_ptr<ReaderRegistry> registry;
+    std::shared_ptr<Reader> reader;
+    ReaderRegistration(std::weak_ptr<ReaderRegistry> reg,
+                       std::shared_ptr<Reader> r)
+        : registry(std::move(reg)), reader(std::move(r)) {}
+    ReaderRegistration(ReaderRegistration&& other) noexcept
+        : registry(std::move(other.registry)), reader(std::move(other.reader)) {
+      other.registry.reset();
+      other.reader.reset();
+    }
+    ReaderRegistration(const ReaderRegistration&)            = delete;
+    ReaderRegistration& operator=(const ReaderRegistration&) = delete;
+    ~ReaderRegistration() {
+      if (auto reg = registry.lock()) {
+        std::lock_guard<std::mutex> lock(reg->mutex);
+        auto it = std::find(reg->readers.begin(), reg->readers.end(), reader);
+        if (it != reg->readers.end()) {
+          AccumulateCounters(reg->exited_stats, (*it)->stats);
+          reg->readers.erase(it);
         }
       }
-      readers_.push_back(std::make_unique<Reader>());
-      local = {instance_, readers_.back().get()};
     }
-    return *local.reader;
+  };
+  Reader& GetReader() const {
+    static thread_local std::unordered_map<uint64_t, ReaderRegistration> local;
+    auto it = local.find(instance_);
+    if (it == local.end()) {
+      auto reader = std::make_shared<Reader>();
+      {
+        std::lock_guard<std::mutex> lock(registry_->mutex);
+        registry_->readers.push_back(reader);
+      }
+      it = local
+               .emplace(instance_,
+                        ReaderRegistration{registry_, std::move(reader)})
+               .first;
+    }
+    return *it->second.reader;
   }
   static constexpr uint32_t kHeatEpochMask = (1U << 24) - 1;
   static uint8_t HeatAt(uint32_t state, uint32_t epoch) {
@@ -910,8 +971,8 @@ private:
   void SuspendReads(Entry& entry) {
     if (entry.fast->readable.exchange(0) == 0)
       return;
-    std::lock_guard<std::mutex> lock(readers_mutex_);
-    for (const auto& reader : readers_) {
+    std::lock_guard<std::mutex> lock(registry_->mutex);
+    for (const auto& reader : registry_->readers) {
       const auto epoch = reader->batch_epoch.load();
       if (epoch & 1)
         while (reader->batch_epoch.load(std::memory_order_acquire) == epoch)
@@ -932,8 +993,8 @@ private:
     if (revoked.empty())
       return;
     std::unordered_set<Fast*> pending(revoked.begin(), revoked.end());
-    std::lock_guard<std::mutex> lock(readers_mutex_);
-    for (const auto& reader : readers_) {
+    std::lock_guard<std::mutex> lock(registry_->mutex);
+    for (const auto& reader : registry_->readers) {
       const auto epoch = reader->batch_epoch.load();
       if (epoch & 1)
         while (reader->batch_epoch.load(std::memory_order_acquire) == epoch)
@@ -1733,6 +1794,6 @@ private:
   const uint64_t instance_ = next_instance_.fetch_add(1);
   mutable std::atomic<uint64_t> heat_accesses_{0}, next_heat_epoch_{1024};
   mutable std::atomic<uint32_t> heat_epoch_{0};
-  mutable std::mutex readers_mutex_;
-  mutable std::vector<std::unique_ptr<Reader>> readers_;
+  std::shared_ptr<ReaderRegistry> registry_ =
+      std::make_shared<ReaderRegistry>();
 };

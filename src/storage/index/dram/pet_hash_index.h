@@ -83,7 +83,24 @@ public:
     impl_->BatchSet(keys, pointers, old_pointers, prefetch_distance_);
   }
 
-  bool Delete(Key_t& key) override { return impl_->Delete(key); }
+  void BatchInsertKnownAbsent(
+      base::ConstArray<Key_t> keys, Value_t* pointers, unsigned tid) override {
+    (void)tid;
+    impl_->BatchSetNew(keys, pointers);
+  }
+
+  DeleteStatus Delete(Key_t& key, Value_t* old_value = nullptr) override {
+    return impl_->Delete(key, old_value)
+             ? DeleteStatus::kDeleted
+             : DeleteStatus::kNotFound;
+  }
+  double Utilization() override {
+    const uint64_t capacity = impl_->Capacity();
+    if (capacity == 0)
+      return 0.0;
+    return static_cast<double>(impl_->Size()) / static_cast<double>(capacity) *
+           100.0;
+  }
   size_t Capacity() override { return impl_->Capacity(); }
 
 private:

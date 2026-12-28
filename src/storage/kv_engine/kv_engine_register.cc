@@ -1,4 +1,5 @@
 #include "storage/io_backend/force_link.h"
+#include "storage/index/ssd/ssd_extendible_hash_index.h"
 #include "storage/kv_engine/engine_composite.h"
 #include "storage/kv_engine/engine_petkv.h"
 

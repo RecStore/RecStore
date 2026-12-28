@@ -35,7 +35,7 @@ bool GetParameter(const base::ConstArray<uint64_t>& keys,
                   std::vector<std::vector<float>>* values);
 ```
 
-大请求会自动按 `MAX_PARAMETER_BATCH`（2000）分批，通过 gRPC CompletionQueue 异步发送后聚合结果。
+大请求会自动按 `MAX_PARAMETER_BATCH`（2000）分批，通过 gRPC CompletionQueue 异步发送后聚合结果。CompletionQueue 与请求/响应缓冲都是每次调用的局部对象，因此同一 `GRPCParameterClient` 可被多线程并发调用；代价是极小批量、高频调用时每次多一次 CompletionQueue 创建/销毁开销，若 profiling 显示其显著可再改为池化。
 
 ### 参数写入
 
@@ -192,7 +192,8 @@ explicit DistributedGRPCParameterClient(json config);
   "distributed_client": {
     "num_shards": 3,
     "hash_method": "city_hash",
-    "max_keys_per_request": 500,
+    "max_keys_per_request": 16384,
+    "max_payload_bytes_per_request": 1048576,
     "servers": [
       {"host": "10.0.0.1", "port": 15000, "shard": 0},
       {"host": "10.0.0.2", "port": 15000, "shard": 1},
@@ -202,7 +203,9 @@ explicit DistributedGRPCParameterClient(json config);
 }
 ```
 
-`hash_method` 支持 `"city_hash"`（默认）和 `"simple_mod"`。
+`hash_method` 支持 `"city_hash"`（默认）和 `"simple_mod"`。`servers` 必须恰好覆盖 `0 .. num_shards-1` 且每个 `shard` 只出现一次；缺失、重复或越界都会在构造时抛 `std::invalid_argument`，不会等到训练中出现空路由。
+
+`max_keys_per_request` 的 C++ 默认值是 `16384`，但只在配置省略该字段时生效：仓库自带 `recstore_config.json` 显式写了 `500`，`model_zoo/criteo_kaggle/recstore_config.json` 写了 `65536`，都会覆盖默认值。`max_payload_bytes_per_request`（默认 1 MiB，最小 64 KiB）限制单个分片 RPC 的近似请求体字节数，跨主机高 RTT 部署可调大以减少往返，本机部署可调小以降低分配/拷贝开销。
 
 ### 路由策略
 
@@ -210,7 +213,7 @@ explicit DistributedGRPCParameterClient(json config);
 shard_id = hash(key) % num_shards
 ```
 
-Get/Put/Update 均自动将 keys 按 shard 分组，并行发送至各 shard，最终按原始 key 顺序聚合结果。
+Get/Put/Update 均自动将 keys 按 shard 分组，并行发送至各 shard，最终按原始 key 顺序聚合结果。`SparseGradientCommit` 跨 shard 并行、shard 内仍按 chunk 顺序提交；跨 shard 并行与 `max_keys_per_request` 无关，shipped 配置的 `500` 也能获得这部分收益。1 MiB 字节预算只有在 `max_keys_per_request` 允许超过约 2000 key/块时才会进一步减少 RPC 数。
 
 ### 接口
 
@@ -222,7 +225,7 @@ int shard_count();  // 返回 shard 数量
 
 广播命令（`ClearPS`、`LoadFakeData`、`DumpFakeData`、`LoadCkpt`、`InitEmbeddingTable`）会异步发送至所有 shard，全部成功才返回 `true`。
 
-> 注意：`PrefetchParameter` 在分布式客户端中**未实现**，调用会返回错误。
+> 注意：分布式客户端的 `PrefetchParameter` 不知道 embedding 维度，切块时按保守的 128 维估算单行字节数，默认 1 MiB 预算约合 1985 key/块，使单个响应远离 bRPC 64 MiB 默认上限；较小的 `max_keys_per_request` 或更大的 `max_payload_bytes_per_request` 仍然生效。
 
 ---
 

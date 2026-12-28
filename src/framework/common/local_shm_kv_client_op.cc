@@ -21,20 +21,24 @@ std::shared_ptr<base::RecTensor> KVClientOp::AcquireLocalLookupFlat(
     const base::RecTensor& keys, int64_t embedding_dim) {
   using namespace framework;
   RequireLocalBackend();
-  auto handle = std::make_unique<LocalShmFlatGetHandle>();
-  auto start  = SteadyNow();
-  if (SubmitLocalLookupFlat(keys, embedding_dim, handle.get()) != 0)
+  auto client_holder = SnapshotPSClient();
+  auto* client       = client_holder.get();
+  auto backend       = ps_backend_name_;
+  auto handle        = std::make_unique<LocalShmFlatGetHandle>();
+  auto start         = SteadyNow();
+  if (SubmitLocalShmLookupFlat(
+          client, backend, keys, embedding_dim, handle.get()) != 0)
     throw std::runtime_error("Failed to submit local_shm flat lookup");
   g_last_local_lookup_flat_profile[kLookupSubmitMs] = ElapsedMs(start);
-  // The lease releases the transport slot on every success/error path.
+  // The lease retains the client owner and releases the transport slot on
+  // every success/error path, including async CUDA completion callbacks.
   auto lease = std::shared_ptr<LocalShmFlatGetHandle>(
-      handle.release(),
-      [client = ps_client_, backend = ps_backend_name_](auto* h) {
-        ReleaseLocalShmLookupFlat(client, backend, h);
+      handle.release(), [client_holder, backend](auto* h) {
+        ReleaseLocalShmLookupFlat(client_holder.get(), backend, h);
         delete h;
       });
   start = SteadyNow();
-  if (WaitLocalLookupFlat(lease.get()) != 0)
+  if (WaitLocalShmLookupFlat(client, backend, lease.get()) != 0)
     throw std::runtime_error("Failed to wait for local_shm flat lookup");
   g_last_local_lookup_flat_profile[kLookupWaitMs] = ElapsedMs(start);
   const int64_t rows                              = keys.shape(0);

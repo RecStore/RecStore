@@ -96,12 +96,18 @@ ctest -R test_indexed_embedding_table -VV
 ctest -R test_indexed_flat_read -VV
 
 # Python adapter layer and configuration injection.
-ctest -R 'recstore_kv_binding_(metadata|functional)' -VV
+ctest -R 'recstore_kv_binding_' -VV
 
 # Pre-existing KV engine contracts.
 ctest -R 'test_kvengine$|test_kvengine_checkpoint' -VV
 ```
 
 ## Compatibility
+
+The current native build targets Linux x86-64 with SSE4.2, GNU-compatible linking and libiberty. The extension links a private static glog built without gflags. Hidden no-op constructors for the engine's integer and double flag registrations depend on the gflags C++ ABI. Check those symbols when changing the toolchain or gflags version.
+
+On glibc systems where a late import exhausts static TLS, start Python with the extension in `LD_PRELOAD`, as the binding tests do. The loader hook removes entries whose filenames contain `_recstore_kv` so child processes inherit only the other preloads.
+
+For DRAM PET Hash, `index_prefetch` defaults to 16. Set it to 0 to disable prefetching on the configurable batch read and write paths.
 
 `_recstore_kv.LocalKV` remains as a compatibility entry point for raw key-to-value access, but new code should use `LocalIndexedKV`. The latter is the only supported path with stable row ids, missing-row allocation, sparse optimizers, and checkpoint semantics.

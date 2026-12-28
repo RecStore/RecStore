@@ -49,6 +49,47 @@ private:
   std::unordered_map<uint64_t, std::string> values_;
 };
 
+// Records the table-layer value lengths declared by SparseTensor::init.
+class RecordingKV final : public BaseKV {
+public:
+  RecordingKV() : BaseKV(BaseKVConfig{}) {}
+
+  void Get(uint64_t, std::string& value, unsigned) override { value.clear(); }
+  void Put(uint64_t, const std::string_view&, unsigned) override {}
+  void BatchGet(base::ConstArray<uint64_t> keys,
+                std::vector<base::ConstArray<float>>* values,
+                unsigned) override {
+    values->assign(static_cast<size_t>(keys.Size()), base::ConstArray<float>());
+  }
+  void RegisterTableValueSize(uint8_t tag, size_t value_bytes) override {
+    sizes_[tag] = value_bytes;
+  }
+
+  const std::unordered_map<uint8_t, size_t>& sizes() const { return sizes_; }
+
+private:
+  std::unordered_map<uint8_t, size_t> sizes_;
+};
+
+TEST(OptimizerTableValueSizeTest, RegistersFixedRowBytesPerTensorTag) {
+  RecordingKV kv;
+  SGD sgd(0.1f);
+  const int tag = sgd.Init({"table"}, EmbeddingTableConfig{100, 10, 3}, &kv);
+  EXPECT_EQ(tag, 3);
+  ASSERT_EQ(kv.sizes().count(3), 1u);
+  EXPECT_EQ(kv.sizes().at(3), 40u);
+
+  RecordingKV adam_kv;
+  AdamW adamw;
+  const int param_tag =
+      adamw.Init({"table"}, EmbeddingTableConfig{100, 10, 5}, &adam_kv);
+  EXPECT_EQ(param_tag, 20);
+  EXPECT_EQ(adam_kv.sizes().at(20), 40u); // parameter
+  EXPECT_EQ(adam_kv.sizes().at(21), 40u); // first moment
+  EXPECT_EQ(adam_kv.sizes().at(22), 40u); // second moment
+  EXPECT_EQ(adam_kv.sizes().at(23), 4u);  // scalar step
+}
+
 uint64_t TaggedKey(uint64_t key, TAG_TYPE tag) {
   constexpr int tag_bits = sizeof(TAG_TYPE) * 8;
   constexpr int shift    = sizeof(uint64_t) * 8 - tag_bits;
@@ -56,6 +97,19 @@ uint64_t TaggedKey(uint64_t key, TAG_TYPE tag) {
 }
 
 TEST(OptimizerFactoryTest, SelectsConfiguredOptimizerAndRejectsUnknownType) {
+  auto adagrad = CreateOptimizer(json{
+      {"type", "AdaGrad"},
+      {"learning_rate", 0.01},
+      {"epsilon", 1e-8},
+  });
+  EXPECT_NE(dynamic_cast<AdaGrad*>(adagrad.get()), nullptr);
+  EXPECT_THROW(
+      CreateOptimizer(json{
+          {"type", "AdaGrad"},
+          {"learning_rate", 0.01},
+          {"epsilon", -1.0},
+      }),
+      std::invalid_argument);
   auto optimizer = CreateOptimizer(json{
       {"type", "RowWiseAdagrad"},
       {"learning_rate", 0.001},
@@ -291,10 +345,16 @@ TEST(AdamWTest, RejectsTableIdThatOverflowsTheEightBitTag) {
   InMemoryKV kv;
   AdamW optimizer(0.001f, 0.9f, 0.98f, 1e-8f, 0.1f);
   EmbeddingTableConfig last{16, 2};
-  last.table_id = 63;
-  // 63 * 4 + 3 == 255, the last tag the 8-bit key layout can address.
+  last.table_id = 62;
+  // table_id 63 puts kStepKey at 0xFFFFFFFFFFFFFFFF (index INVALID sentinel),
+  // so 62 is the last valid table_id under the 8-bit key layout.
   EXPECT_EQ(optimizer.Init({"last"}, last, &kv),
-            static_cast<int>(MakeTensorTag(63, 0, 4)));
+            static_cast<int>(MakeTensorTag(62, 0, 4)));
+
+  EmbeddingTableConfig invalid_sentinel{16, 2};
+  invalid_sentinel.table_id = 63;
+  EXPECT_THROW(optimizer.Init({"sentinel"}, invalid_sentinel, &kv),
+               std::runtime_error);
 
   EmbeddingTableConfig overflow{16, 2};
   overflow.table_id = 64;
@@ -388,6 +448,53 @@ TEST(RowWiseAdaGradTest, MatchesTwoStepFormulaAndInitializesMissingRows) {
       kv.ReadFloats(TaggedKey(key, static_cast<TAG_TYPE>(MOMENT_1)));
   ASSERT_EQ(second_state.size(), 1);
   EXPECT_FLOAT_EQ(second_state[0], second_accumulator);
+}
+
+TEST(OptimizerTableIdTest, RejectsDuplicateTableIdAcrossOptimizers) {
+  EmbeddingTableConfig cfg;
+  cfg.table_id       = 3;
+  cfg.num_embeddings = 16;
+  cfg.embedding_dim  = 4;
+
+  {
+    InMemoryKV kv;
+    SGD sgd(0.01f);
+    sgd.Init({"table_a"}, cfg, &kv);
+    EXPECT_NO_THROW(sgd.Init({"table_a"}, cfg, &kv));
+    EXPECT_THROW(sgd.Init({"table_b"}, cfg, &kv), std::runtime_error);
+  }
+  {
+    InMemoryKV kv;
+    AdaGrad adagrad(0.01f, 1e-8f);
+    adagrad.Init({"table_a"}, cfg, &kv);
+    EXPECT_NO_THROW(adagrad.Init({"table_a"}, cfg, &kv));
+    EXPECT_THROW(adagrad.Init({"table_b"}, cfg, &kv), std::runtime_error);
+  }
+  {
+    InMemoryKV kv;
+    RowWiseAdaGrad rowwise(0.01f, 1e-8f);
+    rowwise.Init({"table_a"}, cfg, &kv);
+    EXPECT_NO_THROW(rowwise.Init({"table_a"}, cfg, &kv));
+    EXPECT_THROW(rowwise.Init({"table_b"}, cfg, &kv), std::runtime_error);
+  }
+  {
+    InMemoryKV kv;
+    SGD sgd(0.01f);
+    EXPECT_THROW(sgd.Init({"table_a", "table_b"}, cfg, &kv),
+                 std::runtime_error);
+  }
+  {
+    InMemoryKV kv;
+    AdaGrad adagrad(0.01f, 1e-8f);
+    EXPECT_THROW(adagrad.Init({"table_a", "table_b"}, cfg, &kv),
+                 std::runtime_error);
+  }
+  {
+    InMemoryKV kv;
+    RowWiseAdaGrad rowwise(0.01f, 1e-8f);
+    EXPECT_THROW(rowwise.Init({"table_a", "table_b"}, cfg, &kv),
+                 std::runtime_error);
+  }
 }
 
 } // namespace

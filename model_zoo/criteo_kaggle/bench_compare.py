@@ -234,7 +234,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--ssh-user", default="root")
     parser.add_argument("--ssh-port", type=int, default=22222)
-    parser.add_argument("--ssh-pass", default="1234", help="SSH 密码；空字符串则用密钥/agent")
+    parser.add_argument("--ssh-pass", default="", help="SSH 密码；空字符串则用密钥/agent")
     parser.add_argument("--ps-port", type=int, default=15000)
     parser.add_argument("--master-port", type=int, default=29500)
     parser.add_argument("--data-dir", default=str(CRITEO_DIR / "processed"))
