@@ -27,23 +27,31 @@ namespace gpu_cache {
 
 template <typename key_type>
 class static_table {
- public:
+public:
   // Ctor
-  static_table(const size_t table_size, const size_t embedding_vec_size,
+  static_table(const size_t table_size,
+               const size_t embedding_vec_size,
                const float default_value = 0);
 
   // Dtor
   ~static_table(){};
 
   // Query API, i.e. A single read from the cache
-  void Query(const key_type* d_keys, const size_t len, float* d_values, cudaStream_t stream);
+  void Query(const key_type* d_keys,
+             const size_t len,
+             float* d_values,
+             cudaStream_t stream);
 
-  // Replace API, i.e. Follow the Query API to update the content of the cache to Most Recent
-  void Init(const key_type* d_keys, const size_t len, const float* d_values, cudaStream_t stream);
+  // Replace API, i.e. Follow the Query API to update the content of the cache
+  // to Most Recent
+  void Init(const key_type* d_keys,
+            const size_t len,
+            const float* d_values,
+            cudaStream_t stream);
 
   void Clear(cudaStream_t stream);
 
- private:
+private:
   StaticHashTable<key_type, float> static_hash_table_;
   // Embedding vector size
   size_t embedding_vec_size_;
@@ -51,4 +59,4 @@ class static_table {
   float default_value_;
 };
 
-}  // namespace gpu_cache
+} // namespace gpu_cache

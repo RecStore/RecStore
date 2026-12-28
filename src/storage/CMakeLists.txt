@@ -18,3 +18,5 @@ endif()
 
 # 保持最后
 add_subdirectory(kv_engine)
+
+add_subdirectory(embedding_table)

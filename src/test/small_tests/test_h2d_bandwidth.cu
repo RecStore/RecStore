@@ -6,7 +6,7 @@
 
 int main() {
   int64_t start = 1 * 1024;
-  int64_t end = 128 * 1024 * 1024;
+  int64_t end   = 128 * 1024 * 1024;
 
   float* hostData;
   cudaMallocHost((void**)&hostData, end, cudaHostAllocDefault);

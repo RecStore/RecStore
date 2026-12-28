@@ -104,11 +104,10 @@ TEST_F(GpuCacheCore, TombstoneProbeDoesNotDuplicateResidentKey) {
   Buffer<bool> mask(1);
   spilled_key[0] = 66;
   for (int j = 0; j < 4; ++j) {
-    spilled_value[j] = static_cast<float>(j);
+    spilled_value[j]   = static_cast<float>(j);
     refreshed_value[j] = 42.0f + static_cast<float>(j);
   }
-  cache::FillGpuCache(
-      spilled_key.data, 1, spilled_value.data, 4, context);
+  cache::FillGpuCache(spilled_key.data, 1, spilled_value.data, 4, context);
   Check(cudaStreamSynchronize(first));
 
   // Tombstone slot 0 of slab 0.
@@ -117,10 +116,8 @@ TEST_F(GpuCacheCore, TombstoneProbeDoesNotDuplicateResidentKey) {
   cache::InvalidateGpuCache(tombstoned_key.data, 1, context);
   Check(cudaStreamSynchronize(first));
 
-  cache::FillGpuCache(
-      spilled_key.data, 1, refreshed_value.data, 4, context);
-  cache::UpdateGpuCache(
-      spilled_key.data, 1, refreshed_value.data, 4, context);
+  cache::FillGpuCache(spilled_key.data, 1, refreshed_value.data, 4, context);
+  cache::UpdateGpuCache(spilled_key.data, 1, refreshed_value.data, 4, context);
   cache::LookupGpuCacheAssumingHits(
       spilled_key.data, 1, 4, output.data, mask.data, context);
   Check(cudaStreamSynchronize(first));
@@ -135,8 +132,8 @@ TEST_F(GpuCacheCore, TombstoneProbeDoesNotDuplicateResidentKey) {
 }
 
 TEST_F(GpuCacheCore, RejectsInvalidConstructorArguments) {
-  using Cache =
-      gpu_cache::gpu_cache<int64_t, uint64_t, std::numeric_limits<int64_t>::max(), 2, 32>;
+  using Cache = gpu_cache::
+      gpu_cache<int64_t, uint64_t, std::numeric_limits<int64_t>::max(), 2, 32>;
   EXPECT_THROW(Cache(0, 4), std::invalid_argument);
   EXPECT_THROW(Cache(1, 0), std::invalid_argument);
 }
@@ -229,8 +226,8 @@ TEST_F(GpuCacheCore, BypassKeepsResidencyAndReprobes) {
   io.usable       = true;
   io.query        = [&] { return ++queries, missing; };
   io.read_missing = io.fill = io.scatter = [] {};
-  io.read_all     = [&] { ++reads_all; };
-  io.clear        = [&] { ++clears; };
+  io.read_all                            = [&] { ++reads_all; };
+  io.clear                               = [&] { ++clears; };
   g_cache_aware_op.SetBypassEnabled(true);
   g_cache_aware_op.Reset();
 

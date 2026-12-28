@@ -28,7 +28,9 @@ namespace {
 // sticky error keeps it from being attributed to a later, unrelated call.
 inline void CheckTeardown(cudaError_t status, const char* what) {
   if (status != cudaSuccess) {
-    fprintf(stderr, "gpu_cache teardown: %s failed: %s\n", what,
+    fprintf(stderr,
+            "gpu_cache teardown: %s failed: %s\n",
+            what,
             cudaGetErrorString(status));
     (void)cudaGetLastError();
   }
@@ -40,33 +42,41 @@ __forceinline__ __device__ long atomicAdd(long* address, long val) {
   return (long)atomicAdd((unsigned long long*)address, (unsigned long long)val);
 }
 
-__forceinline__ __device__ long long atomicAdd(long long* address, long long val) {
-  return (long long)atomicAdd((unsigned long long*)address, (unsigned long long)val);
+__forceinline__ __device__ long long
+atomicAdd(long long* address, long long val) {
+  return (long long)atomicAdd(
+      (unsigned long long*)address, (unsigned long long)val);
 }
 
-__forceinline__ __device__ unsigned long atomicAdd(unsigned long* address, unsigned long val) {
-  return (unsigned long)atomicAdd((unsigned long long*)address, (unsigned long long)val);
+__forceinline__ __device__ unsigned long
+atomicAdd(unsigned long* address, unsigned long val) {
+  return (unsigned long)atomicAdd(
+      (unsigned long long*)address, (unsigned long long)val);
 }
 
 namespace gpu_cache {
 
 #ifdef LIBCUDACXX_VERSION
 template <int warp_size>
-__forceinline__ __device__ void warp_tile_copy(const size_t lane_idx,
-                                               const size_t emb_vec_size_in_float, float* d_dst,
-                                               const float* d_src) {
-#pragma unroll
+__forceinline__ __device__ void
+warp_tile_copy(const size_t lane_idx,
+               const size_t emb_vec_size_in_float,
+               float* d_dst,
+               const float* d_src) {
+#  pragma unroll
   for (size_t i = lane_idx; i < emb_vec_size_in_float; i += warp_size) {
     d_dst[i] = d_src[i];
   }
 }
 #else
 template <int warp_size>
-__forceinline__ __device__ void warp_tile_copy(const size_t lane_idx,
-                                               const size_t emb_vec_size_in_float,
-                                               volatile float* d_dst, volatile float* d_src) {
+__forceinline__ __device__ void
+warp_tile_copy(const size_t lane_idx,
+               const size_t emb_vec_size_in_float,
+               volatile float* d_dst,
+               volatile float* d_src) {
 
-#pragma unroll
+#  pragma unroll
   for (size_t i = lane_idx; i < emb_vec_size_in_float; i += warp_size) {
     d_dst[i] = d_src[i];
   }
@@ -78,22 +88,26 @@ __forceinline__ __device__ void warp_tile_copy(const size_t lane_idx,
 // missing keys are silently skipped (no insert, no error, no sync).
 #ifdef LIBCUDACXX_VERSION
 template <int warp_size>
-__forceinline__ __device__ void warp_tile_sgd_axpy(const size_t lane_idx,
-                                                   const size_t emb_vec_size_in_float,
-                                                   float* d_dst, const float* d_src,
-                                                   const float lr) {
-#pragma unroll
+__forceinline__ __device__ void warp_tile_sgd_axpy(
+    const size_t lane_idx,
+    const size_t emb_vec_size_in_float,
+    float* d_dst,
+    const float* d_src,
+    const float lr) {
+#  pragma unroll
   for (size_t i = lane_idx; i < emb_vec_size_in_float; i += warp_size) {
     d_dst[i] = d_dst[i] - lr * d_src[i];
   }
 }
 #else
 template <int warp_size>
-__forceinline__ __device__ void warp_tile_sgd_axpy(const size_t lane_idx,
-                                                   const size_t emb_vec_size_in_float,
-                                                   volatile float* d_dst, const float* d_src,
-                                                   const float lr) {
-#pragma unroll
+__forceinline__ __device__ void warp_tile_sgd_axpy(
+    const size_t lane_idx,
+    const size_t emb_vec_size_in_float,
+    volatile float* d_dst,
+    const float* d_src,
+    const float lr) {
+#  pragma unroll
   for (size_t i = lane_idx; i < emb_vec_size_in_float; i += warp_size) {
     d_dst[i] = d_dst[i] - lr * d_src[i];
   }
@@ -102,24 +116,27 @@ __forceinline__ __device__ void warp_tile_sgd_axpy(const size_t lane_idx,
 
 #ifdef LIBCUDACXX_VERSION
 // Will be called by multiple thread_block_tile((sub-)warp) on the same mutex
-// Expect only one thread_block_tile return to execute critical section at any time
+// Expect only one thread_block_tile return to execute critical section at any
+// time
 template <typename mutex, int warp_size>
-__forceinline__ __device__ void warp_lock_mutex(const cg::thread_block_tile<warp_size>& warp_tile,
-                                                mutex& set_mutex) {
+__forceinline__ __device__ void warp_lock_mutex(
+    const cg::thread_block_tile<warp_size>& warp_tile, mutex& set_mutex) {
   // The first thread of this (sub-)warp to acquire the lock
   if (warp_tile.thread_rank() == 0) {
     set_mutex.acquire();
   }
-  warp_tile.sync();  // Synchronize the threads in the (sub-)warp. Execution barrier + memory fence
+  warp_tile.sync(); // Synchronize the threads in the (sub-)warp. Execution
+                    // barrier + memory fence
 }
 
-// The (sub-)warp holding the mutex will unlock the mutex after finishing the critical section on a
-// set Expect any following (sub-)warp that acquire the mutex can see its modification done in the
-// critical section
+// The (sub-)warp holding the mutex will unlock the mutex after finishing the
+// critical section on a set Expect any following (sub-)warp that acquire the
+// mutex can see its modification done in the critical section
 template <typename mutex, int warp_size>
-__forceinline__ __device__ void warp_unlock_mutex(const cg::thread_block_tile<warp_size>& warp_tile,
-                                                  mutex& set_mutex) {
-  warp_tile.sync();  // Synchronize the threads in the (sub-)warp. Execution barrier + memory fence
+__forceinline__ __device__ void warp_unlock_mutex(
+    const cg::thread_block_tile<warp_size>& warp_tile, mutex& set_mutex) {
+  warp_tile.sync(); // Synchronize the threads in the (sub-)warp. Execution
+                    // barrier + memory fence
   // The first thread of this (sub-)warp to release the lock
   if (warp_tile.thread_rank() == 0) {
     set_mutex.release();
@@ -127,27 +144,32 @@ __forceinline__ __device__ void warp_unlock_mutex(const cg::thread_block_tile<wa
 }
 #else
 // Will be called by multiple thread_block_tile((sub-)warp) on the same mutex
-// Expect only one thread_block_tile return to execute critical section at any time
+// Expect only one thread_block_tile return to execute critical section at any
+// time
 template <int warp_size>
-__forceinline__ __device__ void warp_lock_mutex(const cg::thread_block_tile<warp_size>& warp_tile,
-                                                volatile int& set_mutex) {
+__forceinline__ __device__ void
+warp_lock_mutex(const cg::thread_block_tile<warp_size>& warp_tile,
+                volatile int& set_mutex) {
   // The first thread of this (sub-)warp to acquire the lock
   if (warp_tile.thread_rank() == 0) {
     while (0 == atomicCAS((int*)&set_mutex, 1, 0))
       ;
   }
   __threadfence();
-  warp_tile.sync();  // Synchronize the threads in the (sub-)warp. Execution barrier + memory fence
+  warp_tile.sync(); // Synchronize the threads in the (sub-)warp. Execution
+                    // barrier + memory fence
 }
 
-// The (sub-)warp holding the mutex will unlock the mutex after finishing the critical section on a
-// set Expect any following (sub-)warp that acquire the mutex can see its modification done in the
-// critical section
+// The (sub-)warp holding the mutex will unlock the mutex after finishing the
+// critical section on a set Expect any following (sub-)warp that acquire the
+// mutex can see its modification done in the critical section
 template <int warp_size>
-__forceinline__ __device__ void warp_unlock_mutex(const cg::thread_block_tile<warp_size>& warp_tile,
-                                                  volatile int& set_mutex) {
+__forceinline__ __device__ void
+warp_unlock_mutex(const cg::thread_block_tile<warp_size>& warp_tile,
+                  volatile int& set_mutex) {
   __threadfence();
-  warp_tile.sync();  // Synchronize the threads in the (sub-)warp. Execution barrier + memory fence
+  warp_tile.sync(); // Synchronize the threads in the (sub-)warp. Execution
+                    // barrier + memory fence
   // The first thread of this (sub-)warp to release the lock
   if (warp_tile.thread_rank() == 0) {
     atomicExch((int*)&set_mutex, 1);
@@ -159,13 +181,16 @@ __forceinline__ __device__ void warp_unlock_mutex(const cg::thread_block_tile<wa
 // The slot with min slot_counter is the LR slot.
 template <typename ref_counter_type, int warp_size>
 __forceinline__ __device__ void warp_min_reduction(
-    const cg::thread_block_tile<warp_size>& warp_tile, ref_counter_type& min_slot_counter_val,
-    size_t& slab_distance, size_t& slot_distance) {
+    const cg::thread_block_tile<warp_size>& warp_tile,
+    ref_counter_type& min_slot_counter_val,
+    size_t& slab_distance,
+    size_t& slot_distance) {
   const size_t lane_idx = warp_tile.thread_rank();
-  slot_distance = lane_idx;
+  slot_distance         = lane_idx;
 
   for (size_t i = (warp_tile.size() >> 1); i > 0; i = i >> 1) {
-    ref_counter_type input_slot_counter_val = warp_tile.shfl_xor(min_slot_counter_val, (int)i);
+    ref_counter_type input_slot_counter_val =
+        warp_tile.shfl_xor(min_slot_counter_val, (int)i);
     size_t input_slab_distance = warp_tile.shfl_xor(slab_distance, (int)i);
     size_t input_slot_distance = warp_tile.shfl_xor(slot_distance, (int)i);
 
@@ -180,8 +205,8 @@ __forceinline__ __device__ void warp_min_reduction(
       }
     } else if (input_slot_counter_val < min_slot_counter_val) {
       min_slot_counter_val = input_slot_counter_val;
-      slab_distance = input_slab_distance;
-      slot_distance = input_slot_distance;
+      slab_distance        = input_slab_distance;
+      slot_distance        = input_slot_distance;
     }
   }
 }
@@ -191,18 +216,25 @@ __forceinline__ __device__ void warp_min_reduction(
 #ifdef LIBCUDACXX_VERSION
 // Kernel to initialize the GPU cache
 // Init every entry of the cache with <unused_key, value> pair
-template <typename slabset, typename ref_counter_type, typename atomic_ref_counter_type,
-          typename key_type, typename mutex>
-__global__ void init_cache(slabset* keys, ref_counter_type* slot_counter,
-                           atomic_ref_counter_type* global_counter, const size_t num_slot,
-                           const key_type empty_key, mutex* set_mutex,
-                           const size_t capacity_in_set) {
+template <typename slabset,
+          typename ref_counter_type,
+          typename atomic_ref_counter_type,
+          typename key_type,
+          typename mutex>
+__global__ void init_cache(
+    slabset* keys,
+    ref_counter_type* slot_counter,
+    atomic_ref_counter_type* global_counter,
+    const size_t num_slot,
+    const key_type empty_key,
+    mutex* set_mutex,
+    const size_t capacity_in_set) {
   const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < num_slot) {
     // Set the key of this slot to unused key
     // Flatten the cache
     key_type* key_slot = (key_type*)keys;
-    key_slot[idx] = empty_key;
+    key_slot[idx]      = empty_key;
 
     // Clear the counter for this slot
     slot_counter[idx] = 0;
@@ -219,7 +251,8 @@ __global__ void init_cache(slabset* keys, ref_counter_type* slot_counter,
 }
 
 template <typename atomic_ref_counter_type, typename mutex>
-__global__ void destruct_kernel(atomic_ref_counter_type* global_counter, mutex* set_mutex,
+__global__ void destruct_kernel(atomic_ref_counter_type* global_counter,
+                                mutex* set_mutex,
                                 const size_t capacity_in_set) {
   const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   // First CUDA thread destruct the global_counter
@@ -235,15 +268,20 @@ __global__ void destruct_kernel(atomic_ref_counter_type* global_counter, mutex* 
 // Kernel to initialize the GPU cache
 // Init every entry of the cache with <unused_key, value> pair
 template <typename slabset, typename ref_counter_type, typename key_type>
-__global__ void init_cache(slabset* keys, ref_counter_type* slot_counter,
-                           ref_counter_type* global_counter, const size_t num_slot,
-                           const key_type empty_key, int* set_mutex, const size_t capacity_in_set) {
+__global__ void init_cache(
+    slabset* keys,
+    ref_counter_type* slot_counter,
+    ref_counter_type* global_counter,
+    const size_t num_slot,
+    const key_type empty_key,
+    int* set_mutex,
+    const size_t capacity_in_set) {
   const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < num_slot) {
     // Set the key of this slot to unused key
     // Flatten the cache
     key_type* key_slot = (key_type*)keys;
-    key_slot[idx] = empty_key;
+    key_slot[idx]      = empty_key;
 
     // Clear the counter for this slot
     slot_counter[idx] = 0;
@@ -264,8 +302,8 @@ __global__ void init_cache(slabset* keys, ref_counter_type* slot_counter,
 // Resolve distance overflow issue as well
 #ifdef LIBCUDACXX_VERSION
 template <typename atomic_ref_counter_type>
-__global__ void update_kernel_overflow_ignore(atomic_ref_counter_type* global_counter,
-                                              size_t* d_missing_len) {
+__global__ void update_kernel_overflow_ignore(
+    atomic_ref_counter_type* global_counter, size_t* d_missing_len) {
   // Update global counter
   global_counter->fetch_add(1, cuda::std::memory_order_relaxed);
   *d_missing_len = 0;
@@ -296,16 +334,31 @@ __global__ void update_kernel_overflow_ignore(ref_counter_type* global_counter,
 // Given the invariant, the set is read-only here and the per-set warp lock is
 // not needed. The only write is slot_counter[found_offset], which every warp
 // fills with the same global counter value read inside this kernel.
-template <typename key_type, typename ref_counter_type, typename atomic_ref_counter_type,
-          typename slabset, typename set_hasher, typename slab_hasher, typename mutex,
-          key_type empty_key, int set_associativity, int warp_size>
-__global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_values,
-                           const size_t embedding_vec_size, uint64_t* d_missing_index,
-                           key_type* d_missing_keys, size_t* d_missing_len,
-                           const atomic_ref_counter_type* global_counter,
-                           ref_counter_type* slot_counter, const size_t capacity_in_set,
-                           const slabset* keys, const float* vals, mutex* set_mutex,
-                           const size_t task_per_warp_tile) {
+template <typename key_type,
+          typename ref_counter_type,
+          typename atomic_ref_counter_type,
+          typename slabset,
+          typename set_hasher,
+          typename slab_hasher,
+          typename mutex,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size>
+__global__ void get_kernel(
+    const key_type* d_keys,
+    const size_t len,
+    float* d_values,
+    const size_t embedding_vec_size,
+    uint64_t* d_missing_index,
+    key_type* d_missing_keys,
+    size_t* d_missing_len,
+    const atomic_ref_counter_type* global_counter,
+    ref_counter_type* slot_counter,
+    const size_t capacity_in_set,
+    const slabset* keys,
+    const float* vals,
+    mutex* set_mutex,
+    const size_t task_per_warp_tile) {
   // Lane(thread) ID within a warp_tile
   cg::thread_block_tile<warp_size> warp_tile =
       cg::tiled_partition<warp_size>(cg::this_thread_block());
@@ -330,9 +383,9 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
   bool active = false;
   if (lane_idx < task_per_warp_tile) {
     if (key_idx < len) {
-      active = true;
-      key = d_keys[key_idx];
-      src_set = set_hasher::hash(key) % capacity_in_set;
+      active   = true;
+      key      = d_keys[key_idx];
+      src_set  = set_hasher::hash(key) % capacity_in_set;
       src_slab = slab_hasher::hash(key) % set_associativity;
     }
   }
@@ -346,9 +399,9 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
     int next_lane = __ffs(active_mask) - 1;
     // Broadcast the task and the global index to all lane in the warp_tile
     key_type next_key = warp_tile.shfl(key, next_lane);
-    size_t next_idx = warp_tile.shfl(key_idx, next_lane);
-    size_t next_set = warp_tile.shfl(src_set, next_lane);
-    size_t next_slab = warp_tile.shfl(src_slab, next_lane);
+    size_t next_idx   = warp_tile.shfl(key_idx, next_lane);
+    size_t next_set   = warp_tile.shfl(src_set, next_lane);
+    size_t next_slab  = warp_tile.shfl(src_slab, next_lane);
 
     // Counter to record how many slab have been searched
     size_t counter = 0;
@@ -358,11 +411,11 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
 
     // The warp-level inner loop: finish a single task in the work queue
     while (active_mask == old_active_mask) {
-      // When all the slabs inside a slabset have been searched, mark missing task, task is
-      // completed
+      // When all the slabs inside a slabset have been searched, mark missing
+      // task, task is completed
       if (counter >= set_associativity) {
         if (lane_idx == warp_missing_counter) {
-          missing_key = next_key;
+          missing_key   = next_key;
           missing_index = next_idx;
         }
 
@@ -383,25 +436,29 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
 
       // If found, mark hit task, copy the founded data, the task is completed
       if (found_lane >= 0) {
-        size_t found_offset = (next_set * set_associativity + next_slab) * warp_size + found_lane;
+        size_t found_offset =
+            (next_set * set_associativity + next_slab) * warp_size + found_lane;
         if (lane_idx == (size_t)next_lane) {
-          slot_counter[found_offset] = global_counter->load(cuda::std::memory_order_relaxed);
+          slot_counter[found_offset] =
+              global_counter->load(cuda::std::memory_order_relaxed);
           active = false;
         }
 
-        warp_tile_copy<warp_size>(lane_idx, embedding_vec_size,
-                                  d_values + next_idx * embedding_vec_size,
-                                  vals + found_offset * embedding_vec_size);
+        warp_tile_copy<warp_size>(
+            lane_idx,
+            embedding_vec_size,
+            d_values + next_idx * embedding_vec_size,
+            vals + found_offset * embedding_vec_size);
 
         active_mask = warp_tile.ballot(active);
         break;
       }
 
-      // Compare the slab data with empty key, if found empty key, mark missing task, task is
-      // completed
+      // Compare the slab data with empty key, if found empty key, mark missing
+      // task, task is completed
       if (warp_tile.ballot(read_key == empty_key) != 0) {
         if (lane_idx == warp_missing_counter) {
-          missing_key = next_key;
+          missing_key   = next_key;
           missing_index = next_idx;
         }
 
@@ -414,14 +471,16 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
         break;
       }
 
-      // Not found in this slab, the task is not completed, goto searching next slab
+      // Not found in this slab, the task is not completed, goto searching next
+      // slab
       counter++;
       next_slab = (next_slab + 1) % set_associativity;
     }
   }
 
   // After warp_tile complete the working queue, save the result for output
-  // First thread of the warp_tile accumulate the missing length to global variable
+  // First thread of the warp_tile accumulate the missing length to global
+  // variable
   size_t warp_position;
   if (lane_idx == 0) {
     warp_position = atomicAdd(d_missing_len, (size_t)warp_missing_counter);
@@ -429,7 +488,7 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
   warp_position = warp_tile.shfl(warp_position, 0);
 
   if (lane_idx < warp_missing_counter) {
-    d_missing_keys[warp_position + lane_idx] = missing_key;
+    d_missing_keys[warp_position + lane_idx]  = missing_key;
     d_missing_index[warp_position + lane_idx] = missing_index;
   }
 }
@@ -449,15 +508,29 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
 // Given the invariant, the set is read-only here and the per-set warp lock is
 // not needed. The only write is slot_counter[found_offset], which every warp
 // fills with the same global counter value read inside this kernel.
-template <typename key_type, typename ref_counter_type, typename slabset, typename set_hasher,
-          typename slab_hasher, key_type empty_key, int set_associativity, int warp_size>
-__global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_values,
-                           const size_t embedding_vec_size, uint64_t* d_missing_index,
-                           key_type* d_missing_keys, size_t* d_missing_len,
-                           ref_counter_type* global_counter,
-                           volatile ref_counter_type* slot_counter, const size_t capacity_in_set,
-                           volatile slabset* keys, volatile float* vals, volatile int* set_mutex,
-                           const size_t task_per_warp_tile) {
+template <typename key_type,
+          typename ref_counter_type,
+          typename slabset,
+          typename set_hasher,
+          typename slab_hasher,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size>
+__global__ void get_kernel(
+    const key_type* d_keys,
+    const size_t len,
+    float* d_values,
+    const size_t embedding_vec_size,
+    uint64_t* d_missing_index,
+    key_type* d_missing_keys,
+    size_t* d_missing_len,
+    ref_counter_type* global_counter,
+    volatile ref_counter_type* slot_counter,
+    const size_t capacity_in_set,
+    volatile slabset* keys,
+    volatile float* vals,
+    volatile int* set_mutex,
+    const size_t task_per_warp_tile) {
   // Lane(thread) ID within a warp_tile
   cg::thread_block_tile<warp_size> warp_tile =
       cg::tiled_partition<warp_size>(cg::this_thread_block());
@@ -482,9 +555,9 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
   bool active = false;
   if (lane_idx < task_per_warp_tile) {
     if (key_idx < len) {
-      active = true;
-      key = d_keys[key_idx];
-      src_set = set_hasher::hash(key) % capacity_in_set;
+      active   = true;
+      key      = d_keys[key_idx];
+      src_set  = set_hasher::hash(key) % capacity_in_set;
       src_slab = slab_hasher::hash(key) % set_associativity;
     }
   }
@@ -498,9 +571,9 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
     int next_lane = __ffs(active_mask) - 1;
     // Broadcast the task and the global index to all lane in the warp_tile
     key_type next_key = warp_tile.shfl(key, next_lane);
-    size_t next_idx = warp_tile.shfl(key_idx, next_lane);
-    size_t next_set = warp_tile.shfl(src_set, next_lane);
-    size_t next_slab = warp_tile.shfl(src_slab, next_lane);
+    size_t next_idx   = warp_tile.shfl(key_idx, next_lane);
+    size_t next_set   = warp_tile.shfl(src_set, next_lane);
+    size_t next_slab  = warp_tile.shfl(src_slab, next_lane);
 
     // Counter to record how many slab have been searched
     size_t counter = 0;
@@ -510,11 +583,11 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
 
     // The warp-level inner loop: finish a single task in the work queue
     while (active_mask == old_active_mask) {
-      // When all the slabs inside a slabset have been searched, mark missing task, task is
-      // completed
+      // When all the slabs inside a slabset have been searched, mark missing
+      // task, task is completed
       if (counter >= set_associativity) {
         if (lane_idx == warp_missing_counter) {
-          missing_key = next_key;
+          missing_key   = next_key;
           missing_index = next_idx;
         }
 
@@ -528,32 +601,36 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
       }
 
       // The warp_tile read out the slab
-      key_type read_key = ((volatile key_type*)(keys[next_set].set_[next_slab].slab_))[lane_idx];
+      key_type read_key = ((
+          volatile key_type*)(keys[next_set].set_[next_slab].slab_))[lane_idx];
 
       // Compare the slab data with the target key
       int found_lane = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
 
       // If found, mark hit task, copy the founded data, the task is completed
       if (found_lane >= 0) {
-        size_t found_offset = (next_set * set_associativity + next_slab) * warp_size + found_lane;
+        size_t found_offset =
+            (next_set * set_associativity + next_slab) * warp_size + found_lane;
         if (lane_idx == (size_t)next_lane) {
           slot_counter[found_offset] = atomicAdd(global_counter, 0);
-          active = false;
+          active                     = false;
         }
 
-        warp_tile_copy<warp_size>(lane_idx, embedding_vec_size,
-                                  (volatile float*)(d_values + next_idx * embedding_vec_size),
-                                  (volatile float*)(vals + found_offset * embedding_vec_size));
+        warp_tile_copy<warp_size>(
+            lane_idx,
+            embedding_vec_size,
+            (volatile float*)(d_values + next_idx * embedding_vec_size),
+            (volatile float*)(vals + found_offset * embedding_vec_size));
 
         active_mask = warp_tile.ballot(active);
         break;
       }
 
-      // Compare the slab data with empty key, if found empty key, mark missing task, task is
-      // completed
+      // Compare the slab data with empty key, if found empty key, mark missing
+      // task, task is completed
       if (warp_tile.ballot(read_key == empty_key) != 0) {
         if (lane_idx == warp_missing_counter) {
-          missing_key = next_key;
+          missing_key   = next_key;
           missing_index = next_idx;
         }
 
@@ -566,14 +643,16 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
         break;
       }
 
-      // Not found in this slab, the task is not completed, goto searching next slab
+      // Not found in this slab, the task is not completed, goto searching next
+      // slab
       counter++;
       next_slab = (next_slab + 1) % set_associativity;
     }
   }
 
   // After warp_tile complete the working queue, save the result for output
-  // First thread of the warp_tile accumulate the missing length to global variable
+  // First thread of the warp_tile accumulate the missing length to global
+  // variable
   size_t warp_position;
   if (lane_idx == 0) {
     warp_position = atomicAdd(d_missing_len, (size_t)warp_missing_counter);
@@ -581,7 +660,7 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
   warp_position = warp_tile.shfl(warp_position, 0);
 
   if (lane_idx < warp_missing_counter) {
-    d_missing_keys[warp_position + lane_idx] = missing_key;
+    d_missing_keys[warp_position + lane_idx]  = missing_key;
     d_missing_index[warp_position + lane_idx] = missing_index;
   }
 }
@@ -590,53 +669,61 @@ __global__ void get_kernel(const key_type* d_keys, const size_t len, float* d_va
 // Read-only hit-only lookup. The caller guarantees all keys are resident, so
 // this path omits slab locks, LRU updates, and missing-key bookkeeping.
 #ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename slabset, typename set_hasher,
-          typename slab_hasher, key_type empty_key, int set_associativity,
+template <typename key_type,
+          typename slabset,
+          typename set_hasher,
+          typename slab_hasher,
+          key_type empty_key,
+          int set_associativity,
           int warp_size>
 __global__ void get_assuming_hits_kernel(
-    const key_type* d_keys, const size_t len, float* d_values, bool* d_miss,
-    const size_t embedding_vec_size, const size_t capacity_in_set,
-    const slabset* keys, const float* vals, const size_t task_per_warp_tile) {
+    const key_type* d_keys,
+    const size_t len,
+    float* d_values,
+    bool* d_miss,
+    const size_t embedding_vec_size,
+    const size_t capacity_in_set,
+    const slabset* keys,
+    const float* vals,
+    const size_t task_per_warp_tile) {
   cg::thread_block_tile<warp_size> warp_tile =
       cg::tiled_partition<warp_size>(cg::this_thread_block());
   const size_t lane_idx = warp_tile.thread_rank();
   const size_t warp_tile_global_idx =
       (blockIdx.x * (blockDim.x / warp_size)) + warp_tile.meta_group_rank();
-  const size_t key_idx =
-      (warp_tile_global_idx * task_per_warp_tile) + lane_idx;
-  key_type key = empty_key;
-  size_t set = 0;
-  size_t slab = 0;
-  bool active = false;
+  const size_t key_idx = (warp_tile_global_idx * task_per_warp_tile) + lane_idx;
+  key_type key         = empty_key;
+  size_t set           = 0;
+  size_t slab          = 0;
+  bool active          = false;
   if (lane_idx < task_per_warp_tile && key_idx < len) {
     active = true;
     if (d_miss != nullptr) {
       d_miss[key_idx] = false;
     }
-    key = d_keys[key_idx];
-    set = set_hasher::hash(key) % capacity_in_set;
+    key  = d_keys[key_idx];
+    set  = set_hasher::hash(key) % capacity_in_set;
     slab = slab_hasher::hash(key) % set_associativity;
   }
 
   unsigned active_mask = warp_tile.ballot(active);
   while (active_mask != 0) {
-    const int next_lane = __ffs(active_mask) - 1;
+    const int next_lane     = __ffs(active_mask) - 1;
     const key_type next_key = warp_tile.shfl(key, next_lane);
-    const size_t next_idx = warp_tile.shfl(key_idx, next_lane);
-    size_t next_set = warp_tile.shfl(set, next_lane);
-    size_t next_slab = warp_tile.shfl(slab, next_lane);
+    const size_t next_idx   = warp_tile.shfl(key_idx, next_lane);
+    size_t next_set         = warp_tile.shfl(set, next_lane);
+    size_t next_slab        = warp_tile.shfl(slab, next_lane);
 
     size_t counter = 0;
     for (; counter < set_associativity; ++counter) {
       const key_type read_key = keys[next_set].set_[next_slab].slab_[lane_idx];
-      const int found_lane =
-          __ffs(warp_tile.ballot(read_key == next_key)) - 1;
+      const int found_lane = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
       if (found_lane >= 0) {
         const size_t found_offset =
-            (next_set * set_associativity + next_slab) * warp_size +
-            found_lane;
+            (next_set * set_associativity + next_slab) * warp_size + found_lane;
         warp_tile_copy<warp_size>(
-            lane_idx, embedding_vec_size,
+            lane_idx,
+            embedding_vec_size,
             d_values + next_idx * embedding_vec_size,
             vals + found_offset * embedding_vec_size);
         if (lane_idx == static_cast<size_t>(next_lane)) {
@@ -673,55 +760,62 @@ __global__ void get_assuming_hits_kernel(
   }
 }
 #else
-template <typename key_type, typename slabset, typename set_hasher,
-          typename slab_hasher, key_type empty_key, int set_associativity,
+template <typename key_type,
+          typename slabset,
+          typename set_hasher,
+          typename slab_hasher,
+          key_type empty_key,
+          int set_associativity,
           int warp_size>
 __global__ void get_assuming_hits_kernel(
-    const key_type* d_keys, const size_t len, float* d_values, bool* d_miss,
-    const size_t embedding_vec_size, const size_t capacity_in_set,
-    const volatile slabset* keys, const volatile float* vals,
+    const key_type* d_keys,
+    const size_t len,
+    float* d_values,
+    bool* d_miss,
+    const size_t embedding_vec_size,
+    const size_t capacity_in_set,
+    const volatile slabset* keys,
+    const volatile float* vals,
     const size_t task_per_warp_tile) {
   cg::thread_block_tile<warp_size> warp_tile =
       cg::tiled_partition<warp_size>(cg::this_thread_block());
   const size_t lane_idx = warp_tile.thread_rank();
   const size_t warp_tile_global_idx =
       (blockIdx.x * (blockDim.x / warp_size)) + warp_tile.meta_group_rank();
-  const size_t key_idx =
-      (warp_tile_global_idx * task_per_warp_tile) + lane_idx;
-  key_type key = empty_key;
-  size_t set = 0;
-  size_t slab = 0;
-  bool active = false;
+  const size_t key_idx = (warp_tile_global_idx * task_per_warp_tile) + lane_idx;
+  key_type key         = empty_key;
+  size_t set           = 0;
+  size_t slab          = 0;
+  bool active          = false;
   if (lane_idx < task_per_warp_tile && key_idx < len) {
     active = true;
     if (d_miss != nullptr) {
       d_miss[key_idx] = false;
     }
-    key = d_keys[key_idx];
-    set = set_hasher::hash(key) % capacity_in_set;
+    key  = d_keys[key_idx];
+    set  = set_hasher::hash(key) % capacity_in_set;
     slab = slab_hasher::hash(key) % set_associativity;
   }
 
   unsigned active_mask = warp_tile.ballot(active);
   while (active_mask != 0) {
-    const int next_lane = __ffs(active_mask) - 1;
+    const int next_lane     = __ffs(active_mask) - 1;
     const key_type next_key = warp_tile.shfl(key, next_lane);
-    const size_t next_idx = warp_tile.shfl(key_idx, next_lane);
-    size_t next_set = warp_tile.shfl(set, next_lane);
-    size_t next_slab = warp_tile.shfl(slab, next_lane);
+    const size_t next_idx   = warp_tile.shfl(key_idx, next_lane);
+    size_t next_set         = warp_tile.shfl(set, next_lane);
+    size_t next_slab        = warp_tile.shfl(slab, next_lane);
 
     size_t counter = 0;
     for (; counter < set_associativity; ++counter) {
-      const key_type read_key =
-          ((volatile key_type*)(keys[next_set].set_[next_slab].slab_))[lane_idx];
-      const int found_lane =
-          __ffs(warp_tile.ballot(read_key == next_key)) - 1;
+      const key_type read_key = ((
+          volatile key_type*)(keys[next_set].set_[next_slab].slab_))[lane_idx];
+      const int found_lane = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
       if (found_lane >= 0) {
         const size_t found_offset =
-            (next_set * set_associativity + next_slab) * warp_size +
-            found_lane;
+            (next_set * set_associativity + next_slab) * warp_size + found_lane;
         warp_tile_copy<warp_size>(
-            lane_idx, embedding_vec_size,
+            lane_idx,
+            embedding_vec_size,
             (volatile float*)(d_values + next_idx * embedding_vec_size),
             (volatile float*)(vals + found_offset * embedding_vec_size));
         if (lane_idx == static_cast<size_t>(next_lane)) {
@@ -760,48 +854,54 @@ __global__ void get_assuming_hits_kernel(
 #ifdef LIBCUDACXX_VERSION
 // Read-only membership test. It is used to validate a controller's residency
 // mirror before taking the lock-free GetAssumingHits fast path.
-template <typename key_type, typename slabset, typename set_hasher,
-          typename slab_hasher, key_type empty_key, int set_associativity,
+template <typename key_type,
+          typename slabset,
+          typename set_hasher,
+          typename slab_hasher,
+          key_type empty_key,
+          int set_associativity,
           int warp_size>
-__global__ void contains_kernel(const key_type* d_keys, const size_t len,
-                                bool* d_success, const size_t capacity_in_set,
-                                const slabset* keys, const size_t task_per_warp_tile) {
+__global__ void contains_kernel(
+    const key_type* d_keys,
+    const size_t len,
+    bool* d_success,
+    const size_t capacity_in_set,
+    const slabset* keys,
+    const size_t task_per_warp_tile) {
   cg::thread_block_tile<warp_size> warp_tile =
       cg::tiled_partition<warp_size>(cg::this_thread_block());
   const size_t lane_idx = warp_tile.thread_rank();
   const size_t warp_tile_global_idx =
       (blockIdx.x * (blockDim.x / warp_size)) + warp_tile.meta_group_rank();
-  const size_t key_idx =
-      (warp_tile_global_idx * task_per_warp_tile) + lane_idx;
-  key_type key = empty_key;
-  size_t set = 0;
-  size_t slab = 0;
-  bool active = false;
+  const size_t key_idx = (warp_tile_global_idx * task_per_warp_tile) + lane_idx;
+  key_type key         = empty_key;
+  size_t set           = 0;
+  size_t slab          = 0;
+  bool active          = false;
   if (lane_idx < task_per_warp_tile && key_idx < len) {
-    active = true;
+    active             = true;
     d_success[key_idx] = false;
-    key = d_keys[key_idx];
-    set = set_hasher::hash(key) % capacity_in_set;
-    slab = slab_hasher::hash(key) % set_associativity;
+    key                = d_keys[key_idx];
+    set                = set_hasher::hash(key) % capacity_in_set;
+    slab               = slab_hasher::hash(key) % set_associativity;
   }
 
   unsigned active_mask = warp_tile.ballot(active);
   while (active_mask != 0) {
-    const int next_lane = __ffs(active_mask) - 1;
+    const int next_lane     = __ffs(active_mask) - 1;
     const key_type next_key = warp_tile.shfl(key, next_lane);
-    const size_t next_idx = warp_tile.shfl(key_idx, next_lane);
-    size_t next_set = warp_tile.shfl(set, next_lane);
-    size_t next_slab = warp_tile.shfl(slab, next_lane);
+    const size_t next_idx   = warp_tile.shfl(key_idx, next_lane);
+    size_t next_set         = warp_tile.shfl(set, next_lane);
+    size_t next_slab        = warp_tile.shfl(slab, next_lane);
 
     size_t counter = 0;
     for (; counter < set_associativity; ++counter) {
       const key_type read_key = keys[next_set].set_[next_slab].slab_[lane_idx];
-      const int found_lane =
-          __ffs(warp_tile.ballot(read_key == next_key)) - 1;
+      const int found_lane = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
       if (found_lane >= 0) {
         if (lane_idx == static_cast<size_t>(next_lane)) {
           d_success[next_idx] = true;
-          active = false;
+          active              = false;
         }
         active_mask = warp_tile.ballot(active);
         break;
@@ -827,50 +927,55 @@ __global__ void contains_kernel(const key_type* d_keys, const size_t len,
   }
 }
 #else
-template <typename key_type, typename slabset, typename set_hasher,
-          typename slab_hasher, key_type empty_key, int set_associativity,
+template <typename key_type,
+          typename slabset,
+          typename set_hasher,
+          typename slab_hasher,
+          key_type empty_key,
+          int set_associativity,
           int warp_size>
-__global__ void contains_kernel(const key_type* d_keys, const size_t len,
-                                bool* d_success, const size_t capacity_in_set,
-                                const volatile slabset* keys,
-                                const size_t task_per_warp_tile) {
+__global__ void contains_kernel(
+    const key_type* d_keys,
+    const size_t len,
+    bool* d_success,
+    const size_t capacity_in_set,
+    const volatile slabset* keys,
+    const size_t task_per_warp_tile) {
   cg::thread_block_tile<warp_size> warp_tile =
       cg::tiled_partition<warp_size>(cg::this_thread_block());
   const size_t lane_idx = warp_tile.thread_rank();
   const size_t warp_tile_global_idx =
       (blockIdx.x * (blockDim.x / warp_size)) + warp_tile.meta_group_rank();
-  const size_t key_idx =
-      (warp_tile_global_idx * task_per_warp_tile) + lane_idx;
-  key_type key = empty_key;
-  size_t set = 0;
-  size_t slab = 0;
-  bool active = false;
+  const size_t key_idx = (warp_tile_global_idx * task_per_warp_tile) + lane_idx;
+  key_type key         = empty_key;
+  size_t set           = 0;
+  size_t slab          = 0;
+  bool active          = false;
   if (lane_idx < task_per_warp_tile && key_idx < len) {
-    active = true;
+    active             = true;
     d_success[key_idx] = false;
-    key = d_keys[key_idx];
-    set = set_hasher::hash(key) % capacity_in_set;
-    slab = slab_hasher::hash(key) % set_associativity;
+    key                = d_keys[key_idx];
+    set                = set_hasher::hash(key) % capacity_in_set;
+    slab               = slab_hasher::hash(key) % set_associativity;
   }
 
   unsigned active_mask = warp_tile.ballot(active);
   while (active_mask != 0) {
-    const int next_lane = __ffs(active_mask) - 1;
+    const int next_lane     = __ffs(active_mask) - 1;
     const key_type next_key = warp_tile.shfl(key, next_lane);
-    const size_t next_idx = warp_tile.shfl(key_idx, next_lane);
-    size_t next_set = warp_tile.shfl(set, next_lane);
-    size_t next_slab = warp_tile.shfl(slab, next_lane);
+    const size_t next_idx   = warp_tile.shfl(key_idx, next_lane);
+    size_t next_set         = warp_tile.shfl(set, next_lane);
+    size_t next_slab        = warp_tile.shfl(slab, next_lane);
 
     size_t counter = 0;
     for (; counter < set_associativity; ++counter) {
-      const key_type read_key =
-          ((volatile key_type*)(keys[next_set].set_[next_slab].slab_))[lane_idx];
-      const int found_lane =
-          __ffs(warp_tile.ballot(read_key == next_key)) - 1;
+      const key_type read_key = ((
+          volatile key_type*)(keys[next_set].set_[next_slab].slab_))[lane_idx];
+      const int found_lane = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
       if (found_lane >= 0) {
         if (lane_idx == static_cast<size_t>(next_lane)) {
           d_success[next_idx] = true;
-          active = false;
+          active              = false;
         }
         active_mask = warp_tile.ballot(active);
         break;
@@ -898,24 +1003,40 @@ __global__ void contains_kernel(const key_type* d_keys, const size_t len,
 
 template <typename key_type, key_type empty_key>
 struct deleted_key {
-  static constexpr key_type value = static_cast<key_type>(empty_key - static_cast<key_type>(1));
+  static constexpr key_type value =
+      static_cast<key_type>(empty_key - static_cast<key_type>(1));
 };
 
 #ifdef LIBCUDACXX_VERSION
 // Kernel to insert or replace the <k,v> pairs into the cache
-template <typename key_type, typename slabset, typename ref_counter_type, typename mutex,
-          typename atomic_ref_counter_type, typename set_hasher, typename slab_hasher,
-          key_type empty_key, key_type deleted_key, int set_associativity, int warp_size,
-          ref_counter_type max_ref_counter_type = std::numeric_limits<ref_counter_type>::max(),
+template <typename key_type,
+          typename slabset,
+          typename ref_counter_type,
+          typename mutex,
+          typename atomic_ref_counter_type,
+          typename set_hasher,
+          typename slab_hasher,
+          key_type empty_key,
+          key_type deleted_key,
+          int set_associativity,
+          int warp_size,
+          ref_counter_type max_ref_counter_type =
+              std::numeric_limits<ref_counter_type>::max(),
           size_t max_slab_distance = std::numeric_limits<size_t>::max()>
-__global__ void insert_replace_kernel(const key_type* d_keys, const float* d_values,
-                                      const size_t embedding_vec_size, const size_t len,
-                                      slabset* keys, float* vals, ref_counter_type* slot_counter,
-                                      mutex* set_mutex,
-                                      const atomic_ref_counter_type* global_counter,
-                                      const size_t capacity_in_set,
-                                      const size_t task_per_warp_tile, const bool no_evict,
-                                      bool* d_success) {
+__global__ void insert_replace_kernel(
+    const key_type* d_keys,
+    const float* d_values,
+    const size_t embedding_vec_size,
+    const size_t len,
+    slabset* keys,
+    float* vals,
+    ref_counter_type* slot_counter,
+    mutex* set_mutex,
+    const atomic_ref_counter_type* global_counter,
+    const size_t capacity_in_set,
+    const size_t task_per_warp_tile,
+    const bool no_evict,
+    bool* d_success) {
   // Lane(thread) ID within a warp_tile
   cg::thread_block_tile<warp_size> warp_tile =
       cg::tiled_partition<warp_size>(cg::this_thread_block());
@@ -938,8 +1059,8 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
       if (d_success != nullptr) {
         d_success[key_idx] = true;
       }
-      key = d_keys[key_idx];
-      src_set = set_hasher::hash(key) % capacity_in_set;
+      key      = d_keys[key_idx];
+      src_set  = set_hasher::hash(key) % capacity_in_set;
       src_slab = slab_hasher::hash(key) % set_associativity;
     }
   }
@@ -951,11 +1072,12 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
   while (active_mask != 0) {
     // Next task in the work quere, start from lower index lane(thread)
     int next_lane = __ffs(active_mask) - 1;
-    // Broadcast the task, the global index and the src slabset and slab to all lane in a warp_tile
+    // Broadcast the task, the global index and the src slabset and slab to all
+    // lane in a warp_tile
     key_type next_key = warp_tile.shfl(key, next_lane);
-    size_t next_idx = warp_tile.shfl(key_idx, next_lane);
-    size_t next_set = warp_tile.shfl(src_set, next_lane);
-    size_t next_slab = warp_tile.shfl(src_slab, next_lane);
+    size_t next_idx   = warp_tile.shfl(key_idx, next_lane);
+    size_t next_set   = warp_tile.shfl(src_set, next_lane);
+    size_t next_slab  = warp_tile.shfl(src_slab, next_lane);
     size_t first_slab = next_slab;
 
     // Counter to record how many slab have been searched
@@ -965,7 +1087,8 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
     ref_counter_type min_slot_counter_val = max_ref_counter_type;
     // Variable to keep the slab distance for slot with min counter
     size_t slab_distance = max_slab_distance;
-    // Variable to keep the slot distance for slot with min counter within the slab
+    // Variable to keep the slot distance for slot with min counter within the
+    // slab
     size_t slot_distance;
     // First tombstone seen while probing; it may only be reused after every
     // remaining slab confirms the key is not resident.
@@ -985,15 +1108,18 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
       if (counter >= set_associativity) {
         if (have_free_slot) {
           size_t found_offset =
-              (next_set * set_associativity + free_slab) * warp_size + free_lane;
+              (next_set * set_associativity + free_slab) * warp_size +
+              free_lane;
           if (lane_idx == (size_t)next_lane) {
             keys[next_set].set_[free_slab].slab_[free_lane] = key;
             slot_counter[found_offset] =
                 global_counter->load(cuda::std::memory_order_relaxed);
           }
-          warp_tile_copy<warp_size>(lane_idx, embedding_vec_size,
-                                    vals + found_offset * embedding_vec_size,
-                                    d_values + next_idx * embedding_vec_size);
+          warp_tile_copy<warp_size>(
+              lane_idx,
+              embedding_vec_size,
+              vals + found_offset * embedding_vec_size,
+              d_values + next_idx * embedding_vec_size);
           if (lane_idx == (size_t)next_lane) {
             active = false;
           }
@@ -1003,30 +1129,34 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
         if (no_evict) {
           if (lane_idx == (size_t)next_lane) {
             d_success[next_idx] = false;
-            active = false;
+            active              = false;
           }
           active_mask = warp_tile.ballot(active);
           break;
         }
 
         // (sub)Warp all-reduction, the reduction result store in all threads
-        warp_min_reduction<ref_counter_type, warp_size>(warp_tile, min_slot_counter_val,
-                                                        slab_distance, slot_distance);
+        warp_min_reduction<ref_counter_type, warp_size>(
+            warp_tile, min_slot_counter_val, slab_distance, slot_distance);
 
         // Calculate the position of LR slot
         size_t target_slab = (first_slab + slab_distance) % set_associativity;
         size_t slot_index =
-            (next_set * set_associativity + target_slab) * warp_size + slot_distance;
+            (next_set * set_associativity + target_slab) * warp_size +
+            slot_distance;
 
         // Replace the LR slot
         if (lane_idx == (size_t)next_lane) {
           keys[next_set].set_[target_slab].slab_[slot_distance] = key;
-          slot_counter[slot_index] = global_counter->load(cuda::std::memory_order_relaxed);
+          slot_counter[slot_index] =
+              global_counter->load(cuda::std::memory_order_relaxed);
         }
 
-        warp_tile_copy<warp_size>(lane_idx, embedding_vec_size,
-                                  vals + slot_index * embedding_vec_size,
-                                  d_values + next_idx * embedding_vec_size);
+        warp_tile_copy<warp_size>(
+            lane_idx,
+            embedding_vec_size,
+            vals + slot_index * embedding_vec_size,
+            d_values + next_idx * embedding_vec_size);
 
         // Replace complete, mark this task completed
         if (lane_idx == (size_t)next_lane) {
@@ -1046,9 +1176,11 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
       // If found target key, the insertion/replace is no longer needed.
       // Refresh the slot, the task is completed
       if (found_lane >= 0) {
-        size_t found_offset = (next_set * set_associativity + next_slab) * warp_size + found_lane;
+        size_t found_offset =
+            (next_set * set_associativity + next_slab) * warp_size + found_lane;
         if (lane_idx == (size_t)next_lane) {
-          slot_counter[found_offset] = global_counter->load(cuda::std::memory_order_relaxed);
+          slot_counter[found_offset] =
+              global_counter->load(cuda::std::memory_order_relaxed);
           active = false;
         }
 
@@ -1058,8 +1190,7 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
 
       // Deleted slots are tombstones for query probing. Remember the first
       // one, but keep probing: an older slab can still hold this key.
-      const int empty_lane =
-          __ffs(warp_tile.ballot(read_key == empty_key)) - 1;
+      const int empty_lane = __ffs(warp_tile.ballot(read_key == empty_key)) - 1;
       if (!have_free_slot) {
         const int deleted_lane =
             __ffs(warp_tile.ballot(read_key == deleted_key)) - 1;
@@ -1075,16 +1206,20 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
         const size_t target_slab = have_free_slot ? free_slab : next_slab;
         const int target_lane    = have_free_slot ? free_lane : empty_lane;
         size_t found_offset =
-            (next_set * set_associativity + target_slab) * warp_size + target_lane;
+            (next_set * set_associativity + target_slab) * warp_size +
+            target_lane;
 
         if (lane_idx == (size_t)next_lane) {
           keys[next_set].set_[target_slab].slab_[target_lane] = key;
-          slot_counter[found_offset] = global_counter->load(cuda::std::memory_order_relaxed);
+          slot_counter[found_offset] =
+              global_counter->load(cuda::std::memory_order_relaxed);
         }
 
-        warp_tile_copy<warp_size>(lane_idx, embedding_vec_size,
-                                  vals + found_offset * embedding_vec_size,
-                                  d_values + next_idx * embedding_vec_size);
+        warp_tile_copy<warp_size>(
+            lane_idx,
+            embedding_vec_size,
+            vals + found_offset * embedding_vec_size,
+            d_values + next_idx * embedding_vec_size);
 
         if (lane_idx == (size_t)next_lane) {
           active = false;
@@ -1096,10 +1231,11 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
       // If no target or unused slot found in this slab,
       // Refresh LR info, continue probing
       ref_counter_type read_slot_counter =
-          slot_counter[(next_set * set_associativity + next_slab) * warp_size + lane_idx];
+          slot_counter[(next_set * set_associativity + next_slab) * warp_size +
+                       lane_idx];
       if (read_slot_counter < min_slot_counter_val) {
         min_slot_counter_val = read_slot_counter;
-        slab_distance = counter;
+        slab_distance        = counter;
       }
 
       counter++;
@@ -1112,19 +1248,32 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
 }
 #else
 // Kernel to insert or replace the <k,v> pairs into the cache
-template <typename key_type, typename slabset, typename ref_counter_type, typename set_hasher,
-          typename slab_hasher, key_type empty_key, key_type deleted_key, int set_associativity,
+template <typename key_type,
+          typename slabset,
+          typename ref_counter_type,
+          typename set_hasher,
+          typename slab_hasher,
+          key_type empty_key,
+          key_type deleted_key,
+          int set_associativity,
           int warp_size,
-          ref_counter_type max_ref_counter_type = std::numeric_limits<ref_counter_type>::max(),
+          ref_counter_type max_ref_counter_type =
+              std::numeric_limits<ref_counter_type>::max(),
           size_t max_slab_distance = std::numeric_limits<size_t>::max()>
-__global__ void insert_replace_kernel(const key_type* d_keys, const float* d_values,
-                                      const size_t embedding_vec_size, const size_t len,
-                                      volatile slabset* keys, volatile float* vals,
-                                      volatile ref_counter_type* slot_counter,
-                                      volatile int* set_mutex, ref_counter_type* global_counter,
-                                      const size_t capacity_in_set,
-                                      const size_t task_per_warp_tile, const bool no_evict,
-                                      bool* d_success) {
+__global__ void insert_replace_kernel(
+    const key_type* d_keys,
+    const float* d_values,
+    const size_t embedding_vec_size,
+    const size_t len,
+    volatile slabset* keys,
+    volatile float* vals,
+    volatile ref_counter_type* slot_counter,
+    volatile int* set_mutex,
+    ref_counter_type* global_counter,
+    const size_t capacity_in_set,
+    const size_t task_per_warp_tile,
+    const bool no_evict,
+    bool* d_success) {
   // Lane(thread) ID within a warp_tile
   cg::thread_block_tile<warp_size> warp_tile =
       cg::tiled_partition<warp_size>(cg::this_thread_block());
@@ -1147,8 +1296,8 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
       if (d_success != nullptr) {
         d_success[key_idx] = true;
       }
-      key = d_keys[key_idx];
-      src_set = set_hasher::hash(key) % capacity_in_set;
+      key      = d_keys[key_idx];
+      src_set  = set_hasher::hash(key) % capacity_in_set;
       src_slab = slab_hasher::hash(key) % set_associativity;
     }
   }
@@ -1160,11 +1309,12 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
   while (active_mask != 0) {
     // Next task in the work quere, start from lower index lane(thread)
     int next_lane = __ffs(active_mask) - 1;
-    // Broadcast the task, the global index and the src slabset and slab to all lane in a warp_tile
+    // Broadcast the task, the global index and the src slabset and slab to all
+    // lane in a warp_tile
     key_type next_key = warp_tile.shfl(key, next_lane);
-    size_t next_idx = warp_tile.shfl(key_idx, next_lane);
-    size_t next_set = warp_tile.shfl(src_set, next_lane);
-    size_t next_slab = warp_tile.shfl(src_slab, next_lane);
+    size_t next_idx   = warp_tile.shfl(key_idx, next_lane);
+    size_t next_set   = warp_tile.shfl(src_set, next_lane);
+    size_t next_slab  = warp_tile.shfl(src_slab, next_lane);
     size_t first_slab = next_slab;
 
     // Counter to record how many slab have been searched
@@ -1174,7 +1324,8 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
     ref_counter_type min_slot_counter_val = max_ref_counter_type;
     // Variable to keep the slab distance for slot with min counter
     size_t slab_distance = max_slab_distance;
-    // Variable to keep the slot distance for slot with min counter within the slab
+    // Variable to keep the slot distance for slot with min counter within the
+    // slab
     size_t slot_distance;
     // First tombstone seen while probing; it may only be reused after every
     // remaining slab confirms the key is not resident.
@@ -1194,14 +1345,19 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
       if (counter >= set_associativity) {
         if (have_free_slot) {
           size_t found_offset =
-              (next_set * set_associativity + free_slab) * warp_size + free_lane;
+              (next_set * set_associativity + free_slab) * warp_size +
+              free_lane;
           if (lane_idx == (size_t)next_lane) {
-            ((volatile key_type*)(keys[next_set].set_[free_slab].slab_))[free_lane] = key;
+            ((volatile key_type*)(keys[next_set]
+                                      .set_[free_slab]
+                                      .slab_))[free_lane] = key;
             slot_counter[found_offset] = atomicAdd(global_counter, 0);
           }
-          warp_tile_copy<warp_size>(lane_idx, embedding_vec_size,
-                                    (volatile float*)(vals + found_offset * embedding_vec_size),
-                                    (volatile float*)(d_values + next_idx * embedding_vec_size));
+          warp_tile_copy<warp_size>(
+              lane_idx,
+              embedding_vec_size,
+              (volatile float*)(vals + found_offset * embedding_vec_size),
+              (volatile float*)(d_values + next_idx * embedding_vec_size));
           if (lane_idx == (size_t)next_lane) {
             active = false;
           }
@@ -1211,30 +1367,35 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
         if (no_evict) {
           if (lane_idx == (size_t)next_lane) {
             d_success[next_idx] = false;
-            active = false;
+            active              = false;
           }
           active_mask = warp_tile.ballot(active);
           break;
         }
 
         // (sub)Warp all-reduction, the reduction result store in all threads
-        warp_min_reduction<ref_counter_type, warp_size>(warp_tile, min_slot_counter_val,
-                                                        slab_distance, slot_distance);
+        warp_min_reduction<ref_counter_type, warp_size>(
+            warp_tile, min_slot_counter_val, slab_distance, slot_distance);
 
         // Calculate the position of LR slot
         size_t target_slab = (first_slab + slab_distance) % set_associativity;
         size_t slot_index =
-            (next_set * set_associativity + target_slab) * warp_size + slot_distance;
+            (next_set * set_associativity + target_slab) * warp_size +
+            slot_distance;
 
         // Replace the LR slot
         if (lane_idx == (size_t)next_lane) {
-          ((volatile key_type*)(keys[next_set].set_[target_slab].slab_))[slot_distance] = key;
+          ((volatile key_type*)(keys[next_set]
+                                    .set_[target_slab]
+                                    .slab_))[slot_distance] = key;
           slot_counter[slot_index] = atomicAdd(global_counter, 0);
         }
 
-        warp_tile_copy<warp_size>(lane_idx, embedding_vec_size,
-                                  (volatile float*)(vals + slot_index * embedding_vec_size),
-                                  (volatile float*)(d_values + next_idx * embedding_vec_size));
+        warp_tile_copy<warp_size>(
+            lane_idx,
+            embedding_vec_size,
+            (volatile float*)(vals + slot_index * embedding_vec_size),
+            (volatile float*)(d_values + next_idx * embedding_vec_size));
 
         // Replace complete, mark this task completed
         if (lane_idx == (size_t)next_lane) {
@@ -1246,7 +1407,8 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
       }
 
       // The warp_tile read out the slab
-      key_type read_key = ((volatile key_type*)(keys[next_set].set_[next_slab].slab_))[lane_idx];
+      key_type read_key = ((
+          volatile key_type*)(keys[next_set].set_[next_slab].slab_))[lane_idx];
 
       // Compare the slab data with the target key
       int found_lane = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
@@ -1254,10 +1416,11 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
       // If found target key, the insertion/replace is no longer needed.
       // Refresh the slot, the task is completed
       if (found_lane >= 0) {
-        size_t found_offset = (next_set * set_associativity + next_slab) * warp_size + found_lane;
+        size_t found_offset =
+            (next_set * set_associativity + next_slab) * warp_size + found_lane;
         if (lane_idx == (size_t)next_lane) {
           slot_counter[found_offset] = atomicAdd(global_counter, 0);
-          active = false;
+          active                     = false;
         }
 
         active_mask = warp_tile.ballot(active);
@@ -1266,8 +1429,7 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
 
       // Deleted slots are tombstones for query probing. Remember the first
       // one, but keep probing: an older slab can still hold this key.
-      const int empty_lane =
-          __ffs(warp_tile.ballot(read_key == empty_key)) - 1;
+      const int empty_lane = __ffs(warp_tile.ballot(read_key == empty_key)) - 1;
       if (!have_free_slot) {
         const int deleted_lane =
             __ffs(warp_tile.ballot(read_key == deleted_key)) - 1;
@@ -1283,16 +1445,21 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
         const size_t target_slab = have_free_slot ? free_slab : next_slab;
         const int target_lane    = have_free_slot ? free_lane : empty_lane;
         size_t found_offset =
-            (next_set * set_associativity + target_slab) * warp_size + target_lane;
+            (next_set * set_associativity + target_slab) * warp_size +
+            target_lane;
 
         if (lane_idx == (size_t)next_lane) {
-          ((volatile key_type*)(keys[next_set].set_[target_slab].slab_))[target_lane] = key;
+          ((volatile key_type*)(keys[next_set]
+                                    .set_[target_slab]
+                                    .slab_))[target_lane] = key;
           slot_counter[found_offset] = atomicAdd(global_counter, 0);
         }
 
-        warp_tile_copy<warp_size>(lane_idx, embedding_vec_size,
-                                  (volatile float*)(vals + found_offset * embedding_vec_size),
-                                  (volatile float*)(d_values + next_idx * embedding_vec_size));
+        warp_tile_copy<warp_size>(
+            lane_idx,
+            embedding_vec_size,
+            (volatile float*)(vals + found_offset * embedding_vec_size),
+            (volatile float*)(d_values + next_idx * embedding_vec_size));
 
         if (lane_idx == (size_t)next_lane) {
           active = false;
@@ -1304,10 +1471,11 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
       // If no target or unused slot found in this slab,
       // Refresh LR info, continue probing
       ref_counter_type read_slot_counter =
-          slot_counter[(next_set * set_associativity + next_slab) * warp_size + lane_idx];
+          slot_counter[(next_set * set_associativity + next_slab) * warp_size +
+                       lane_idx];
       if (read_slot_counter < min_slot_counter_val) {
         min_slot_counter_val = read_slot_counter;
-        slab_distance = counter;
+        slab_distance        = counter;
       }
 
       counter++;
@@ -1323,12 +1491,24 @@ __global__ void insert_replace_kernel(const key_type* d_keys, const float* d_val
 #ifdef LIBCUDACXX_VERSION
 // Kernel to update the existing keys in the cache
 // Will not change the locality information
-template <typename key_type, typename slabset, typename set_hasher, typename slab_hasher,
-          typename mutex, key_type empty_key, int set_associativity, int warp_size>
-__global__ void update_kernel(const key_type* d_keys, const size_t len, const float* d_values,
-                              const size_t embedding_vec_size, const size_t capacity_in_set,
-                              const slabset* keys, float* vals, mutex* set_mutex,
-                              const size_t task_per_warp_tile) {
+template <typename key_type,
+          typename slabset,
+          typename set_hasher,
+          typename slab_hasher,
+          typename mutex,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size>
+__global__ void update_kernel(
+    const key_type* d_keys,
+    const size_t len,
+    const float* d_values,
+    const size_t embedding_vec_size,
+    const size_t capacity_in_set,
+    const slabset* keys,
+    float* vals,
+    mutex* set_mutex,
+    const size_t task_per_warp_tile) {
   // Lane(thread) ID within a warp_tile
   cg::thread_block_tile<warp_size> warp_tile =
       cg::tiled_partition<warp_size>(cg::this_thread_block());
@@ -1347,9 +1527,9 @@ __global__ void update_kernel(const key_type* d_keys, const size_t len, const fl
   bool active = false;
   if (lane_idx < task_per_warp_tile) {
     if (key_idx < len) {
-      active = true;
-      key = d_keys[key_idx];
-      src_set = set_hasher::hash(key) % capacity_in_set;
+      active   = true;
+      key      = d_keys[key_idx];
+      src_set  = set_hasher::hash(key) % capacity_in_set;
       src_slab = slab_hasher::hash(key) % set_associativity;
     }
   }
@@ -1363,9 +1543,9 @@ __global__ void update_kernel(const key_type* d_keys, const size_t len, const fl
     int next_lane = __ffs(active_mask) - 1;
     // Broadcast the task and the global index to all lane in the warp_tile
     key_type next_key = warp_tile.shfl(key, next_lane);
-    size_t next_idx = warp_tile.shfl(key_idx, next_lane);
-    size_t next_set = warp_tile.shfl(src_set, next_lane);
-    size_t next_slab = warp_tile.shfl(src_slab, next_lane);
+    size_t next_idx   = warp_tile.shfl(key_idx, next_lane);
+    size_t next_set   = warp_tile.shfl(src_set, next_lane);
+    size_t next_slab  = warp_tile.shfl(src_slab, next_lane);
 
     // Counter to record how many slab have been searched
     size_t counter = 0;
@@ -1378,8 +1558,8 @@ __global__ void update_kernel(const key_type* d_keys, const size_t len, const fl
 
     // The warp-level inner loop: finish a single task in the work queue
     while (active_mask == old_active_mask) {
-      // When all the slabs inside a slabset have been searched, mark missing task, do nothing, task
-      // complete
+      // When all the slabs inside a slabset have been searched, mark missing
+      // task, do nothing, task complete
       if (counter >= set_associativity) {
         if (lane_idx == (size_t)next_lane) {
           active = false;
@@ -1397,21 +1577,24 @@ __global__ void update_kernel(const key_type* d_keys, const size_t len, const fl
 
       // If found, mark hit task, update the value, the task is completed
       if (found_lane >= 0) {
-        size_t found_offset = (next_set * set_associativity + next_slab) * warp_size + found_lane;
+        size_t found_offset =
+            (next_set * set_associativity + next_slab) * warp_size + found_lane;
         if (lane_idx == (size_t)next_lane) {
           active = false;
         }
 
-        warp_tile_copy<warp_size>(lane_idx, embedding_vec_size,
-                                  vals + found_offset * embedding_vec_size,
-                                  d_values + next_idx * embedding_vec_size);
+        warp_tile_copy<warp_size>(
+            lane_idx,
+            embedding_vec_size,
+            vals + found_offset * embedding_vec_size,
+            d_values + next_idx * embedding_vec_size);
 
         active_mask = warp_tile.ballot(active);
         break;
       }
 
-      // Compare the slab data with empty key, if found empty key, mark missing task, do nothing,
-      // task is completed
+      // Compare the slab data with empty key, if found empty key, mark missing
+      // task, do nothing, task is completed
       if (warp_tile.ballot(read_key == empty_key) != 0) {
         if (lane_idx == (size_t)next_lane) {
           active = false;
@@ -1421,7 +1604,8 @@ __global__ void update_kernel(const key_type* d_keys, const size_t len, const fl
         break;
       }
 
-      // Not found in this slab, the task is not completed, goto searching next slab
+      // Not found in this slab, the task is not completed, goto searching next
+      // slab
       counter++;
       next_slab = (next_slab + 1) % set_associativity;
     }
@@ -1433,12 +1617,23 @@ __global__ void update_kernel(const key_type* d_keys, const size_t len, const fl
 #else
 // Kernel to update the existing keys in the cache
 // Will not change the locality information
-template <typename key_type, typename slabset, typename set_hasher, typename slab_hasher,
-          key_type empty_key, int set_associativity, int warp_size>
-__global__ void update_kernel(const key_type* d_keys, const size_t len, const float* d_values,
-                              const size_t embedding_vec_size, const size_t capacity_in_set,
-                              volatile slabset* keys, volatile float* vals, volatile int* set_mutex,
-                              const size_t task_per_warp_tile) {
+template <typename key_type,
+          typename slabset,
+          typename set_hasher,
+          typename slab_hasher,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size>
+__global__ void update_kernel(
+    const key_type* d_keys,
+    const size_t len,
+    const float* d_values,
+    const size_t embedding_vec_size,
+    const size_t capacity_in_set,
+    volatile slabset* keys,
+    volatile float* vals,
+    volatile int* set_mutex,
+    const size_t task_per_warp_tile) {
   // Lane(thread) ID within a warp_tile
   cg::thread_block_tile<warp_size> warp_tile =
       cg::tiled_partition<warp_size>(cg::this_thread_block());
@@ -1457,9 +1652,9 @@ __global__ void update_kernel(const key_type* d_keys, const size_t len, const fl
   bool active = false;
   if (lane_idx < task_per_warp_tile) {
     if (key_idx < len) {
-      active = true;
-      key = d_keys[key_idx];
-      src_set = set_hasher::hash(key) % capacity_in_set;
+      active   = true;
+      key      = d_keys[key_idx];
+      src_set  = set_hasher::hash(key) % capacity_in_set;
       src_slab = slab_hasher::hash(key) % set_associativity;
     }
   }
@@ -1473,9 +1668,9 @@ __global__ void update_kernel(const key_type* d_keys, const size_t len, const fl
     int next_lane = __ffs(active_mask) - 1;
     // Broadcast the task and the global index to all lane in the warp_tile
     key_type next_key = warp_tile.shfl(key, next_lane);
-    size_t next_idx = warp_tile.shfl(key_idx, next_lane);
-    size_t next_set = warp_tile.shfl(src_set, next_lane);
-    size_t next_slab = warp_tile.shfl(src_slab, next_lane);
+    size_t next_idx   = warp_tile.shfl(key_idx, next_lane);
+    size_t next_set   = warp_tile.shfl(src_set, next_lane);
+    size_t next_slab  = warp_tile.shfl(src_slab, next_lane);
 
     // Counter to record how many slab have been searched
     size_t counter = 0;
@@ -1488,8 +1683,8 @@ __global__ void update_kernel(const key_type* d_keys, const size_t len, const fl
 
     // The warp-level inner loop: finish a single task in the work queue
     while (active_mask == old_active_mask) {
-      // When all the slabs inside a slabset have been searched, mark missing task, do nothing, task
-      // complete
+      // When all the slabs inside a slabset have been searched, mark missing
+      // task, do nothing, task complete
       if (counter >= set_associativity) {
         if (lane_idx == (size_t)next_lane) {
           active = false;
@@ -1500,28 +1695,32 @@ __global__ void update_kernel(const key_type* d_keys, const size_t len, const fl
       }
 
       // The warp_tile read out the slab
-      key_type read_key = ((volatile key_type*)(keys[next_set].set_[next_slab].slab_))[lane_idx];
+      key_type read_key = ((
+          volatile key_type*)(keys[next_set].set_[next_slab].slab_))[lane_idx];
 
       // Compare the slab data with the target key
       int found_lane = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
 
       // If found, mark hit task, update the value, the task is completed
       if (found_lane >= 0) {
-        size_t found_offset = (next_set * set_associativity + next_slab) * warp_size + found_lane;
+        size_t found_offset =
+            (next_set * set_associativity + next_slab) * warp_size + found_lane;
         if (lane_idx == (size_t)next_lane) {
           active = false;
         }
 
-        warp_tile_copy<warp_size>(lane_idx, embedding_vec_size,
-                                  (volatile float*)(vals + found_offset * embedding_vec_size),
-                                  (volatile float*)(d_values + next_idx * embedding_vec_size));
+        warp_tile_copy<warp_size>(
+            lane_idx,
+            embedding_vec_size,
+            (volatile float*)(vals + found_offset * embedding_vec_size),
+            (volatile float*)(d_values + next_idx * embedding_vec_size));
 
         active_mask = warp_tile.ballot(active);
         break;
       }
 
-      // Compare the slab data with empty key, if found empty key, mark missing task, do nothing,
-      // task is completed
+      // Compare the slab data with empty key, if found empty key, mark missing
+      // task, do nothing, task is completed
       if (warp_tile.ballot(read_key == empty_key) != 0) {
         if (lane_idx == (size_t)next_lane) {
           active = false;
@@ -1531,7 +1730,8 @@ __global__ void update_kernel(const key_type* d_keys, const size_t len, const fl
         break;
       }
 
-      // Not found in this slab, the task is not completed, goto searching next slab
+      // Not found in this slab, the task is not completed, goto searching next
+      // slab
       counter++;
       next_slab = (next_slab + 1) % set_associativity;
     }
@@ -1551,12 +1751,25 @@ __global__ void update_kernel(const key_type* d_keys, const size_t len, const fl
 // aggregate them. SparseSGD aggregates duplicates before the update, so a
 // difference against the PS can only come from reduction/rounding order.
 #ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename slabset, typename set_hasher, typename slab_hasher,
-          typename mutex, key_type empty_key, int set_associativity, int warp_size>
-__global__ void sgd_update_kernel(const key_type* d_keys, const size_t len, const float* d_grads,
-                                  const float lr, const size_t embedding_vec_size,
-                                  const size_t capacity_in_set, const slabset* keys, float* vals,
-                                  mutex* set_mutex, const size_t task_per_warp_tile) {
+template <typename key_type,
+          typename slabset,
+          typename set_hasher,
+          typename slab_hasher,
+          typename mutex,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size>
+__global__ void sgd_update_kernel(
+    const key_type* d_keys,
+    const size_t len,
+    const float* d_grads,
+    const float lr,
+    const size_t embedding_vec_size,
+    const size_t capacity_in_set,
+    const slabset* keys,
+    float* vals,
+    mutex* set_mutex,
+    const size_t task_per_warp_tile) {
   cg::thread_block_tile<warp_size> warp_tile =
       cg::tiled_partition<warp_size>(cg::this_thread_block());
   const size_t lane_idx = warp_tile.thread_rank();
@@ -1569,9 +1782,9 @@ __global__ void sgd_update_kernel(const key_type* d_keys, const size_t len, cons
   bool active = false;
   if (lane_idx < task_per_warp_tile) {
     if (key_idx < len) {
-      active = true;
-      key = d_keys[key_idx];
-      src_set = set_hasher::hash(key) % capacity_in_set;
+      active   = true;
+      key      = d_keys[key_idx];
+      src_set  = set_hasher::hash(key) % capacity_in_set;
       src_slab = slab_hasher::hash(key) % set_associativity;
     }
   }
@@ -1579,13 +1792,13 @@ __global__ void sgd_update_kernel(const key_type* d_keys, const size_t len, cons
   unsigned active_mask = warp_tile.ballot(active);
 
   while (active_mask != 0) {
-    int next_lane = __ffs(active_mask) - 1;
+    int next_lane     = __ffs(active_mask) - 1;
     key_type next_key = warp_tile.shfl(key, next_lane);
-    size_t next_idx = warp_tile.shfl(key_idx, next_lane);
-    size_t next_set = warp_tile.shfl(src_set, next_lane);
-    size_t next_slab = warp_tile.shfl(src_slab, next_lane);
+    size_t next_idx   = warp_tile.shfl(key_idx, next_lane);
+    size_t next_set   = warp_tile.shfl(src_set, next_lane);
+    size_t next_slab  = warp_tile.shfl(src_slab, next_lane);
 
-    size_t counter = 0;
+    size_t counter                 = 0;
     const unsigned old_active_mask = active_mask;
 
     warp_lock_mutex<mutex, warp_size>(warp_tile, set_mutex[next_set]);
@@ -1601,17 +1814,21 @@ __global__ void sgd_update_kernel(const key_type* d_keys, const size_t len, cons
       }
 
       key_type read_key = keys[next_set].set_[next_slab].slab_[lane_idx];
-      int found_lane = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
+      int found_lane    = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
 
       if (found_lane >= 0) {
-        size_t found_offset = (next_set * set_associativity + next_slab) * warp_size + found_lane;
+        size_t found_offset =
+            (next_set * set_associativity + next_slab) * warp_size + found_lane;
         if (lane_idx == (size_t)next_lane) {
           active = false;
         }
 
-        warp_tile_sgd_axpy<warp_size>(lane_idx, embedding_vec_size,
-                                      vals + found_offset * embedding_vec_size,
-                                      d_grads + next_idx * embedding_vec_size, lr);
+        warp_tile_sgd_axpy<warp_size>(
+            lane_idx,
+            embedding_vec_size,
+            vals + found_offset * embedding_vec_size,
+            d_grads + next_idx * embedding_vec_size,
+            lr);
 
         active_mask = warp_tile.ballot(active);
         break;
@@ -1633,13 +1850,24 @@ __global__ void sgd_update_kernel(const key_type* d_keys, const size_t len, cons
   }
 }
 #else
-template <typename key_type, typename slabset, typename set_hasher, typename slab_hasher,
-          key_type empty_key, int set_associativity, int warp_size>
-__global__ void sgd_update_kernel(const key_type* d_keys, const size_t len, const float* d_grads,
-                                  const float lr, const size_t embedding_vec_size,
-                                  const size_t capacity_in_set, volatile slabset* keys,
-                                  volatile float* vals, volatile int* set_mutex,
-                                  const size_t task_per_warp_tile) {
+template <typename key_type,
+          typename slabset,
+          typename set_hasher,
+          typename slab_hasher,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size>
+__global__ void sgd_update_kernel(
+    const key_type* d_keys,
+    const size_t len,
+    const float* d_grads,
+    const float lr,
+    const size_t embedding_vec_size,
+    const size_t capacity_in_set,
+    volatile slabset* keys,
+    volatile float* vals,
+    volatile int* set_mutex,
+    const size_t task_per_warp_tile) {
   cg::thread_block_tile<warp_size> warp_tile =
       cg::tiled_partition<warp_size>(cg::this_thread_block());
   const size_t lane_idx = warp_tile.thread_rank();
@@ -1652,9 +1880,9 @@ __global__ void sgd_update_kernel(const key_type* d_keys, const size_t len, cons
   bool active = false;
   if (lane_idx < task_per_warp_tile) {
     if (key_idx < len) {
-      active = true;
-      key = d_keys[key_idx];
-      src_set = set_hasher::hash(key) % capacity_in_set;
+      active   = true;
+      key      = d_keys[key_idx];
+      src_set  = set_hasher::hash(key) % capacity_in_set;
       src_slab = slab_hasher::hash(key) % set_associativity;
     }
   }
@@ -1662,13 +1890,13 @@ __global__ void sgd_update_kernel(const key_type* d_keys, const size_t len, cons
   unsigned active_mask = warp_tile.ballot(active);
 
   while (active_mask != 0) {
-    int next_lane = __ffs(active_mask) - 1;
+    int next_lane     = __ffs(active_mask) - 1;
     key_type next_key = warp_tile.shfl(key, next_lane);
-    size_t next_idx = warp_tile.shfl(key_idx, next_lane);
-    size_t next_set = warp_tile.shfl(src_set, next_lane);
-    size_t next_slab = warp_tile.shfl(src_slab, next_lane);
+    size_t next_idx   = warp_tile.shfl(key_idx, next_lane);
+    size_t next_set   = warp_tile.shfl(src_set, next_lane);
+    size_t next_slab  = warp_tile.shfl(src_slab, next_lane);
 
-    size_t counter = 0;
+    size_t counter                 = 0;
     const unsigned old_active_mask = active_mask;
 
     warp_lock_mutex<warp_size>(warp_tile, set_mutex[next_set]);
@@ -1682,18 +1910,23 @@ __global__ void sgd_update_kernel(const key_type* d_keys, const size_t len, cons
         break;
       }
 
-      key_type read_key = ((volatile key_type*)(keys[next_set].set_[next_slab].slab_))[lane_idx];
-      int found_lane = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
+      key_type read_key = ((
+          volatile key_type*)(keys[next_set].set_[next_slab].slab_))[lane_idx];
+      int found_lane    = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
 
       if (found_lane >= 0) {
-        size_t found_offset = (next_set * set_associativity + next_slab) * warp_size + found_lane;
+        size_t found_offset =
+            (next_set * set_associativity + next_slab) * warp_size + found_lane;
         if (lane_idx == (size_t)next_lane) {
           active = false;
         }
 
-        warp_tile_sgd_axpy<warp_size>(lane_idx, embedding_vec_size,
-                                      vals + found_offset * embedding_vec_size,
-                                      d_grads + next_idx * embedding_vec_size, lr);
+        warp_tile_sgd_axpy<warp_size>(
+            lane_idx,
+            embedding_vec_size,
+            vals + found_offset * embedding_vec_size,
+            d_grads + next_idx * embedding_vec_size,
+            lr);
 
         active_mask = warp_tile.ballot(active);
         break;
@@ -1717,13 +1950,25 @@ __global__ void sgd_update_kernel(const key_type* d_keys, const size_t len, cons
 #endif
 
 #ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename slabset, typename ref_counter_type, typename set_hasher,
-          typename slab_hasher, typename mutex, key_type empty_key, key_type deleted_key,
-          int set_associativity, int warp_size>
-__global__ void remove_kernel(const key_type* d_keys, const size_t len,
-                              const size_t capacity_in_set, slabset* keys,
-                              ref_counter_type* slot_counter, mutex* set_mutex,
-                              const size_t task_per_warp_tile, bool* d_success) {
+template <typename key_type,
+          typename slabset,
+          typename ref_counter_type,
+          typename set_hasher,
+          typename slab_hasher,
+          typename mutex,
+          key_type empty_key,
+          key_type deleted_key,
+          int set_associativity,
+          int warp_size>
+__global__ void remove_kernel(
+    const key_type* d_keys,
+    const size_t len,
+    const size_t capacity_in_set,
+    slabset* keys,
+    ref_counter_type* slot_counter,
+    mutex* set_mutex,
+    const size_t task_per_warp_tile,
+    bool* d_success) {
   cg::thread_block_tile<warp_size> warp_tile =
       cg::tiled_partition<warp_size>(cg::this_thread_block());
   const size_t lane_idx = warp_tile.thread_rank();
@@ -1739,18 +1984,18 @@ __global__ void remove_kernel(const key_type* d_keys, const size_t len,
     if (d_success != nullptr) {
       d_success[key_idx] = false;
     }
-    key = d_keys[key_idx];
-    src_set = set_hasher::hash(key) % capacity_in_set;
+    key      = d_keys[key_idx];
+    src_set  = set_hasher::hash(key) % capacity_in_set;
     src_slab = slab_hasher::hash(key) % set_associativity;
   }
 
   unsigned active_mask = warp_tile.ballot(active);
   while (active_mask != 0) {
-    int next_lane = __ffs(active_mask) - 1;
-    key_type next_key = warp_tile.shfl(key, next_lane);
-    size_t next_set = warp_tile.shfl(src_set, next_lane);
-    size_t next_slab = warp_tile.shfl(src_slab, next_lane);
-    size_t counter = 0;
+    int next_lane                  = __ffs(active_mask) - 1;
+    key_type next_key              = warp_tile.shfl(key, next_lane);
+    size_t next_set                = warp_tile.shfl(src_set, next_lane);
+    size_t next_slab               = warp_tile.shfl(src_slab, next_lane);
+    size_t counter                 = 0;
     const unsigned old_active_mask = active_mask;
 
     warp_lock_mutex<mutex, warp_size>(warp_tile, set_mutex[next_set]);
@@ -1764,13 +2009,13 @@ __global__ void remove_kernel(const key_type* d_keys, const size_t len,
       }
 
       key_type read_key = keys[next_set].set_[next_slab].slab_[lane_idx];
-      int found_lane = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
+      int found_lane    = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
       if (found_lane >= 0) {
         size_t found_offset =
             (next_set * set_associativity + next_slab) * warp_size + found_lane;
         if (lane_idx == (size_t)next_lane) {
           keys[next_set].set_[next_slab].slab_[found_lane] = deleted_key;
-          slot_counter[found_offset] = 0;
+          slot_counter[found_offset]                       = 0;
           if (d_success != nullptr) {
             d_success[key_idx] = true;
           }
@@ -1795,14 +2040,24 @@ __global__ void remove_kernel(const key_type* d_keys, const size_t len,
   }
 }
 #else
-template <typename key_type, typename slabset, typename ref_counter_type, typename set_hasher,
-          typename slab_hasher, key_type empty_key, key_type deleted_key, int set_associativity,
+template <typename key_type,
+          typename slabset,
+          typename ref_counter_type,
+          typename set_hasher,
+          typename slab_hasher,
+          key_type empty_key,
+          key_type deleted_key,
+          int set_associativity,
           int warp_size>
-__global__ void remove_kernel(const key_type* d_keys, const size_t len,
-                              const size_t capacity_in_set, volatile slabset* keys,
-                              volatile ref_counter_type* slot_counter,
-                              volatile int* set_mutex, const size_t task_per_warp_tile,
-                              bool* d_success) {
+__global__ void remove_kernel(
+    const key_type* d_keys,
+    const size_t len,
+    const size_t capacity_in_set,
+    volatile slabset* keys,
+    volatile ref_counter_type* slot_counter,
+    volatile int* set_mutex,
+    const size_t task_per_warp_tile,
+    bool* d_success) {
   cg::thread_block_tile<warp_size> warp_tile =
       cg::tiled_partition<warp_size>(cg::this_thread_block());
   const size_t lane_idx = warp_tile.thread_rank();
@@ -1818,18 +2073,18 @@ __global__ void remove_kernel(const key_type* d_keys, const size_t len,
     if (d_success != nullptr) {
       d_success[key_idx] = false;
     }
-    key = d_keys[key_idx];
-    src_set = set_hasher::hash(key) % capacity_in_set;
+    key      = d_keys[key_idx];
+    src_set  = set_hasher::hash(key) % capacity_in_set;
     src_slab = slab_hasher::hash(key) % set_associativity;
   }
 
   unsigned active_mask = warp_tile.ballot(active);
   while (active_mask != 0) {
-    int next_lane = __ffs(active_mask) - 1;
-    key_type next_key = warp_tile.shfl(key, next_lane);
-    size_t next_set = warp_tile.shfl(src_set, next_lane);
-    size_t next_slab = warp_tile.shfl(src_slab, next_lane);
-    size_t counter = 0;
+    int next_lane                  = __ffs(active_mask) - 1;
+    key_type next_key              = warp_tile.shfl(key, next_lane);
+    size_t next_set                = warp_tile.shfl(src_set, next_lane);
+    size_t next_slab               = warp_tile.shfl(src_slab, next_lane);
+    size_t counter                 = 0;
     const unsigned old_active_mask = active_mask;
 
     warp_lock_mutex<warp_size>(warp_tile, set_mutex[next_set]);
@@ -1842,19 +2097,21 @@ __global__ void remove_kernel(const key_type* d_keys, const size_t len,
         break;
       }
 
-      key_type read_key = ((volatile key_type*)(keys[next_set].set_[next_slab].slab_))[lane_idx];
-      int found_lane = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
+      key_type read_key = ((
+          volatile key_type*)(keys[next_set].set_[next_slab].slab_))[lane_idx];
+      int found_lane    = __ffs(warp_tile.ballot(read_key == next_key)) - 1;
       if (found_lane >= 0) {
         size_t found_offset =
             (next_set * set_associativity + next_slab) * warp_size + found_lane;
         if (lane_idx == (size_t)next_lane) {
-          ((volatile key_type*)(keys[next_set].set_[next_slab].slab_))[found_lane] =
-              deleted_key;
+          ((volatile key_type*)(keys[next_set]
+                                    .set_[next_slab]
+                                    .slab_))[found_lane] = deleted_key;
           if (d_success != nullptr) {
             d_success[key_idx] = true;
           }
           slot_counter[found_offset] = 0;
-          active = false;
+          active                     = false;
         }
         active_mask = warp_tile.ballot(active);
         break;
@@ -1877,11 +2134,20 @@ __global__ void remove_kernel(const key_type* d_keys, const size_t len,
 #endif
 
 #ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename slabset, typename mutex, key_type empty_key,
-          key_type deleted_key, int set_associativity, int warp_size>
-__global__ void dump_kernel(key_type* d_keys, size_t* d_dump_counter, const slabset* keys,
-                            mutex* set_mutex, const size_t start_set_index,
-                            const size_t end_set_index) {
+template <typename key_type,
+          typename slabset,
+          typename mutex,
+          key_type empty_key,
+          key_type deleted_key,
+          int set_associativity,
+          int warp_size>
+__global__ void
+dump_kernel(key_type* d_keys,
+            size_t* d_dump_counter,
+            const slabset* keys,
+            mutex* set_mutex,
+            const size_t start_set_index,
+            const size_t end_set_index) {
   // Block-level counter used by all warp tiles within a block
   __shared__ uint32_t block_acc;
   // Initialize block-level counter
@@ -1895,7 +2161,8 @@ __global__ void dump_kernel(key_type* d_keys, size_t* d_dump_counter, const slab
   const size_t lane_idx = warp_tile.thread_rank();
   // Warp tile target slabset id
   const size_t set_idx =
-      ((blockIdx.x * (blockDim.x / warp_size)) + warp_tile.meta_group_rank()) + start_set_index;
+      ((blockIdx.x * (blockDim.x / warp_size)) + warp_tile.meta_group_rank()) +
+      start_set_index;
   // Keys dump from cache
   key_type read_key[set_associativity];
   // Lane(thread) offset for storing each key
@@ -1919,11 +2186,12 @@ __global__ void dump_kernel(key_type* d_keys, size_t* d_dump_counter, const slab
     // Finish dumping the slabset, unlock the slabset
     warp_unlock_mutex<mutex, warp_size>(warp_tile, set_mutex[set_idx]);
 
-    // Each lane(thread) within the warp tile calculate the offset to store its keys
+    // Each lane(thread) within the warp tile calculate the offset to store its
+    // keys
     uint32_t warp_tile_total_keys = 0;
     for (unsigned slab_id = 0; slab_id < set_associativity; slab_id++) {
-      unsigned valid_mask =
-          warp_tile.ballot(read_key[slab_id] != empty_key && read_key[slab_id] != deleted_key);
+      unsigned valid_mask = warp_tile.ballot(
+          read_key[slab_id] != empty_key && read_key[slab_id] != deleted_key);
       thread_key_offset[slab_id] =
           __popc(valid_mask & ((1U << lane_idx) - 1U)) + warp_tile_total_keys;
       warp_tile_total_keys = warp_tile_total_keys + __popc(valid_mask);
@@ -1947,17 +2215,26 @@ __global__ void dump_kernel(key_type* d_keys, size_t* d_dump_counter, const slab
   if (set_idx < end_set_index) {
     for (unsigned slab_id = 0; slab_id < set_associativity; slab_id++) {
       if (read_key[slab_id] != empty_key && read_key[slab_id] != deleted_key) {
-        d_keys[block_key_offset + warp_key_offset + thread_key_offset[slab_id]] = read_key[slab_id];
+        d_keys[block_key_offset + warp_key_offset +
+               thread_key_offset[slab_id]] = read_key[slab_id];
       }
     }
   }
 }
 #else
-template <typename key_type, typename slabset, key_type empty_key, key_type deleted_key,
-          int set_associativity, int warp_size>
-__global__ void dump_kernel(key_type* d_keys, size_t* d_dump_counter, volatile slabset* keys,
-                            volatile int* set_mutex, const size_t start_set_index,
-                            const size_t end_set_index) {
+template <typename key_type,
+          typename slabset,
+          key_type empty_key,
+          key_type deleted_key,
+          int set_associativity,
+          int warp_size>
+__global__ void
+dump_kernel(key_type* d_keys,
+            size_t* d_dump_counter,
+            volatile slabset* keys,
+            volatile int* set_mutex,
+            const size_t start_set_index,
+            const size_t end_set_index) {
   // Block-level counter used by all warp tiles within a block
   __shared__ uint32_t block_acc;
   // Initialize block-level counter
@@ -1971,7 +2248,8 @@ __global__ void dump_kernel(key_type* d_keys, size_t* d_dump_counter, volatile s
   const size_t lane_idx = warp_tile.thread_rank();
   // Warp tile target slabset id
   const size_t set_idx =
-      ((blockIdx.x * (blockDim.x / warp_size)) + warp_tile.meta_group_rank()) + start_set_index;
+      ((blockIdx.x * (blockDim.x / warp_size)) + warp_tile.meta_group_rank()) +
+      start_set_index;
   // Keys dump from cache
   key_type read_key[set_associativity];
   // Lane(thread) offset for storing each key
@@ -1989,17 +2267,19 @@ __global__ void dump_kernel(key_type* d_keys, size_t* d_dump_counter, volatile s
     // The warp tile read out the slabset
     for (unsigned slab_id = 0; slab_id < set_associativity; slab_id++) {
       // The warp tile read out a slab
-      read_key[slab_id] = ((volatile key_type*)(keys[set_idx].set_[slab_id].slab_))[lane_idx];
+      read_key[slab_id] =
+          ((volatile key_type*)(keys[set_idx].set_[slab_id].slab_))[lane_idx];
     }
 
     // Finish dumping the slabset, unlock the slabset
     warp_unlock_mutex<warp_size>(warp_tile, set_mutex[set_idx]);
 
-    // Each lane(thread) within the warp tile calculate the offset to store its keys
+    // Each lane(thread) within the warp tile calculate the offset to store its
+    // keys
     uint32_t warp_tile_total_keys = 0;
     for (unsigned slab_id = 0; slab_id < set_associativity; slab_id++) {
-      unsigned valid_mask =
-          warp_tile.ballot(read_key[slab_id] != empty_key && read_key[slab_id] != deleted_key);
+      unsigned valid_mask = warp_tile.ballot(
+          read_key[slab_id] != empty_key && read_key[slab_id] != deleted_key);
       thread_key_offset[slab_id] =
           __popc(valid_mask & ((1U << lane_idx) - 1U)) + warp_tile_total_keys;
       warp_tile_total_keys = warp_tile_total_keys + __popc(valid_mask);
@@ -2023,7 +2303,8 @@ __global__ void dump_kernel(key_type* d_keys, size_t* d_dump_counter, volatile s
   if (set_idx < end_set_index) {
     for (unsigned slab_id = 0; slab_id < set_associativity; slab_id++) {
       if (read_key[slab_id] != empty_key && read_key[slab_id] != deleted_key) {
-        d_keys[block_key_offset + warp_key_offset + thread_key_offset[slab_id]] = read_key[slab_id];
+        d_keys[block_key_offset + warp_key_offset +
+               thread_key_offset[slab_id]] = read_key[slab_id];
       }
     }
   }
@@ -2032,10 +2313,21 @@ __global__ void dump_kernel(key_type* d_keys, size_t* d_dump_counter, volatile s
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
 #ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-          slab_hasher>::gpu_cache(const size_t capacity_in_set, const size_t embedding_vec_size)
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+gpu_cache<key_type,
+          ref_counter_type,
+          empty_key,
+          set_associativity,
+          warp_size,
+          set_hasher,
+          slab_hasher>::gpu_cache(const size_t capacity_in_set,
+                                  const size_t embedding_vec_size)
     : keys_(nullptr),
       vals_(nullptr),
       slot_counter_(nullptr),
@@ -2055,8 +2347,8 @@ gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, s
   if (set_associativity <= 0) {
     throw std::invalid_argument("Invalid value for set_associativity");
   }
-  if (warp_size != 1 && warp_size != 2 && warp_size != 4 && warp_size != 8 && warp_size != 16 &&
-      warp_size != 32) {
+  if (warp_size != 1 && warp_size != 2 && warp_size != 4 && warp_size != 8 &&
+      warp_size != 16 && warp_size != 32) {
     throw std::invalid_argument("Invalid value for warp_size");
   }
 
@@ -2068,9 +2360,12 @@ gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, s
 
   // Allocate GPU memory for cache
   CUDA_CHECK(cudaMalloc((void**)&keys_, sizeof(slabset) * capacity_in_set_));
-  CUDA_CHECK(cudaMalloc((void**)&vals_, sizeof(float) * embedding_vec_size_ * num_slot_));
-  CUDA_CHECK(cudaMalloc((void**)&slot_counter_, sizeof(ref_counter_type) * num_slot_));
-  CUDA_CHECK(cudaMalloc((void**)&global_counter_, sizeof(atomic_ref_counter_type)));
+  CUDA_CHECK(cudaMalloc(
+      (void**)&vals_, sizeof(float) * embedding_vec_size_ * num_slot_));
+  CUDA_CHECK(
+      cudaMalloc((void**)&slot_counter_, sizeof(ref_counter_type) * num_slot_));
+  CUDA_CHECK(
+      cudaMalloc((void**)&global_counter_, sizeof(atomic_ref_counter_type)));
 
   std::cout << "global_counter_ = " << global_counter_ << std::endl;
 
@@ -2079,17 +2374,34 @@ gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, s
 
   // Initialize the cache, set all entry to unused <K,V>
   init_cache<<<((num_slot_ - 1) / BLOCK_SIZE_) + 1, BLOCK_SIZE_>>>(
-      keys_, slot_counter_, global_counter_, num_slot_, empty_key, set_mutex_, capacity_in_set_);
+      keys_,
+      slot_counter_,
+      global_counter_,
+      num_slot_,
+      empty_key,
+      set_mutex_,
+      capacity_in_set_);
 
   // Wait for initialization to finish
   CUDA_CHECK(cudaStreamSynchronize(0));
   CUDA_CHECK(cudaGetLastError());
 }
 #else
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-          slab_hasher>::gpu_cache(const size_t capacity_in_set, const size_t embedding_vec_size)
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+gpu_cache<key_type,
+          ref_counter_type,
+          empty_key,
+          set_associativity,
+          warp_size,
+          set_hasher,
+          slab_hasher>::gpu_cache(const size_t capacity_in_set,
+                                  const size_t embedding_vec_size)
     : keys_(nullptr),
       vals_(nullptr),
       slot_counter_(nullptr),
@@ -2109,8 +2421,8 @@ gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, s
   if (set_associativity <= 0) {
     throw std::invalid_argument("Invalid value for set_associativity");
   }
-  if (warp_size != 1 && warp_size != 2 && warp_size != 4 && warp_size != 8 && warp_size != 16 &&
-      warp_size != 32) {
+  if (warp_size != 1 && warp_size != 2 && warp_size != 4 && warp_size != 8 &&
+      warp_size != 16 && warp_size != 32) {
     throw std::invalid_argument("Invalid value for warp_size");
   }
 
@@ -2122,8 +2434,10 @@ gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, s
 
   // Allocate GPU memory for cache
   CUDA_CHECK(cudaMalloc((void**)&keys_, sizeof(slabset) * capacity_in_set_));
-  CUDA_CHECK(cudaMalloc((void**)&vals_, sizeof(float) * embedding_vec_size_ * num_slot_));
-  CUDA_CHECK(cudaMalloc((void**)&slot_counter_, sizeof(ref_counter_type) * num_slot_));
+  CUDA_CHECK(cudaMalloc(
+      (void**)&vals_, sizeof(float) * embedding_vec_size_ * num_slot_));
+  CUDA_CHECK(
+      cudaMalloc((void**)&slot_counter_, sizeof(ref_counter_type) * num_slot_));
   CUDA_CHECK(cudaMalloc((void**)&global_counter_, sizeof(ref_counter_type)));
 
   // Allocate GPU memory for set mutex
@@ -2131,7 +2445,13 @@ gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, s
 
   // Initialize the cache, set all entry to unused <K,V>
   init_cache<<<((num_slot_ - 1) / BLOCK_SIZE_) + 1, BLOCK_SIZE_>>>(
-      keys_, slot_counter_, global_counter_, num_slot_, empty_key, set_mutex_, capacity_in_set_);
+      keys_,
+      slot_counter_,
+      global_counter_,
+      num_slot_,
+      empty_key,
+      set_mutex_,
+      capacity_in_set_);
 
   // Wait for initialization to finish
   CUDA_CHECK(cudaStreamSynchronize(0));
@@ -2139,11 +2459,24 @@ gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, s
 }
 #endif
 
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::GetAssumingHits(const key_type* d_keys, const size_t len,
-                                             float* d_values, bool* d_miss, cudaStream_t stream,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::GetAssumingHits(const key_type* d_keys,
+                                             const size_t len,
+                                             float* d_values,
+                                             bool* d_miss,
+                                             cudaStream_t stream,
                                              const size_t task_per_warp_tile) {
   if (len == 0) {
     return;
@@ -2152,23 +2485,45 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
   nv::CudaDeviceRestorer dev_restorer;
   dev_restorer.check_device(dev_);
 
-  const size_t keys_per_block =
-      (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  get_assuming_hits_kernel<key_type, slabset, set_hasher, slab_hasher, empty_key,
-                           set_associativity, warp_size>
-      <<<grid_size, BLOCK_SIZE_, 0, stream>>>(
-          d_keys, len, d_values, d_miss, embedding_vec_size_, capacity_in_set_,
-          keys_, vals_, task_per_warp_tile);
+  const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  get_assuming_hits_kernel<key_type,
+                           slabset,
+                           set_hasher,
+                           slab_hasher,
+                           empty_key,
+                           set_associativity,
+                           warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      len,
+      d_values,
+      d_miss,
+      embedding_vec_size_,
+      capacity_in_set_,
+      keys_,
+      vals_,
+      task_per_warp_tile);
   CUDA_CHECK(cudaGetLastError());
 }
 
 #ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::Contains(const key_type* d_keys, const size_t len,
-                                      bool* d_success, cudaStream_t stream,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::Contains(const key_type* d_keys,
+                                      const size_t len,
+                                      bool* d_success,
+                                      cudaStream_t stream,
                                       const size_t task_per_warp_tile) {
   if (len == 0) {
     return;
@@ -2177,21 +2532,36 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
   nv::CudaDeviceRestorer dev_restorer;
   dev_restorer.check_device(dev_);
 
-  const size_t keys_per_block =
-      (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  contains_kernel<key_type, slabset, set_hasher, slab_hasher, empty_key,
-                  set_associativity, warp_size>
-      <<<grid_size, BLOCK_SIZE_, 0, stream>>>(
-          d_keys, len, d_success, capacity_in_set_, keys_, task_per_warp_tile);
+  const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  contains_kernel<key_type,
+                  slabset,
+                  set_hasher,
+                  slab_hasher,
+                  empty_key,
+                  set_associativity,
+                  warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys, len, d_success, capacity_in_set_, keys_, task_per_warp_tile);
   CUDA_CHECK(cudaGetLastError());
 }
 #else
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::Contains(const key_type* d_keys, const size_t len,
-                                      bool* d_success, cudaStream_t stream,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::Contains(const key_type* d_keys,
+                                      const size_t len,
+                                      bool* d_success,
+                                      cudaStream_t stream,
                                       const size_t task_per_warp_tile) {
   if (len == 0) {
     return;
@@ -2200,21 +2570,34 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
   nv::CudaDeviceRestorer dev_restorer;
   dev_restorer.check_device(dev_);
 
-  const size_t keys_per_block =
-      (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  contains_kernel<key_type, slabset, set_hasher, slab_hasher, empty_key,
-                  set_associativity, warp_size>
-      <<<grid_size, BLOCK_SIZE_, 0, stream>>>(
-          d_keys, len, d_success, capacity_in_set_, keys_, task_per_warp_tile);
+  const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  contains_kernel<key_type,
+                  slabset,
+                  set_hasher,
+                  slab_hasher,
+                  empty_key,
+                  set_associativity,
+                  warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys, len, d_success, capacity_in_set_, keys_, task_per_warp_tile);
   CUDA_CHECK(cudaGetLastError());
 }
 #endif
 
 #ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+gpu_cache<key_type,
+          ref_counter_type,
+          empty_key,
+          set_associativity,
+          warp_size,
+          set_hasher,
           slab_hasher>::~gpu_cache() {
   // Switch to the cache device for teardown, then restore the caller's
   // device. Both failures are logged, never thrown.
@@ -2243,9 +2626,19 @@ gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, s
   }
 }
 #else
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+gpu_cache<key_type,
+          ref_counter_type,
+          empty_key,
+          set_associativity,
+          warp_size,
+          set_hasher,
           slab_hasher>::~gpu_cache() {
   // Switch to the cache device for teardown, then restore the caller's
   // device. Both failures are logged, never thrown.
@@ -2270,12 +2663,26 @@ gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, s
 #endif
 
 #ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::Query(const key_type* d_keys, const size_t len, float* d_values,
-                                   uint64_t* d_missing_index, key_type* d_missing_keys,
-                                   size_t* d_missing_len, cudaStream_t stream,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::Query(const key_type* d_keys,
+                                   const size_t len,
+                                   float* d_values,
+                                   uint64_t* d_missing_index,
+                                   key_type* d_missing_keys,
+                                   size_t* d_missing_len,
+                                   cudaStream_t stream,
                                    const size_t task_per_warp_tile) {
   // Device Restorer
   nv::CudaDeviceRestorer dev_restorer;
@@ -2289,31 +2696,64 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
     return;
   }
 
-  // Update the global counter as user perform a new(most recent) read operation to the cache
-  // Resolve distance overflow issue as well.
+  // Update the global counter as user perform a new(most recent) read operation
+  // to the cache Resolve distance overflow issue as well.
   update_kernel_overflow_ignore<atomic_ref_counter_type>
       <<<1, 1, 0, stream>>>(global_counter_, d_missing_len);
 
   // Read from the cache
   // Touch and refresh the hitting slot
   const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  get_kernel<key_type, ref_counter_type, atomic_ref_counter_type, slabset, set_hasher, slab_hasher,
-             mutex, empty_key, set_associativity, warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
-      d_keys, len, d_values, embedding_vec_size_, d_missing_index, d_missing_keys, d_missing_len,
-      global_counter_, slot_counter_, capacity_in_set_, keys_, vals_, set_mutex_,
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  get_kernel<key_type,
+             ref_counter_type,
+             atomic_ref_counter_type,
+             slabset,
+             set_hasher,
+             slab_hasher,
+             mutex,
+             empty_key,
+             set_associativity,
+             warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      len,
+      d_values,
+      embedding_vec_size_,
+      d_missing_index,
+      d_missing_keys,
+      d_missing_len,
+      global_counter_,
+      slot_counter_,
+      capacity_in_set_,
+      keys_,
+      vals_,
+      set_mutex_,
       task_per_warp_tile);
 
   // Check for GPU error before return
   CUDA_CHECK(cudaGetLastError());
 }
 #else
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::Query(const key_type* d_keys, const size_t len, float* d_values,
-                                   uint64_t* d_missing_index, key_type* d_missing_keys,
-                                   size_t* d_missing_len, cudaStream_t stream,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::Query(const key_type* d_keys,
+                                   const size_t len,
+                                   float* d_values,
+                                   uint64_t* d_missing_index,
+                                   key_type* d_missing_keys,
+                                   size_t* d_missing_len,
+                                   cudaStream_t stream,
                                    const size_t task_per_warp_tile) {
   // Device Restorer
   nv::CudaDeviceRestorer dev_restorer;
@@ -2327,19 +2767,36 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
     return;
   }
 
-  // Update the global counter as user perform a new(most recent) read operation to the cache
-  // Resolve distance overflow issue as well.
+  // Update the global counter as user perform a new(most recent) read operation
+  // to the cache Resolve distance overflow issue as well.
   update_kernel_overflow_ignore<ref_counter_type>
       <<<1, 1, 0, stream>>>(global_counter_, d_missing_len);
 
   // Read from the cache
   // Touch and refresh the hitting slot
   const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  get_kernel<key_type, ref_counter_type, slabset, set_hasher, slab_hasher, empty_key,
-             set_associativity, warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
-      d_keys, len, d_values, embedding_vec_size_, d_missing_index, d_missing_keys, d_missing_len,
-      global_counter_, slot_counter_, capacity_in_set_, keys_, vals_, set_mutex_,
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  get_kernel<key_type,
+             ref_counter_type,
+             slabset,
+             set_hasher,
+             slab_hasher,
+             empty_key,
+             set_associativity,
+             warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      len,
+      d_values,
+      embedding_vec_size_,
+      d_missing_index,
+      d_missing_keys,
+      d_missing_len,
+      global_counter_,
+      slot_counter_,
+      capacity_in_set_,
+      keys_,
+      vals_,
+      set_mutex_,
       task_per_warp_tile);
 
   // Check for GPU error before return
@@ -2348,11 +2805,23 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
 #endif
 
 #ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::Replace(const key_type* d_keys, const size_t len,
-                                     const float* d_values, cudaStream_t stream,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::Replace(const key_type* d_keys,
+                                     const size_t len,
+                                     const float* d_values,
+                                     cudaStream_t stream,
                                      const size_t task_per_warp_tile) {
   // Check if it is a valid replacement
   if (len == 0) {
@@ -2364,28 +2833,56 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
   // Check device
   dev_restorer.check_device(dev_);
 
-  // Try to insert the <k,v> paris into the cache as long as there are unused slot
-  // Then replace the <k,v> pairs into the cache
+  // Try to insert the <k,v> paris into the cache as long as there are unused
+  // slot Then replace the <k,v> pairs into the cache
   const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  insert_replace_kernel<key_type, slabset, ref_counter_type, mutex, atomic_ref_counter_type,
-                        set_hasher, slab_hasher, empty_key,
-                        deleted_key<key_type, empty_key>::value, set_associativity, warp_size>
-      <<<grid_size, BLOCK_SIZE_, 0, stream>>>(d_keys, d_values, embedding_vec_size_, len, keys_,
-                                              vals_, slot_counter_, set_mutex_, global_counter_,
-                                              capacity_in_set_, task_per_warp_tile,
-                                              /*no_evict=*/false,
-                                              /*d_success=*/nullptr);
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  insert_replace_kernel<key_type,
+                        slabset,
+                        ref_counter_type,
+                        mutex,
+                        atomic_ref_counter_type,
+                        set_hasher,
+                        slab_hasher,
+                        empty_key,
+                        deleted_key<key_type, empty_key>::value,
+                        set_associativity,
+                        warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      d_values,
+      embedding_vec_size_,
+      len,
+      keys_,
+      vals_,
+      slot_counter_,
+      set_mutex_,
+      global_counter_,
+      capacity_in_set_,
+      task_per_warp_tile,
+      /*no_evict=*/false,
+      /*d_success=*/nullptr);
 
   // Check for GPU error before return
   CUDA_CHECK(cudaGetLastError());
 }
 #else
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::Replace(const key_type* d_keys, const size_t len,
-                                     const float* d_values, cudaStream_t stream,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::Replace(const key_type* d_keys,
+                                     const size_t len,
+                                     const float* d_values,
+                                     cudaStream_t stream,
                                      const size_t task_per_warp_tile) {
   // Check if it is a valid replacement
   if (len == 0) {
@@ -2397,17 +2894,32 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
   // Check device
   dev_restorer.check_device(dev_);
 
-  // Try to insert the <k,v> paris into the cache as long as there are unused slot
-  // Then replace the <k,v> pairs into the cache
+  // Try to insert the <k,v> paris into the cache as long as there are unused
+  // slot Then replace the <k,v> pairs into the cache
   const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  insert_replace_kernel<key_type, slabset, ref_counter_type, set_hasher, slab_hasher, empty_key,
-                        deleted_key<key_type, empty_key>::value, set_associativity, warp_size>
-      <<<grid_size, BLOCK_SIZE_, 0, stream>>>(
-          d_keys, d_values, embedding_vec_size_, len, keys_, vals_, slot_counter_, set_mutex_,
-          global_counter_, capacity_in_set_, task_per_warp_tile,
-          /*no_evict=*/false,
-          /*d_success=*/nullptr);
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  insert_replace_kernel<key_type,
+                        slabset,
+                        ref_counter_type,
+                        set_hasher,
+                        slab_hasher,
+                        empty_key,
+                        deleted_key<key_type, empty_key>::value,
+                        set_associativity,
+                        warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      d_values,
+      embedding_vec_size_,
+      len,
+      keys_,
+      vals_,
+      slot_counter_,
+      set_mutex_,
+      global_counter_,
+      capacity_in_set_,
+      task_per_warp_tile,
+      /*no_evict=*/false,
+      /*d_success=*/nullptr);
 
   // Check for GPU error before return
   CUDA_CHECK(cudaGetLastError());
@@ -2415,13 +2927,25 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
 #endif
 
 #ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::TryInsertNoEvict(const key_type* d_keys, const size_t len,
-                                             const float* d_values, bool* d_success,
-                                             cudaStream_t stream,
-                                             const size_t task_per_warp_tile) {
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::TryInsertNoEvict(const key_type* d_keys,
+                                              const size_t len,
+                                              const float* d_values,
+                                              bool* d_success,
+                                              cudaStream_t stream,
+                                              const size_t task_per_warp_tile) {
   if (len == 0) {
     return;
   }
@@ -2429,26 +2953,54 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
   nv::CudaDeviceRestorer dev_restorer;
   dev_restorer.check_device(dev_);
 
-  const size_t keys_per_block =
-      (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  insert_replace_kernel<key_type, slabset, ref_counter_type, mutex, atomic_ref_counter_type,
-                        set_hasher, slab_hasher, empty_key,
-                        deleted_key<key_type, empty_key>::value, set_associativity, warp_size>
-      <<<grid_size, BLOCK_SIZE_, 0, stream>>>(d_keys, d_values, embedding_vec_size_, len, keys_,
-                                              vals_, slot_counter_, set_mutex_, global_counter_,
-                                              capacity_in_set_, task_per_warp_tile,
-                                              /*no_evict=*/true, d_success);
+  const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  insert_replace_kernel<key_type,
+                        slabset,
+                        ref_counter_type,
+                        mutex,
+                        atomic_ref_counter_type,
+                        set_hasher,
+                        slab_hasher,
+                        empty_key,
+                        deleted_key<key_type, empty_key>::value,
+                        set_associativity,
+                        warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      d_values,
+      embedding_vec_size_,
+      len,
+      keys_,
+      vals_,
+      slot_counter_,
+      set_mutex_,
+      global_counter_,
+      capacity_in_set_,
+      task_per_warp_tile,
+      /*no_evict=*/true,
+      d_success);
   CUDA_CHECK(cudaGetLastError());
 }
 #else
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::TryInsertNoEvict(const key_type* d_keys, const size_t len,
-                                             const float* d_values, bool* d_success,
-                                             cudaStream_t stream,
-                                             const size_t task_per_warp_tile) {
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::TryInsertNoEvict(const key_type* d_keys,
+                                              const size_t len,
+                                              const float* d_values,
+                                              bool* d_success,
+                                              cudaStream_t stream,
+                                              const size_t task_per_warp_tile) {
   if (len == 0) {
     return;
   }
@@ -2456,24 +3008,51 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
   nv::CudaDeviceRestorer dev_restorer;
   dev_restorer.check_device(dev_);
 
-  const size_t keys_per_block =
-      (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  insert_replace_kernel<key_type, slabset, ref_counter_type, set_hasher, slab_hasher, empty_key,
-                        deleted_key<key_type, empty_key>::value, set_associativity, warp_size>
-      <<<grid_size, BLOCK_SIZE_, 0, stream>>>(
-          d_keys, d_values, embedding_vec_size_, len, keys_, vals_, slot_counter_, set_mutex_,
-          global_counter_, capacity_in_set_, task_per_warp_tile,
-          /*no_evict=*/true, d_success);
+  const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  insert_replace_kernel<key_type,
+                        slabset,
+                        ref_counter_type,
+                        set_hasher,
+                        slab_hasher,
+                        empty_key,
+                        deleted_key<key_type, empty_key>::value,
+                        set_associativity,
+                        warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      d_values,
+      embedding_vec_size_,
+      len,
+      keys_,
+      vals_,
+      slot_counter_,
+      set_mutex_,
+      global_counter_,
+      capacity_in_set_,
+      task_per_warp_tile,
+      /*no_evict=*/true,
+      d_success);
   CUDA_CHECK(cudaGetLastError());
 }
 #endif
 
 #ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::Remove(const key_type* d_keys, const size_t len, cudaStream_t stream,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::Remove(const key_type* d_keys,
+                                    const size_t len,
+                                    cudaStream_t stream,
                                     const size_t task_per_warp_tile) {
   if (len == 0) {
     return;
@@ -2483,123 +3062,195 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
   dev_restorer.check_device(dev_);
 
   const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  remove_kernel<key_type, slabset, ref_counter_type, set_hasher, slab_hasher, mutex, empty_key,
-                deleted_key<key_type, empty_key>::value, set_associativity, warp_size>
-      <<<grid_size, BLOCK_SIZE_, 0, stream>>>(
-          d_keys, len, capacity_in_set_, keys_, slot_counter_, set_mutex_, task_per_warp_tile,
-          /*d_success=*/nullptr);
-
-  CUDA_CHECK(cudaGetLastError());
-}
-#else
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::Remove(const key_type* d_keys, const size_t len, cudaStream_t stream,
-                                    const size_t task_per_warp_tile) {
-  if (len == 0) {
-    return;
-  }
-
-  nv::CudaDeviceRestorer dev_restorer;
-  dev_restorer.check_device(dev_);
-
-  const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  remove_kernel<key_type, slabset, ref_counter_type, set_hasher, slab_hasher, empty_key,
-                deleted_key<key_type, empty_key>::value, set_associativity, warp_size>
-      <<<grid_size, BLOCK_SIZE_, 0, stream>>>(
-          d_keys, len, capacity_in_set_, keys_, slot_counter_, set_mutex_, task_per_warp_tile,
-          /*d_success=*/nullptr);
-
-  CUDA_CHECK(cudaGetLastError());
-}
-#endif
-
-#ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::RemoveWithMask(const key_type* d_keys, const size_t len,
-                                            bool* d_success, cudaStream_t stream,
-                                            const size_t task_per_warp_tile) {
-  if (len == 0) {
-    return;
-  }
-
-  nv::CudaDeviceRestorer dev_restorer;
-  dev_restorer.check_device(dev_);
-
-  const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  remove_kernel<key_type, slabset, ref_counter_type, set_hasher, slab_hasher, mutex, empty_key,
-                deleted_key<key_type, empty_key>::value, set_associativity, warp_size>
-      <<<grid_size, BLOCK_SIZE_, 0, stream>>>(
-          d_keys, len, capacity_in_set_, keys_, slot_counter_, set_mutex_, task_per_warp_tile,
-          d_success);
-
-  CUDA_CHECK(cudaGetLastError());
-}
-#else
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::RemoveWithMask(const key_type* d_keys, const size_t len,
-                                            bool* d_success, cudaStream_t stream,
-                                            const size_t task_per_warp_tile) {
-  if (len == 0) {
-    return;
-  }
-
-  nv::CudaDeviceRestorer dev_restorer;
-  dev_restorer.check_device(dev_);
-
-  const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  remove_kernel<key_type, slabset, ref_counter_type, set_hasher, slab_hasher, empty_key,
-                deleted_key<key_type, empty_key>::value, set_associativity, warp_size>
-      <<<grid_size, BLOCK_SIZE_, 0, stream>>>(
-          d_keys, len, capacity_in_set_, keys_, slot_counter_, set_mutex_, task_per_warp_tile,
-          d_success);
-
-  CUDA_CHECK(cudaGetLastError());
-}
-#endif
-
-#ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::Update(const key_type* d_keys, const size_t len, const float* d_values,
-                                    cudaStream_t stream, const size_t task_per_warp_tile) {
-  // Check if it is a valid update request
-  if (len == 0) {
-    return;
-  }
-
-  // Device Restorer
-  nv::CudaDeviceRestorer dev_restorer;
-  // Check device
-  dev_restorer.check_device(dev_);
-
-  // Update the value of input keys that are existed in the cache
-  const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  update_kernel<key_type, slabset, set_hasher, slab_hasher, mutex, empty_key, set_associativity,
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  remove_kernel<key_type,
+                slabset,
+                ref_counter_type,
+                set_hasher,
+                slab_hasher,
+                mutex,
+                empty_key,
+                deleted_key<key_type, empty_key>::value,
+                set_associativity,
                 warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
-      d_keys, len, d_values, embedding_vec_size_, capacity_in_set_, keys_, vals_, set_mutex_,
-      task_per_warp_tile);
+      d_keys,
+      len,
+      capacity_in_set_,
+      keys_,
+      slot_counter_,
+      set_mutex_,
+      task_per_warp_tile,
+      /*d_success=*/nullptr);
 
-  // Check for GPU error before return
   CUDA_CHECK(cudaGetLastError());
 }
 #else
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::Update(const key_type* d_keys, const size_t len, const float* d_values,
-                                    cudaStream_t stream, const size_t task_per_warp_tile) {
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::Remove(const key_type* d_keys,
+                                    const size_t len,
+                                    cudaStream_t stream,
+                                    const size_t task_per_warp_tile) {
+  if (len == 0) {
+    return;
+  }
+
+  nv::CudaDeviceRestorer dev_restorer;
+  dev_restorer.check_device(dev_);
+
+  const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  remove_kernel<key_type,
+                slabset,
+                ref_counter_type,
+                set_hasher,
+                slab_hasher,
+                empty_key,
+                deleted_key<key_type, empty_key>::value,
+                set_associativity,
+                warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      len,
+      capacity_in_set_,
+      keys_,
+      slot_counter_,
+      set_mutex_,
+      task_per_warp_tile,
+      /*d_success=*/nullptr);
+
+  CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
+#ifdef LIBCUDACXX_VERSION
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::RemoveWithMask(const key_type* d_keys,
+                                            const size_t len,
+                                            bool* d_success,
+                                            cudaStream_t stream,
+                                            const size_t task_per_warp_tile) {
+  if (len == 0) {
+    return;
+  }
+
+  nv::CudaDeviceRestorer dev_restorer;
+  dev_restorer.check_device(dev_);
+
+  const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  remove_kernel<key_type,
+                slabset,
+                ref_counter_type,
+                set_hasher,
+                slab_hasher,
+                mutex,
+                empty_key,
+                deleted_key<key_type, empty_key>::value,
+                set_associativity,
+                warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      len,
+      capacity_in_set_,
+      keys_,
+      slot_counter_,
+      set_mutex_,
+      task_per_warp_tile,
+      d_success);
+
+  CUDA_CHECK(cudaGetLastError());
+}
+#else
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::RemoveWithMask(const key_type* d_keys,
+                                            const size_t len,
+                                            bool* d_success,
+                                            cudaStream_t stream,
+                                            const size_t task_per_warp_tile) {
+  if (len == 0) {
+    return;
+  }
+
+  nv::CudaDeviceRestorer dev_restorer;
+  dev_restorer.check_device(dev_);
+
+  const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  remove_kernel<key_type,
+                slabset,
+                ref_counter_type,
+                set_hasher,
+                slab_hasher,
+                empty_key,
+                deleted_key<key_type, empty_key>::value,
+                set_associativity,
+                warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      len,
+      capacity_in_set_,
+      keys_,
+      slot_counter_,
+      set_mutex_,
+      task_per_warp_tile,
+      d_success);
+
+  CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
+#ifdef LIBCUDACXX_VERSION
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::Update(const key_type* d_keys,
+                                    const size_t len,
+                                    const float* d_values,
+                                    cudaStream_t stream,
+                                    const size_t task_per_warp_tile) {
   // Check if it is a valid update request
   if (len == 0) {
     return;
@@ -2612,11 +3263,76 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
 
   // Update the value of input keys that are existed in the cache
   const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  update_kernel<key_type, slabset, set_hasher, slab_hasher, empty_key, set_associativity, warp_size>
-      <<<grid_size, BLOCK_SIZE_, 0, stream>>>(d_keys, len, d_values, embedding_vec_size_,
-                                              capacity_in_set_, keys_, vals_, set_mutex_,
-                                              task_per_warp_tile);
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  update_kernel<key_type,
+                slabset,
+                set_hasher,
+                slab_hasher,
+                mutex,
+                empty_key,
+                set_associativity,
+                warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      len,
+      d_values,
+      embedding_vec_size_,
+      capacity_in_set_,
+      keys_,
+      vals_,
+      set_mutex_,
+      task_per_warp_tile);
+
+  // Check for GPU error before return
+  CUDA_CHECK(cudaGetLastError());
+}
+#else
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::Update(const key_type* d_keys,
+                                    const size_t len,
+                                    const float* d_values,
+                                    cudaStream_t stream,
+                                    const size_t task_per_warp_tile) {
+  // Check if it is a valid update request
+  if (len == 0) {
+    return;
+  }
+
+  // Device Restorer
+  nv::CudaDeviceRestorer dev_restorer;
+  // Check device
+  dev_restorer.check_device(dev_);
+
+  // Update the value of input keys that are existed in the cache
+  const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  update_kernel<key_type,
+                slabset,
+                set_hasher,
+                slab_hasher,
+                empty_key,
+                set_associativity,
+                warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      len,
+      d_values,
+      embedding_vec_size_,
+      capacity_in_set_,
+      keys_,
+      vals_,
+      set_mutex_,
+      task_per_warp_tile);
 
   // Check for GPU error before return
   CUDA_CHECK(cudaGetLastError());
@@ -2626,11 +3342,24 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
 // Apply an in-place SGD step (value -= lr * grad) on existing keys.
 // Missing keys are silently skipped (best-effort semantics).
 #ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::ApplySgd(const key_type* d_keys, const size_t len,
-                                      const float* d_grads, const float lr, cudaStream_t stream,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::ApplySgd(const key_type* d_keys,
+                                      const size_t len,
+                                      const float* d_grads,
+                                      const float lr,
+                                      cudaStream_t stream,
                                       const size_t task_per_warp_tile) {
   if (len == 0) {
     return;
@@ -2640,20 +3369,47 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
   dev_restorer.check_device(dev_);
 
   const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  sgd_update_kernel<key_type, slabset, set_hasher, slab_hasher, mutex, empty_key,
-                    set_associativity, warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
-      d_keys, len, d_grads, lr, embedding_vec_size_, capacity_in_set_, keys_, vals_, set_mutex_,
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  sgd_update_kernel<key_type,
+                    slabset,
+                    set_hasher,
+                    slab_hasher,
+                    mutex,
+                    empty_key,
+                    set_associativity,
+                    warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      len,
+      d_grads,
+      lr,
+      embedding_vec_size_,
+      capacity_in_set_,
+      keys_,
+      vals_,
+      set_mutex_,
       task_per_warp_tile);
 
   CUDA_CHECK(cudaGetLastError());
 }
 #else
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::ApplySgd(const key_type* d_keys, const size_t len,
-                                      const float* d_grads, const float lr, cudaStream_t stream,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::ApplySgd(const key_type* d_keys,
+                                      const size_t len,
+                                      const float* d_grads,
+                                      const float lr,
+                                      cudaStream_t stream,
                                       const size_t task_per_warp_tile) {
   if (len == 0) {
     return;
@@ -2663,10 +3419,23 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
   dev_restorer.check_device(dev_);
 
   const size_t keys_per_block = (BLOCK_SIZE_ / warp_size) * task_per_warp_tile;
-  const size_t grid_size = ((len - 1) / keys_per_block) + 1;
-  sgd_update_kernel<key_type, slabset, set_hasher, slab_hasher, empty_key, set_associativity,
+  const size_t grid_size      = ((len - 1) / keys_per_block) + 1;
+  sgd_update_kernel<key_type,
+                    slabset,
+                    set_hasher,
+                    slab_hasher,
+                    empty_key,
+                    set_associativity,
                     warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
-      d_keys, len, d_grads, lr, embedding_vec_size_, capacity_in_set_, keys_, vals_, set_mutex_,
+      d_keys,
+      len,
+      d_grads,
+      lr,
+      embedding_vec_size_,
+      capacity_in_set_,
+      keys_,
+      vals_,
+      set_mutex_,
       task_per_warp_tile);
 
   CUDA_CHECK(cudaGetLastError());
@@ -2674,11 +3443,23 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
 #endif
 
 #ifdef LIBCUDACXX_VERSION
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::Dump(key_type* d_keys, size_t* d_dump_counter,
-                                  const size_t start_set_index, const size_t end_set_index,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::Dump(key_type* d_keys,
+                                  size_t* d_dump_counter,
+                                  const size_t start_set_index,
+                                  const size_t end_set_index,
                                   cudaStream_t stream) {
   // Check if it is a valid dump request
   if (start_set_index >= capacity_in_set_) {
@@ -2701,20 +3482,41 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
   // Dump keys from the cache
   const size_t grid_size =
       (((end_set_index - start_set_index) - 1) / (BLOCK_SIZE_ / warp_size)) + 1;
-  dump_kernel<key_type, slabset, mutex, empty_key, deleted_key<key_type, empty_key>::value,
-              set_associativity, warp_size>
-      <<<grid_size, BLOCK_SIZE_, 0, stream>>>(d_keys, d_dump_counter, keys_, set_mutex_,
-                                              start_set_index, end_set_index);
+  dump_kernel<key_type,
+              slabset,
+              mutex,
+              empty_key,
+              deleted_key<key_type, empty_key>::value,
+              set_associativity,
+              warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      d_dump_counter,
+      keys_,
+      set_mutex_,
+      start_set_index,
+      end_set_index);
 
   // Check for GPU error before return
   CUDA_CHECK(cudaGetLastError());
 }
 #else
-template <typename key_type, typename ref_counter_type, key_type empty_key, int set_associativity,
-          int warp_size, typename set_hasher, typename slab_hasher>
-void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_size, set_hasher,
-               slab_hasher>::Dump(key_type* d_keys, size_t* d_dump_counter,
-                                  const size_t start_set_index, const size_t end_set_index,
+template <typename key_type,
+          typename ref_counter_type,
+          key_type empty_key,
+          int set_associativity,
+          int warp_size,
+          typename set_hasher,
+          typename slab_hasher>
+void gpu_cache<key_type,
+               ref_counter_type,
+               empty_key,
+               set_associativity,
+               warp_size,
+               set_hasher,
+               slab_hasher>::Dump(key_type* d_keys,
+                                  size_t* d_dump_counter,
+                                  const size_t start_set_index,
+                                  const size_t end_set_index,
                                   cudaStream_t stream) {
   // Check if it is a valid dump request
   if (start_set_index >= capacity_in_set_) {
@@ -2737,22 +3539,36 @@ void gpu_cache<key_type, ref_counter_type, empty_key, set_associativity, warp_si
   // Dump keys from the cache
   const size_t grid_size =
       (((end_set_index - start_set_index) - 1) / (BLOCK_SIZE_ / warp_size)) + 1;
-  dump_kernel<key_type, slabset, empty_key, deleted_key<key_type, empty_key>::value,
-              set_associativity, warp_size>
-      <<<grid_size, BLOCK_SIZE_, 0, stream>>>(d_keys, d_dump_counter, keys_, set_mutex_,
-                                              start_set_index, end_set_index);
+  dump_kernel<key_type,
+              slabset,
+              empty_key,
+              deleted_key<key_type, empty_key>::value,
+              set_associativity,
+              warp_size><<<grid_size, BLOCK_SIZE_, 0, stream>>>(
+      d_keys,
+      d_dump_counter,
+      keys_,
+      set_mutex_,
+      start_set_index,
+      end_set_index);
 
   // Check for GPU error before return
   CUDA_CHECK(cudaGetLastError());
 }
 #endif
 
-// template class gpu_cache<unsigned int, uint64_t, std::numeric_limits<unsigned int>::max(),
+// template class gpu_cache<unsigned int, uint64_t, std::numeric_limits<unsigned
+// int>::max(),
 //                          SET_ASSOCIATIVITY, SLAB_SIZE>;
-// template class gpu_cache<long long, uint64_t, std::numeric_limits<long long>::max(),
+// template class gpu_cache<long long, uint64_t, std::numeric_limits<long
+// long>::max(),
 //                          SET_ASSOCIATIVITY, SLAB_SIZE>;
-// template class gpu_cache<uint64_t, uint64_t, std::numeric_limits<uint64_t>::max(),
+// template class gpu_cache<uint64_t, uint64_t,
+// std::numeric_limits<uint64_t>::max(),
 //                          SET_ASSOCIATIVITY, SLAB_SIZE>;
-template class gpu_cache<int64_t, uint64_t, std::numeric_limits<int64_t>::max(),
-                         SET_ASSOCIATIVITY, SLAB_SIZE>;
-}  // namespace gpu_cache
+template class gpu_cache<int64_t,
+                         uint64_t,
+                         std::numeric_limits<int64_t>::max(),
+                         SET_ASSOCIATIVITY,
+                         SLAB_SIZE>;
+} // namespace gpu_cache

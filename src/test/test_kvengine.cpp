@@ -1948,11 +1948,11 @@ TEST_P(KVEngineCartesianTest, IndexedBulkLoadSerializesWithMissInsert) {
     }
     all_keys.insert(all_keys.end(), keys.begin(), keys.end());
 
-    std::vector<int64_t> row_indices(static_cast<size_t>(kKeys));
-    for (int i = 0; i < kKeys; ++i) {
-      row_indices[static_cast<size_t>(i)] = i;
+    constexpr size_t row_bytes = sizeof(int64_t) + kDim * sizeof(float);
+    std::vector<float> rows(kKeys * row_bytes / sizeof(float), 3.0f);
+    for (int64_t i = 0; i < kKeys; ++i) {
+      std::memcpy(rows.data() + i * (row_bytes / sizeof(float)), &i, sizeof(i));
     }
-    std::vector<float> values(static_cast<size_t>(kKeys * kDim), 3.0f);
     std::vector<float> grads(static_cast<size_t>(kKeys * kDim), 1.0f);
     std::atomic<bool> start{false};
 
@@ -1963,12 +1963,11 @@ TEST_P(KVEngineCartesianTest, IndexedBulkLoadSerializesWithMissInsert) {
       while (!start.load(std::memory_order_acquire)) {
         std::this_thread::yield();
       }
-      if (!kv_engine_->BulkLoadIndexedFloatRange(
+      if (!kv_engine_->BulkLoadFixedRows(
               base::ConstArray<uint64_t>(keys),
-              row_indices.data(),
-              values.data(),
+              rows.data(),
+              row_bytes,
               kKeys,
-              kDim,
               0)) {
         ++failures;
       }
