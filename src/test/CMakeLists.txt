@@ -939,6 +939,16 @@ set_tests_properties(
 )
 
 add_python_unittest(
+    test_rs_demo_mfu_py
+    src.test.model_zoo.rs_demo.test_mfu
+)
+set_tests_properties(
+    test_rs_demo_mfu_py
+    PROPERTIES
+    LABELS "python;rs_demo"
+)
+
+add_python_unittest(
     test_torchrec_dlrm_imports_py
     src/test/scripts/test_torchrec_dlrm_imports.py
 )

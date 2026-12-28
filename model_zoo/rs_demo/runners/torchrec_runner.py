@@ -27,6 +27,7 @@ from ..models.utils import (
     run_hybrid_backward,
 )
 from python.pytorch.recstore.benchmark.report import finalize_torchrec_row
+from ..runtime.mfu import run_mfu_metadata
 from ..runtime.timing import StepTimer
 from ..runtime.continuous_loop import ContinuousLoop, continuous_enabled, verify_continuous_protocol
 from ..runtime.worker_common import (
@@ -394,6 +395,7 @@ def _run_single_or_dist_worker(
             "cuda_event_elapsed" if device.type == "cuda" and cfg.torchrec_timing_sync_mode == "stage"
             else "host_enqueue_wall" if device.type == "cuda" else "cpu_wall"),
     }
+    timing_metadata.update(run_mfu_metadata(torch, device, dense_module))
 
     if continuous_mode:
         timing_metadata.update(timing_protocol="continuous_loop_all_steps", timing_mode="none",
