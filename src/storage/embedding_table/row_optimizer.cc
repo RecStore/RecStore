@@ -38,16 +38,22 @@ namespace recstore::embedding {
 
 namespace {
 
-inline uint64_t QuantaPartitionOrder(uint64_t key) {
+enum class MergeOrder { Unordered, Partition, SignedId };
+
+inline uint64_t OrderKey(uint64_t key, MergeOrder order) {
+  // torch.unique sorts signed int64 IDs. Flipping the sign bit preserves
+  // that ordering when comparing the binding's unsigned key views.
+  if (order == MergeOrder::SignedId)
+    return key ^ (uint64_t{1} << 63);
   return (key << 48) | (key >> 16);
 }
 
-bool IsStrictlyPartitionOrdered(const KeySpan& keys) {
+bool StrictlyIncreasing(const KeySpan& keys, MergeOrder order) {
   if (keys.size() < 2)
     return true;
-  uint64_t previous = QuantaPartitionOrder(keys[0]);
+  uint64_t previous = OrderKey(keys[0], order);
   for (size_t i = 1; i < keys.size(); ++i) {
-    const uint64_t current = QuantaPartitionOrder(keys[i]);
+    const uint64_t current = OrderKey(keys[i], order);
     if (current <= previous)
       return false;
     previous = current;
@@ -55,16 +61,25 @@ bool IsStrictlyPartitionOrdered(const KeySpan& keys) {
   return true;
 }
 
-bool AreDisjointPartitionOrdered(const KeySpan& keys_a, const KeySpan& keys_b) {
-  if (!IsStrictlyPartitionOrdered(keys_a) ||
-      !IsStrictlyPartitionOrdered(keys_b)) {
+MergeOrder CommonMergeOrder(const KeySpan& a, const KeySpan& b) {
+  // Both batches must be strictly increasing under the same comparator.
+  for (auto order : {MergeOrder::Partition, MergeOrder::SignedId}) {
+    if (StrictlyIncreasing(a, order) && StrictlyIncreasing(b, order))
+      return order;
+  }
+  return MergeOrder::Unordered;
+}
+
+bool AreDisjointOrdered(const KeySpan& keys_a, const KeySpan& keys_b) {
+  const auto order = CommonMergeOrder(keys_a, keys_b);
+  if (order == MergeOrder::Unordered) {
     return false;
   }
   size_t a = 0;
   size_t b = 0;
   while (a < keys_a.size() && b < keys_b.size()) {
-    const uint64_t order_a = QuantaPartitionOrder(keys_a[a]);
-    const uint64_t order_b = QuantaPartitionOrder(keys_b[b]);
+    const uint64_t order_a = OrderKey(keys_a[a], order);
+    const uint64_t order_b = OrderKey(keys_b[b], order);
     if (order_a < order_b) {
       ++a;
     } else if (order_b < order_a) {
@@ -121,9 +136,8 @@ bool MergeTwoGradientBatches(
       merged_rows->push_back(rows[row]);
   };
 
-  const bool ordered =
-      IsStrictlyPartitionOrdered(keys_a) && IsStrictlyPartitionOrdered(keys_b);
-  if (ordered) {
+  const auto order = CommonMergeOrder(keys_a, keys_b);
+  if (order != MergeOrder::Unordered) {
     const size_t total_rows = keys_a.size() + keys_b.size();
     merged_keys->resize(total_rows);
     merged_grads->resize(total_rows * dim);
@@ -149,11 +163,11 @@ bool MergeTwoGradientBatches(
     while (a < keys_a.size() || b < keys_b.size()) {
       if (b == keys_b.size() ||
           (a < keys_a.size() &&
-           QuantaPartitionOrder(keys_a[a]) < QuantaPartitionOrder(keys_b[b]))) {
+           OrderKey(keys_a[a], order) < OrderKey(keys_b[b], order))) {
         append_at(keys_a, grads_a, rows_a, a);
         ++a;
-      } else if (a == keys_a.size() || QuantaPartitionOrder(keys_b[b]) <
-                                           QuantaPartitionOrder(keys_a[a])) {
+      } else if (a == keys_a.size() ||
+                 OrderKey(keys_b[b], order) < OrderKey(keys_a[a], order)) {
         append_at(keys_b, grads_b, rows_b, b);
         ++b;
       } else {
@@ -1157,8 +1171,7 @@ Profile IndexedEmbeddingTable::AdamWUpdateRowsTwoBatches(
   AdamUpdateStats update_stats;
   clock::time_point merge_end;
   clock::time_point engine_end;
-  disjoint_batches =
-      AreDisjointPartitionOrdered(KeySpan(keys_a), KeySpan(keys_b));
+  disjoint_batches = AreDisjointOrdered(KeySpan(keys_a), KeySpan(keys_b));
   if (disjoint_batches) {
     ordered_merge = true;
     merge_end     = clock::now();
