@@ -29,6 +29,15 @@ public:
   virtual char* BackingData() const { return nullptr; }
   virtual int64 BackingSize() const { return 0; }
   virtual std::string GetInfo() const { return ""; }
+  // Return the allocated prefix. Every slot remains independently freeable.
+  virtual size_t NewBatch(int bytes, size_t count, char** out) {
+    for (size_t i = 0; i < count; ++i) {
+      out[i] = New(bytes);
+      if (!out[i])
+        return i;
+    }
+    return count;
+  }
   virtual ~MallocApi() {}
   virtual uint64_t total_malloc() const                = 0;
   virtual bool Healthy() const                         = 0;
