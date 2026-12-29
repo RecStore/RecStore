@@ -311,6 +311,55 @@ def test_checkpoint_restore_rebuilds_direct_rows(tmp_path):
     assert profile["direct_row_fallback"] is False
 
 
+@pytest.mark.parametrize("direct", [False, True], ids=["indexed", "rows"])
+@pytest.mark.parametrize(
+    "a,b,ordered",
+    [
+        ([3, 65537, 131073], [2, 65537, 131074], True),  # natural overlap
+        ([3, 65537, 131073], [2, 65538, 131074], True),  # natural disjoint
+        ([-7, 3, 65537], [-7, 2, 65537], True),  # signed int64 order
+        ([65537, 2, 3], [65537, 2, 4], True),  # partition order only
+        ([3, 65537, 131073], [65537, 2, 4], False),  # mixed orders
+        ([3, 3, 65537], [2, 3, 65537], False),  # duplicate within A
+    ],
+)
+def test_two_batch_id_orders(tmp_path, direct, a, b, ordered):
+    rng = np.random.default_rng(198)
+    dim = 24
+    ids_a, ids_b = np.asarray(a, np.int64), np.asarray(b, np.int64)
+    ids, inverse = np.unique(np.concatenate((ids_a, ids_b)), return_inverse=True)
+    values = rng.normal(size=(ids.size, dim)).astype(np.float32)
+    reference = _engine(tmp_path / "ref", dim, threads=4)
+    merged = _engine(tmp_path / "merged", dim, threads=4)
+    for engine in (reference, merged):
+        engine.bulk_insert_indexed(ids, np.arange(ids.size, dtype=np.int64), values)
+    _, rows_a = _values_and_rows(merged, ids_a, dim)
+    _, rows_b = _values_and_rows(merged, ids_b, dim)
+    params = (0.003, 0.8, 0.95, 1e-6, 0.02)
+    for _ in range(2):
+        grads = rng.normal(size=(inverse.size, dim)).astype(np.float32)
+        reduced = np.zeros_like(values)
+        np.add.at(reduced, inverse, grads)
+        reference.adamw_tf_update_indexed(ids, reduced, *params)
+        ga, gb = grads[:ids_a.size], grads[ids_a.size:]
+        if direct:
+            profile = merged.adamw_tf_update_rows_two_batches(
+                ids_a, rows_a, ga, ids_b, rows_b, gb, *params
+            )
+            assert profile["disjoint_batches"] == (ordered and ids.size == inverse.size)
+            assert profile["direct_row_update"] is True
+        else:
+            profile = merged.adamw_tf_update_indexed_two_batches(
+                ids_a, ga, ids_b, gb, *params
+            )
+        assert profile["ordered_merge"] is ordered
+        assert profile["duplicate_rows"] == inverse.size - ids.size
+        _assert_bits(_values(reference, ids, dim), _values(merged, ids, dim))
+    assert _state(reference, tmp_path / "ref.ckpt")[0] == _state(
+        merged, tmp_path / "merged.ckpt"
+    )[0]
+
+
 @pytest.mark.parametrize("ordered", [False, True])
 def test_two_batch_merge_matches_explicit_coalesce(tmp_path, ordered):
     rng = np.random.default_rng(194)
