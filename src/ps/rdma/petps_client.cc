@@ -340,7 +340,9 @@ PetPSClient::SlotHandle PetPSClient::AcquireIdleSlot() {
   int usable_lanes   = 0;
   int dead_lanes     = 0;
   int degraded_lanes = 0;
-  for (std::size_t qp_index = 0; qp_index < qps_.size(); ++qp_index) {
+  for (std::size_t off = 0; off < qps_.size(); ++off) {
+    const auto qp_index =
+        (static_cast<std::size_t>(client_id_) + off) % qps_.size();
     auto& qp = qps_[qp_index];
     if (qp.dead.load(std::memory_order_relaxed)) {
       ++dead_lanes;
