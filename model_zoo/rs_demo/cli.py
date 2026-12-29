@@ -10,6 +10,7 @@ os.environ.setdefault("RECSTORE_DEFER_OPS_LOAD", "1")
 
 from .config import (
     RunConfig,
+    dump_run_config,
     ensure_parent_dirs,
     parse_config,
     populate_default_paths,
@@ -94,6 +95,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         cfg.recstore_trace_dir = str(run_dir)
     ensure_parent_dirs(cfg)
+    if not (is_torchrec_worker or is_recstore_worker or is_hps_torch_worker):
+        dump_run_config(
+            cfg, Path(cfg.output_root) / "outputs" / cfg.run_id / "run_config.json"
+        )
     if cfg.backend == "recstore":
         setup_local_report_env(cfg.jsonl)
 

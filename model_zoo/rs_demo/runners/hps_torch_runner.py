@@ -31,6 +31,7 @@ from ..models.utils import (
 )
 from python.pytorch.recstore.benchmark.report import finalize_torchrec_row, write_stage_csv
 from .base import BenchmarkRunner, build_rank_dataloader
+from ..runtime.mfu import run_mfu_metadata
 from ..runtime.timing import stage_timer
 from ..runtime.worker_common import (
     barrier_for_step_alignment as _barrier_for_step_alignment,
@@ -248,6 +249,7 @@ class HpsTorchRunner(BenchmarkRunner):
                 output_device=local_rank,
             )
         dense_optimizer = torch.optim.SGD(dense_module.parameters(), lr=0.01)
+        mfu_metadata = run_mfu_metadata(torch, device, dense_module)
 
         rows: list[dict[str, Any]] = []
         data_iter = iter(dataloader)
@@ -275,6 +277,7 @@ class HpsTorchRunner(BenchmarkRunner):
                     "torchrec_is_trainer": 1,
                     "hps_torch_model_name": cfg.hps_torch_model_name,
                     "hps_torch_key_offset_mode": cfg.hps_torch_key_offset_mode,
+                    **mfu_metadata,
                 }
                 step_start = time.perf_counter()
 
