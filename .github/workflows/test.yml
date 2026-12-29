@@ -125,7 +125,15 @@ jobs:
           TAG="${{ steps.image.outputs.tag }}"
           IMAGE="${REPO}:${TAG}"
           echo "Pulling image: ${IMAGE}"
-          docker pull "${IMAGE}"
+          for attempt in 1 2 3; do
+            if docker pull "${IMAGE}"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep "$((attempt * 5))"
+          done
           echo "pulled_image=${IMAGE}" >> "${GITHUB_OUTPUT}"
 
       - name: Start test container
@@ -330,7 +338,7 @@ jobs:
           '
 
       - name: Emit failed-test annotations
-        if: always()
+        if: always() && (steps.ctest_unit.outcome == 'success' || steps.ctest_unit.outcome == 'failure')
         run: |
           set -euo pipefail
           # ::error commands printed by docker exec are picked up by the
@@ -433,7 +441,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Print ctest log summary
-        if: always()
+        if: always() && (steps.ctest_unit.outcome == 'success' || steps.ctest_unit.outcome == 'failure')
         run: |
           set -euo pipefail
           echo "===== ctest log summary (last 200 lines) ====="

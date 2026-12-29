@@ -14,8 +14,14 @@ pybind11_add_module(_recstore_kv MODULE
 include(ExternalProject)
 set(_recstore_glog_noflags_build
   "${CMAKE_CURRENT_BINARY_DIR}/glog-noflags")
+# glog sets CMAKE_DEBUG_POSTFIX to "d" in its own project.
+string(TOUPPER "${CMAKE_BUILD_TYPE}" _recstore_glog_config)
+set(_recstore_glog_postfix "")
+if(_recstore_glog_config STREQUAL "DEBUG")
+  set(_recstore_glog_postfix "d")
+endif()
 set(_recstore_glog_noflags_archive
-  "${_recstore_glog_noflags_build}/libglog.a")
+  "${_recstore_glog_noflags_build}/libglog${_recstore_glog_postfix}.a")
 ExternalProject_Add(recstore_python_glog_noflags_build
   SOURCE_DIR "${PROJECT_SOURCE_DIR}/third_party/glog"
   BINARY_DIR "${_recstore_glog_noflags_build}"
