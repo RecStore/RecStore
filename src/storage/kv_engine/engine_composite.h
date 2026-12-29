@@ -1697,31 +1697,26 @@ public:
     std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     std::vector<uint64_t> handles(
         static_cast<size_t>(num_rows), kValueHandleNone);
-    const auto prepare_end = clock::now();
-    for (int64_t row_index = 0; row_index < num_rows; ++row_index) {
-      const uint64_t handle = value_store_->Alloc(row_bytes);
-      if (handle == kValueHandleNone) {
-        LOG(FATAL) << "KVEngine indexed bulk value allocation failed, key="
-                   << keys[static_cast<int>(row_index)]
-                   << " size=" << row_bytes;
-      }
-      char* destination = const_cast<char*>(value_store_->DirectPtr(handle));
-      if (destination == nullptr) {
-        value_store_->Free(handle);
+    const auto prepare_end  = clock::now();
+    constexpr size_t kBatch = 512;
+    char* destinations[kBatch];
+    const auto* source = static_cast<const char*>(rows);
+    for (size_t begin = 0; begin < handles.size(); begin += kBatch) {
+      const size_t count = std::min(kBatch, handles.size() - begin);
+      if (!value_store_->AllocBatch(
+              row_bytes, count, handles.data() + begin, destinations)) {
+        // Nothing has been published yet, including earlier batches.
         for (uint64_t allocated : handles) {
           if (allocated != kValueHandleNone)
             value_store_->Free(allocated);
         }
         return false;
       }
-      std::memcpy(destination,
-                  static_cast<const char*>(rows) +
-                      static_cast<size_t>(row_index) * row_bytes,
-                  row_bytes);
-      handles[static_cast<size_t>(row_index)] = handle;
-      if (inserted_rows != nullptr) {
-        inserted_rows[static_cast<size_t>(row_index)] =
-            DirectFixedRow{destination, row_bytes, false};
+      for (size_t j = 0; j < count; ++j) {
+        const size_t i = begin + j;
+        std::memcpy(destinations[j], source + i * row_bytes, row_bytes);
+        if (inserted_rows != nullptr)
+          inserted_rows[i] = DirectFixedRow{destinations[j], row_bytes, false};
       }
     }
     const auto alloc_end    = clock::now();

@@ -28,7 +28,21 @@ public:
 
   virtual ~ValueStore() = default;
 
-  virtual uint64_t Alloc(size_t size)                                  = 0;
+  virtual uint64_t Alloc(size_t size) = 0;
+  // Allocate fixed-size rows and expose writable addresses. On failure the
+  // caller owns every nonempty handle, including a row without a direct view.
+  virtual bool
+  AllocBatch(size_t bytes, size_t count, uint64_t* handles, char** rows) {
+    for (size_t i = 0; i < count; ++i) {
+      handles[i] = Alloc(bytes);
+      if (handles[i] == kValueHandleNone)
+        return false;
+      rows[i] = const_cast<char*>(DirectPtr(handles[i]));
+      if (!rows[i])
+        return false;
+    }
+    return true;
+  }
   virtual void Write(uint64_t handle, const void* data, size_t size)   = 0;
   virtual uint64_t AllocAndWrite(const void* data, size_t size)        = 0;
   virtual size_t Read(uint64_t handle, void* out_buf, size_t buf_size) = 0;
