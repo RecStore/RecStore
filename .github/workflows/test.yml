@@ -24,7 +24,7 @@ on:
 
 permissions:
   actions: read
-  contents: write
+  contents: read
   packages: read
 
 jobs:
@@ -86,7 +86,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           # pull_request_target 需要检出 fork 代码以在 Docker 中编译测试。
-          # 安全保障：fork PR 不会发布 coverage，secrets 仅用于 GHCR 镜像拉取。
+          # 安全保障：顶层 token 只有 contents: read，发布 coverage 由独立的
+          # push main 任务持有写权限；secrets 仅用于 GHCR 镜像拉取。
           allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
 
       - name: Resolve image reference
@@ -368,11 +369,9 @@ jobs:
             exit 1
           fi
 
-      - name: Generate and publish coverage
+      - name: Generate coverage reports
         if: env.PUBLISH_COVERAGE == 'true'
         continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           docker exec "${TEST_CONTAINER}" bash -lc '
@@ -426,12 +425,6 @@ jobs:
             python3 -m coverage report "${COVERAGE_SCOPE_ARGS[@]}" -m | tee "${PY_REPORT_DIR}/coverage.txt"
           '
 
-          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          bash .github/scripts/pages/update_gh_pages.sh \
-            --source build_coverage/coverage \
-            --mode coverage \
-            --message "ci: deploy coverage reports"
-
       - name: Upload coverage reports
         if: always() && env.PUBLISH_COVERAGE == 'true'
         uses: actions/upload-artifact@v4
@@ -474,3 +467,36 @@ jobs:
             init_env_*.log
             build/CMakeCache.txt
             build/CMakeCache.coverage.txt
+
+  publish-coverage:
+    name: Publish coverage to gh-pages
+    needs: test-image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download coverage reports
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-reports
+          path: build_coverage/coverage
+
+      - name: Publish coverage to gh-pages
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          bash .github/scripts/pages/update_gh_pages.sh \
+            --source build_coverage/coverage \
+            --mode coverage \
+            --message "ci: deploy coverage reports"
