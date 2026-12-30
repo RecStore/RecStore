@@ -26,12 +26,19 @@ public:
       LOG(WARNING) << "IOBackend config missing 'page_id_offset'";
     if (!config.json_config_.contains("queue_cnt"))
       LOG(WARNING) << "IOBackend config missing 'queue_cnt'";
-    next_page_id.store(config.json_config_.value("page_id_offset", (PageID_t)1),
-                       std::memory_order_relaxed);
+    page_id_offset_ = config.json_config_.value("page_id_offset", (PageID_t)1);
+    next_page_id.store(page_id_offset_, std::memory_order_relaxed);
     queue_cnt = config.json_config_.value("queue_cnt", 512);
   }
   virtual ~IOBackend() {}
   virtual void init() = 0;
+
+  // Drops any previously written region and restarts page allocation at
+  // page_id_offset_. File-backed backends truncate the backing file; backends
+  // without file truncation just rewind the allocator and overwrite pages.
+  virtual void ResetStorage() {
+    next_page_id.store(page_id_offset_, std::memory_order_relaxed);
+  }
 
   PageID_t AllocatePage(coroutine<void>::push_type& sink, uint64_t index) {
     PageID_t new_page_id = next_page_id.fetch_add(1, std::memory_order_relaxed);
@@ -167,8 +174,9 @@ public:
 
 protected:
   std::atomic<PageID_t> next_page_id{1};
-  char* empty_page = nullptr;
-  int queue_cnt    = 512;
+  PageID_t page_id_offset_ = 1;
+  char* empty_page         = nullptr;
+  int queue_cnt            = 512;
   std::atomic<uint64_t> page_reads_{0};
   std::atomic<uint64_t> bytes_read_{0};
   std::atomic<uint64_t> page_writes_{0};

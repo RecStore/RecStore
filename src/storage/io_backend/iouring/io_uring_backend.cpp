@@ -201,6 +201,19 @@ public:
     std::memset(empty_page, 0, PAGE_SIZE);
   }
 
+  void ResetStorage() override {
+    if (fd >= 0) {
+      const off_t length = static_cast<off_t>(page_id_offset_) * PAGE_SIZE;
+      if (ftruncate(fd, length) != 0) {
+        const int err = errno;
+        throw std::runtime_error(
+            "Failed to truncate file: " + file_path + ", errno=" +
+            std::to_string(err) + ", detail=" + std::string(strerror(err)));
+      }
+    }
+    IOBackend::ResetStorage();
+  }
+
   char* AllocateBuffer() override { return AllocateAligned(PAGE_SIZE); }
   char* AllocateBuffer(uint64_t page_count) override {
     return AllocateAligned(PAGE_SIZE * page_count);

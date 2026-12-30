@@ -762,6 +762,49 @@ TEST_F(CCEHTest, ReopenWithoutOptInStartsEmpty) {
   std::filesystem::remove(path);
 }
 
+TEST_F(CCEHTest, NonRecoveryReopenReclaimsIndexFile) {
+  const std::string path = UniqueTestFilePath("reset_region");
+  std::filesystem::remove(path);
+  const BaseKVConfig fresh_config = MakeConfig(path);
+
+  uintmax_t empty_size = 0;
+  {
+    CCEH empty(fresh_config);
+    empty_size = std::filesystem::file_size(path);
+  }
+
+  std::vector<Key_t> keys(kReopenKeys);
+  std::vector<Value_t> values(kReopenKeys);
+  for (int i = 0; i < kReopenKeys; ++i) {
+    keys[i]   = static_cast<Key_t>(i * 7 + 1);
+    values[i] = keys[i] * 3 + 5;
+  }
+  {
+    CCEH cceh(fresh_config);
+    for (int start = 0; start < kReopenKeys; start += kBatchSize) {
+      const int count = std::min(kBatchSize, kReopenKeys - start);
+      cceh.BatchPut(base::ConstArray<Key_t>(keys.data() + start, count),
+                    values.data() + start,
+                    0);
+    }
+  }
+  ASSERT_GT(std::filesystem::file_size(path), empty_size);
+
+  // Reopening without recovery drops the old index pages instead of appending
+  // the fresh directory after them.
+  CCEH reopened(fresh_config);
+  Value_t got = 0;
+  reopened.Get(keys[0], got, 0);
+  EXPECT_EQ(got, kValueHandleNone);
+  EXPECT_EQ(std::filesystem::file_size(path), empty_size);
+
+  reopened.Put(42, 77, 0);
+  got = 0;
+  reopened.Get(42, got, 0);
+  EXPECT_EQ(got, static_cast<Value_t>(77));
+  std::filesystem::remove(path);
+}
+
 TEST_F(CCEHTest, ReopenRecoveryViaEnvironmentOverride) {
   const std::string path = UniqueTestFilePath("reopen_env");
   std::filesystem::remove(path);
