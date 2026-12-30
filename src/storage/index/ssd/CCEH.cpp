@@ -437,6 +437,11 @@ CCEH::CCEH(const BaseKVConfig& config)
   // only applies to IOURING; files without a valid root page fall back to a
   // fresh directory instead of trusting a stale header.
   const bool recover = iouring && RecoverIndexRequested(config);
+  // A non-recovery open never reads the old index, so drop its pages before
+  // building the new directory instead of appending after the old file size.
+  // index.path must be dedicated to this CCEH instance for that to be safe.
+  if (!recover)
+    io_backend->ResetStorage();
   if (!recover || !loadDirectoryCache())
     initCCEH(2);
   crashed = false;
