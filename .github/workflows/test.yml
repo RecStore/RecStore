@@ -24,7 +24,7 @@ on:
 
 permissions:
   actions: read
-  contents: write
+  contents: read
   packages: read
 
 jobs:
@@ -70,6 +70,8 @@ jobs:
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: ubuntu-latest
+    outputs:
+      coverage_ready: ${{ steps.coverage.outcome == 'success' && steps.upload_coverage.outputs.artifact-id != '' }}
     env:
       IMAGE_REPO: ghcr.io/${{ github.repository }}/recstore-devel
       TEST_CONTAINER: recstore-image-test-${{ github.run_id }}-${{ github.run_attempt }}
@@ -368,11 +370,10 @@ jobs:
             exit 1
           fi
 
-      - name: Generate and publish coverage
+      - name: Generate coverage
+        id: coverage
         if: env.PUBLISH_COVERAGE == 'true'
         continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           docker exec "${TEST_CONTAINER}" bash -lc '
@@ -426,14 +427,10 @@ jobs:
             python3 -m coverage report "${COVERAGE_SCOPE_ARGS[@]}" -m | tee "${PY_REPORT_DIR}/coverage.txt"
           '
 
-          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          bash .github/scripts/pages/update_gh_pages.sh \
-            --source build_coverage/coverage \
-            --mode coverage \
-            --message "ci: deploy coverage reports"
-
       - name: Upload coverage reports
+        id: upload_coverage
         if: always() && env.PUBLISH_COVERAGE == 'true'
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: coverage-reports
@@ -474,3 +471,28 @@ jobs:
             init_env_*.log
             build/CMakeCache.txt
             build/CMakeCache.coverage.txt
+
+  publish-coverage:
+    needs: test-image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test-image.outputs.coverage_ready == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        continue-on-error: true
+
+      - uses: actions/download-artifact@v4
+        id: download
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        with:
+          name: coverage-reports
+          path: build_coverage/coverage
+
+      - name: Deploy coverage to gh-pages
+        if: steps.download.outcome == 'success'
+        continue-on-error: true
+        run: bash .github/scripts/pages/update_gh_pages.sh --source build_coverage/coverage --mode coverage
