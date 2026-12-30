@@ -517,13 +517,22 @@ public:
     const auto row_copy_start =
         stats != nullptr ? std::chrono::steady_clock::now()
                          : std::chrono::steady_clock::time_point{};
-    if (online_store_ == nullptr && default_value_size_hint_ == row_bytes &&
-        value_store_->ReadFlatFixedRows(
-            handles.data(),
-            static_cast<size_t>(num_rows),
-            values,
-            row_bytes,
-            &missing_rows)) {
+    const bool fixed_rows_read =
+        online_store_ == nullptr && default_value_size_hint_ == row_bytes &&
+        (AllRowsUseRegisteredWidth(keys, handles, row_bytes)
+             ? value_store_->ReadFlatFixedRowsTrusted(
+                   handles.data(),
+                   static_cast<size_t>(num_rows),
+                   values,
+                   row_bytes,
+                   &missing_rows)
+             : value_store_->ReadFlatFixedRows(
+                   handles.data(),
+                   static_cast<size_t>(num_rows),
+                   values,
+                   row_bytes,
+                   &missing_rows));
+    if (fixed_rows_read) {
       if (stats != nullptr) {
         stats->zero_fill_ns = 0;
         stats->row_copy_ns  = static_cast<std::uint64_t>(
@@ -1635,6 +1644,8 @@ public:
             ValueStore::WriteSpec{data + i * value_size, value_size});
       }
     }
+    for (uint64_t key : bulk_keys)
+      ValidateTableValueSize(key, value_size);
     const auto prepare_end = clock::now();
     std::vector<uint64_t> handles =
         value_store_->BatchAllocAndWrite(bulk_keys, specs);
@@ -1697,6 +1708,15 @@ public:
     std::shared_lock<std::shared_mutex> checkpoint_lock(checkpoint_mu_);
     std::vector<uint64_t> handles(
         static_cast<size_t>(num_rows), kValueHandleNone);
+    for (int i = 0; i < keys.Size(); ++i) {
+      const size_t expected = TableValueBytes(keys[i]);
+      if (expected == 0) {
+        table_written_unregistered_[KeyTag(keys[i])].store(
+            true, std::memory_order_release);
+      } else if (expected != row_bytes) {
+        return false;
+      }
+    }
     const auto prepare_end  = clock::now();
     constexpr size_t kBatch = 512;
     char* destinations[kBatch];
@@ -2913,7 +2933,12 @@ private:
 
   void ValidateTableValueSize(uint64_t key, size_t size) const {
     const size_t expected = TableValueBytes(key);
-    if (expected != 0 && expected != size) {
+    if (expected == 0) {
+      table_written_unregistered_[KeyTag(key)].store(
+          true, std::memory_order_release);
+      return;
+    }
+    if (expected != size) {
       throw std::invalid_argument(
           "KVEngine table value size mismatch: key=" + std::to_string(key) +
           " expected_bytes=" + std::to_string(expected) +
@@ -2921,9 +2946,28 @@ private:
     }
   }
 
+  bool AllRowsUseRegisteredWidth(base::ConstArray<uint64_t> keys,
+                                 const std::vector<Value_t>& handles,
+                                 size_t row_bytes) const {
+    for (size_t row = 0; row < handles.size(); ++row) {
+      if (handles[row] == kValueHandleNone)
+        continue;
+      const uint8_t tag = KeyTag(keys[static_cast<int>(row)]);
+      if (table_value_bytes_[tag].load(std::memory_order_relaxed) !=
+              row_bytes ||
+          table_written_unregistered_[tag].load(std::memory_order_acquire)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   void ResetTableValueSizes() {
     for (auto& entry : table_value_bytes_) {
       entry.store(0, std::memory_order_relaxed);
+    }
+    for (auto& entry : table_written_unregistered_) {
+      entry.store(false, std::memory_order_relaxed);
     }
   }
 
@@ -3595,6 +3639,10 @@ private:
   // Table-layer fixed value length per 8-bit key tag; 0 means unregistered and
   // reads fall back to the allocator's slot capacity.
   std::array<std::atomic<size_t>, 256> table_value_bytes_;
+  // A tag written while unregistered may hold short rows that were validated
+  // only against the allocator slot size; keep the per-row capacity check for
+  // those tags even after a late RegisterTableValueSize().
+  mutable std::array<std::atomic<bool>, 256> table_written_unregistered_;
   HybridValueStore* online_store_ = nullptr;
   // ponytail: serialize opt-in exchange and writes; shard this guard only
   // after measurements show contention on a changing working set.

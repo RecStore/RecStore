@@ -180,38 +180,18 @@ public:
                          void* out_buf,
                          size_t row_bytes,
                          uint64_t* missing_rows) const override {
-    if (handles == nullptr || out_buf == nullptr || row_bytes == 0) {
-      return false;
-    }
-    if (!IsPowerOfTwo(row_bytes)) {
-      return ReadFlatFixedRowsGeneric(
-          handles, num_rows, out_buf, row_bytes, missing_rows);
-    }
-    uint64_t local_missing   = 0;
-    char* dst                = static_cast<char*>(out_buf);
-    const unsigned row_shift = Log2PowerOfTwo(row_bytes);
-    for (size_t row = 0; row < num_rows; ++row) {
-      char* row_dst         = dst + (row << row_shift);
-      const uint64_t handle = handles[row];
-      if (handle == kValueHandleNone) {
-        std::memset(row_dst, 0, row_bytes);
-        ++local_missing;
-        continue;
-      }
-      const int64 offset = DecodeOffset(handle);
-      const char* src    = allocator_->GetMallocData(offset);
-      if (src == nullptr) {
-        return false;
-      }
-      if (StoredSize(static_cast<uint64_t>(offset)) < row_bytes) {
-        return false;
-      }
-      std::memcpy(row_dst, src, row_bytes);
-    }
-    if (missing_rows != nullptr) {
-      *missing_rows = local_missing;
-    }
-    return true;
+    return ReadFlatFixedRowsImpl(
+        handles, num_rows, out_buf, row_bytes, missing_rows, true);
+  }
+
+  bool ReadFlatFixedRowsTrusted(
+      const uint64_t* handles,
+      size_t num_rows,
+      void* out_buf,
+      size_t row_bytes,
+      uint64_t* missing_rows) const override {
+    return ReadFlatFixedRowsImpl(
+        handles, num_rows, out_buf, row_bytes, missing_rows, false);
   }
 
   bool ReadFlatFixedRowSlices(
@@ -319,12 +299,55 @@ private:
     }
   }
 
+  bool ReadFlatFixedRowsImpl(
+      const uint64_t* handles,
+      size_t num_rows,
+      void* out_buf,
+      size_t row_bytes,
+      uint64_t* missing_rows,
+      bool validate_size) const {
+    if (handles == nullptr || out_buf == nullptr || row_bytes == 0) {
+      return false;
+    }
+    if (!IsPowerOfTwo(row_bytes)) {
+      return ReadFlatFixedRowsGeneric(
+          handles, num_rows, out_buf, row_bytes, missing_rows, validate_size);
+    }
+    uint64_t local_missing   = 0;
+    char* dst                = static_cast<char*>(out_buf);
+    const unsigned row_shift = Log2PowerOfTwo(row_bytes);
+    for (size_t row = 0; row < num_rows; ++row) {
+      char* row_dst         = dst + (row << row_shift);
+      const uint64_t handle = handles[row];
+      if (handle == kValueHandleNone) {
+        std::memset(row_dst, 0, row_bytes);
+        ++local_missing;
+        continue;
+      }
+      const int64 offset = DecodeOffset(handle);
+      const char* src    = allocator_->GetMallocData(offset);
+      if (src == nullptr) {
+        return false;
+      }
+      if (validate_size &&
+          StoredSize(static_cast<uint64_t>(offset)) < row_bytes) {
+        return false;
+      }
+      std::memcpy(row_dst, src, row_bytes);
+    }
+    if (missing_rows != nullptr) {
+      *missing_rows = local_missing;
+    }
+    return true;
+  }
+
   [[gnu::noinline]] bool ReadFlatFixedRowsGeneric(
       const uint64_t* handles,
       size_t num_rows,
       void* out_buf,
       size_t row_bytes,
-      uint64_t* missing_rows) const {
+      uint64_t* missing_rows,
+      bool validate_size) const {
     uint64_t local_missing = 0;
     char* dst              = static_cast<char*>(out_buf);
     for (size_t row = 0; row < num_rows; ++row) {
@@ -338,7 +361,7 @@ private:
       if (src == nullptr) {
         return false;
       }
-      if (SlotCapacity(handles[row]) < row_bytes) {
+      if (validate_size && SlotCapacity(handles[row]) < row_bytes) {
         return false;
       }
       std::memcpy(row_dst, src, row_bytes);

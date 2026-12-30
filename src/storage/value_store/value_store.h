@@ -112,6 +112,20 @@ public:
     return false;
   }
 
+  // Same as ReadFlatFixedRows for stores whose caller guarantees that every
+  // handle points at a slot of at least row_bytes (table-level fixed width
+  // registered and validated at write time). Stores without a cheaper path
+  // keep the validating implementation.
+  virtual bool ReadFlatFixedRowsTrusted(
+      const uint64_t* handles,
+      size_t num_rows,
+      void* out_buf,
+      size_t row_bytes,
+      uint64_t* missing_rows) const {
+    return ReadFlatFixedRows(
+        handles, num_rows, out_buf, row_bytes, missing_rows);
+  }
+
   virtual bool ReadFlatFixedRowSlices(
       const uint64_t* handles,
       size_t num_rows,
