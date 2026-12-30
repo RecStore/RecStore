@@ -3126,6 +3126,88 @@ TEST(KVEngineTableValueSizeTest, RegisteredTagBoundsReadsAndWrites) {
   std::filesystem::remove_all(test_dir);
 }
 
+TEST(KVEngineTableValueSizeTest,
+     RegisteredFixedWidthBatchGetFlatUsesTableContract) {
+  const std::string test_dir =
+      "/dev/shm/test_kv_table_fixed_fast_" + std::to_string(getpid());
+  std::filesystem::remove_all(test_dir);
+  std::filesystem::create_directories(test_dir);
+
+  BaseKVConfig config;
+  config.num_threads_ = 2;
+  config.json_config_ = {
+      {"engine_type", "KVEngineComposite"},
+      {"capacity", 1024},
+      {"index", {{"type", "DRAM_UNORDERED_MAP"}}},
+      {"value",
+       {{"type", "DRAM_VALUE_STORE"},
+        {"path", test_dir + "/value"},
+        {"default_value_size_hint", 128},
+        {"dram_allocator",
+         {{"type", "R2_SLAB"}, {"capacity_bytes", 64ULL << 20}}}}}};
+  std::unique_ptr<BaseKV> engine = CreateCompositeEngine(config);
+  ASSERT_NE(engine, nullptr);
+  const auto tagged_key = [](uint8_t tag, uint64_t key) {
+    return (static_cast<uint64_t>(tag) << 56) | key;
+  };
+
+  constexpr uint8_t kTag = 31;
+  constexpr int64_t kDim = 32;
+  const size_t row_bytes = static_cast<size_t>(kDim) * sizeof(float);
+  engine->RegisterTableValueSize(kTag, row_bytes);
+  std::vector<uint64_t> keys = {
+      tagged_key(kTag, 1), tagged_key(kTag, 2), tagged_key(kTag, 3)};
+  std::vector<float> row0(static_cast<size_t>(kDim));
+  std::vector<float> row1(static_cast<size_t>(kDim));
+  for (int64_t i = 0; i < kDim; ++i) {
+    row0[static_cast<size_t>(i)] = static_cast<float>(i + 1);
+    row1[static_cast<size_t>(i)] = static_cast<float>(100 + i);
+  }
+  engine->Put(
+      keys[0],
+      std::string_view(reinterpret_cast<const char*>(row0.data()), row_bytes),
+      0);
+  engine->Put(
+      keys[1],
+      std::string_view(reinterpret_cast<const char*>(row1.data()), row_bytes),
+      0);
+  std::vector<float> flat(static_cast<size_t>(3 * kDim), -1.0f);
+  ASSERT_TRUE(engine->BatchGetFlat(
+      base::ConstArray<uint64_t>(keys), flat.data(), 3, kDim, 0));
+  EXPECT_EQ(std::memcmp(flat.data(), row0.data(), row_bytes), 0);
+  EXPECT_EQ(std::memcmp(flat.data() + kDim, row1.data(), row_bytes), 0);
+  EXPECT_TRUE(std::all_of(flat.begin() + 2 * kDim, flat.end(), [](float value) {
+    return value == 0.0f;
+  }));
+
+  // Rows written before the tag was registered keep the per-row slot check,
+  // so a short slot still fails BatchGetFlat after a late registration.
+  constexpr uint8_t kLegacyTag = 32;
+  const uint64_t legacy_key    = tagged_key(kLegacyTag, 1);
+  engine->Put(legacy_key, std::string(40, '\x1'), 0);
+  engine->RegisterTableValueSize(kLegacyTag, row_bytes);
+  std::vector<float> legacy_out(static_cast<size_t>(kDim), -7.0f);
+  EXPECT_FALSE(engine->BatchGetFlat(
+      base::ConstArray<uint64_t>(&legacy_key, 1),
+      legacy_out.data(),
+      1,
+      kDim,
+      0));
+
+  // Bulk load validates registered table widths instead of silently writing
+  // the configured default hint into a table with a different fixed width.
+  constexpr uint8_t kBulkTag = 33;
+  engine->RegisterTableValueSize(kBulkTag, 96);
+  const uint64_t bulk_key = tagged_key(kBulkTag, 1);
+  std::vector<char> bulk(row_bytes, 0);
+  EXPECT_THROW(
+      engine->BulkLoad(base::ConstArray<uint64_t>(&bulk_key, 1), bulk.data()),
+      std::invalid_argument);
+
+  engine.reset();
+  std::filesystem::remove_all(test_dir);
+}
+
 // The non-direct (BatchRead) branch of BatchGetFlat is used by SSD and tiered
 // stores; it must reject a requested row width that differs from the
 // registered table value size just like the direct branch does.
