@@ -183,6 +183,12 @@ public:
     if (handles == nullptr || out_buf == nullptr || row_bytes == 0) {
       return false;
     }
+    if (row_bytes == 128 || row_bytes == 512) {
+      if (const auto* slab = dynamic_cast<const Slab*>(allocator_.get())) {
+        return ReadSlabRows(
+            *slab, handles, num_rows, out_buf, row_bytes, missing_rows);
+      }
+    }
     if (!IsPowerOfTwo(row_bytes)) {
       return ReadFlatFixedRowsGeneric(
           handles, num_rows, out_buf, row_bytes, missing_rows);
@@ -300,6 +306,59 @@ public:
   uint64_t TotalAllocCount() const { return allocator_->total_malloc(); }
 
 private:
+  using Slab = base::ConcurrentSlabMemoryPool<false>;
+
+  [[gnu::noinline]] static bool ReadSlabRows(
+      const Slab& slab,
+      const uint64_t* handles,
+      size_t num_rows,
+      void* out_buf,
+      size_t row_bytes,
+      uint64_t* missing_rows) {
+    constexpr size_t kLookahead = 12;
+    const char* base            = slab.BackingData();
+    const uint64_t capacity     = slab.BackingSize();
+    if (base == nullptr || capacity < row_bytes) {
+      return false;
+    }
+    char* dst        = static_cast<char*>(out_buf);
+    uint64_t missing = 0;
+    for (size_t row = 0; row < num_rows; ++row, dst += row_bytes) {
+      if (num_rows - row > kLookahead) {
+        const auto next = handles[row + kLookahead];
+        if (next != kValueHandleNone && next - 1 <= capacity - row_bytes) {
+          const char* p = base + (next - 1);
+          __builtin_prefetch(p, 0, 1);
+          if (row_bytes == 512) {
+            __builtin_prefetch(p + 128, 0, 1);
+            __builtin_prefetch(p + 256, 0, 1);
+            __builtin_prefetch(p + 384, 0, 1);
+          }
+        }
+      }
+      if (handles[row] == kValueHandleNone) {
+        std::memset(dst, 0, row_bytes);
+        ++missing;
+        continue;
+      }
+      const char* src = slab.CheckedPayload(
+          base, handles[row] - 1, capacity, static_cast<int>(row_bytes));
+      if (src == nullptr) {
+        return false;
+      }
+      // Keep large copies in libc. GCC can lower a constant 512 to rep movsq.
+      if (row_bytes == 128) {
+        std::memcpy(dst, src, 128);
+      } else {
+        std::memcpy(dst, src, row_bytes);
+      }
+    }
+    if (missing_rows != nullptr) {
+      *missing_rows = missing;
+    }
+    return true;
+  }
+
   void ObserveRowSize(size_t size) {
     // Bulk insertion allocates rows from several OpenMP workers. The state is
     // monotonic: the first successful size initializes the baseline, and any

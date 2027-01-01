@@ -394,13 +394,14 @@ public:
     return std::make_pair(p_value, exist);
   }
 
-  inline void HintPrefetch(const KeyT key) {
-    uint64_t hash_value = Hash(key);
-    auto sign           = Sign(hash_value);
-    size_t pos          = hash_value & (chunk_num_ - 1);
-    auto chunk          = chunk_table_ + pos;
-    _mm_prefetch((const char*)(chunk), _MM_HINT_T0);
-    _mm_prefetch((const char*)(chunk->Get(0)), _MM_HINT_T0);
+  inline void HintPrefetch(const KeyT key, bool second_line = false) {
+    auto* chunk = chunk_table_ + (Hash(key) & (chunk_num_ - 1));
+    _mm_prefetch(reinterpret_cast<const char*>(chunk), _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(chunk->Get(0)), _MM_HINT_T0);
+    // Four 16-byte key/handle pairs fit in the first entry cache line.
+    if (second_line) {
+      _mm_prefetch(reinterpret_cast<const char*>(chunk->Get(4)), _MM_HINT_T0);
+    }
   }
 
   std::tuple<const ValueT, ValueT* const, bool>

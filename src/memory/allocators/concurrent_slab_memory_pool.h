@@ -482,6 +482,19 @@ public:
     return *reinterpret_cast<const int*>(data - kMetaDataSize);
   }
 
+  const char* CheckedPayload(
+      const char* base, uint64_t offset, uint64_t capacity, int bytes) const {
+    static_assert(!PERFECT_FIT_MOD, "requires an inline size header");
+    if (offset < kMetaDataSize || (offset & 7) != 0 || offset > capacity ||
+        capacity - offset < static_cast<uint64_t>(bytes)) {
+      return nullptr;
+    }
+    const char* data = base + offset;
+    return ConcurrentSlabMemoryPool::GetMallocSize(data) >= bytes
+             ? data
+             : nullptr;
+  }
+
   uint64_t total_malloc() const override {
     uint64_t total = 0;
     for (const auto* chunk : chunks_) {
