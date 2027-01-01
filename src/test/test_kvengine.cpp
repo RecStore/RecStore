@@ -968,6 +968,28 @@ TEST(PetHashTest, TagBitsSpreadAcrossHomeChunks) {
   free(memory);
 }
 
+TEST(PetHashTest, BatchGetPreservesOrderAcrossPrefetchBoundaries) {
+  for (int distance : {0, 1, 16, 64}) {
+    SCOPED_TRACE(distance);
+    BaseKVConfig cfg;
+    cfg.json_config_ = {
+        {"capacity", 256}, {"index", {{"prefetch_distance", distance}}}};
+    DramPetHashIndex index(cfg);
+    std::vector<uint64_t> keys(71);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      keys[i] = (i * 17) % 43;
+      if (keys[i] % 3 != 0)
+        index.Put(keys[i], keys[i] + 100, 0);
+    }
+    for (int count : {0, 1, 15, 16, 17, 71}) {
+      std::vector<uint64_t> out(count, 1);
+      index.BatchGet({keys.data(), count}, out.data(), 0);
+      for (int i = 0; i < count; ++i)
+        EXPECT_EQ(out[i], keys[i] % 3 == 0 ? NONE : keys[i] + 100);
+    }
+  }
+}
+
 TEST(PetHashTest, BatchSetPrefetchBoundsAndValues) {
   using Hash                   = base::PetHash<uint64_t, uint64_t>;
   constexpr uint64_t kCapacity = 128;
@@ -4237,6 +4259,60 @@ TEST(KVEngineCompositeBatchPutTest,
 
   engine.reset();
   std::filesystem::remove_all(test_dir);
+}
+
+TEST(DramValueStoreRegressionTest, SlabFlatRowsValidateLengthsAndLookahead) {
+  BaseKVConfig cfg;
+  cfg.json_config_ = {
+      {"value",
+       {{"path", "/dev/shm/recstore_flat_rows_" + std::to_string(getpid())},
+        {"dram_allocator",
+         {{"type", "CONCURRENT_SLAB_MEMORY_POOL"},
+          {"capacity_bytes", 8 << 20}}}}}};
+  DramValueStore store(cfg);
+  for (size_t width : {128u, 512u}) {
+    SCOPED_TRACE(width);
+    std::string a(width, 'a'), b(width, 'b');
+    const auto first     = store.AllocAndWrite(a.data(), width);
+    const auto second    = store.AllocAndWrite(b.data(), width);
+    const auto short_row = store.Alloc(width - 1);
+    ASSERT_NE(first, kValueHandleNone);
+    ASSERT_NE(second, kValueHandleNone);
+    ASSERT_NE(short_row, kValueHandleNone);
+    std::vector<uint64_t> handles(29, first);
+    handles[0] = handles[12] = handles.back() = kValueHandleNone;
+    handles[13]                               = second;
+    for (size_t n : {0u, 1u, 12u, 13u, 29u}) {
+      std::string out(n * width + 2, 'x');
+      uint64_t missing = 99;
+      ASSERT_TRUE(store.ReadFlatFixedRows(
+          handles.data(), n, out.data() + 1, width, &missing));
+      EXPECT_EQ(
+          missing,
+          std::count(handles.begin(), handles.begin() + n, kValueHandleNone));
+      EXPECT_EQ(out.front(), 'x');
+      EXPECT_EQ(out.back(), 'x');
+      for (size_t i = 0; i < n; ++i) {
+        const char fill =
+            handles[i] == kValueHandleNone ? 0
+            : handles[i] == first          ? 'a'
+                                           : 'b';
+        EXPECT_EQ(out.substr(1 + i * width, width), std::string(width, fill));
+      }
+    }
+    // Each invalid handle is also reached by speculative lookahead.
+    for (uint64_t bad :
+         {short_row,
+          first + 1,
+          uint64_t{1},
+          uint64_t{store.RDMABackingSize()} + 1,
+          std::numeric_limits<uint64_t>::max()}) {
+      handles[14] = bad;
+      std::string out(handles.size() * width, 'x');
+      EXPECT_FALSE(store.ReadFlatFixedRows(
+          handles.data(), handles.size(), out.data(), width, nullptr));
+    }
+  }
 }
 
 TEST(DramValueStoreRegressionTest, DirectPtrNoneReturnsNull) {

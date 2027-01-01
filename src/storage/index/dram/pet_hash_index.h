@@ -55,15 +55,16 @@ public:
                 Value_t* pointers,
                 unsigned tid) override {
     (void)tid;
+    auto* hash         = impl_;
     const int distance = prefetch_distance_;
     for (int i = 0; i < keys.Size() && i < distance; ++i) {
-      impl_->HintPrefetch(keys[i]);
+      hash->HintPrefetch(keys[i], /*second_line=*/true);
     }
     for (int i = 0; i < keys.Size(); ++i) {
       if (distance != 0 && keys.Size() - i > distance) {
-        impl_->HintPrefetch(keys[i + distance]);
+        hash->HintPrefetch(keys[i + distance], /*second_line=*/true);
       }
-      auto [value, exists] = impl_->Get(keys[i]);
+      auto [value, exists] = hash->Get(keys[i]);
       pointers[i]          = exists ? value : NONE;
     }
   }
